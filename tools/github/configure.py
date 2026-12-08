@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Create, configure and verify this public repository against its checked-in baseline."""
+"""Create, configure and verify this public repository against its checked-in baseline.
+
+The private execution manifest pins raw bytes from the execution checkout. Windows CRLF
+and LF-only Git blobs therefore need separately recorded hashes; a checkout that does
+not match its pinned byte format fails closed before any API write.
+"""
 
 from __future__ import annotations
 
@@ -731,13 +736,25 @@ def apply_pages(manifest: dict[str, Any], baseline: dict[str, Any]) -> None:
             method="POST",
             payload={"build_type": baseline["pages"]["build_type"]},
         )
+        return
+    if (
+        current.get("build_type") != baseline["pages"]["build_type"]
+        or current.get("public") is not baseline["pages"]["public"]
+    ):
+        raise BootstrapError(
+            "An existing Pages site differs from the reviewed workflow baseline."
+        )
+    https_state = current.get("https_enforced")
+    if https_state is True:
+        return
+    if https_state is not False:
+        raise BootstrapError(
+            "An existing Pages HTTPS state is unknown; refusing to overwrite it."
+        )
     api(
         f"repos/{slug}/pages",
         method="PUT",
-        payload={
-            "build_type": baseline["pages"]["build_type"],
-            "https_enforced": baseline["pages"]["https_enforced"],
-        },
+        payload={"https_enforced": True},
     )
 
 
@@ -870,16 +887,22 @@ def verify_environments(
     problems: list[str],
 ) -> None:
     slug = repository_slug(manifest)
-    listing = api(f"repos/{slug}/environments")
-    actual_names = {item["name"] for item in listing.get("environments", [])}
-    expected_names = {item["name"] for item in baseline["environments"]}
+    try:
+        actual_inventory = environment_inventory(slug)
+    except BootstrapError as error:
+        problems.append(f"environment inventory: {error}")
+        return
+    actual_names = set(actual_inventory)
+    expected_names = {
+        item["name"].casefold() for item in baseline["environments"]
+    }
     if actual_names != expected_names:
         problems.append(
             f"environments: expected {sorted(expected_names)!r}, "
             f"got {sorted(actual_names)!r}"
         )
     for wanted in baseline["environments"]:
-        if wanted["name"] not in actual_names:
+        if wanted["name"].casefold() not in actual_names:
             continue
         actual = api(f"repos/{slug}/environments/{wanted['name']}")
         if actual.get("deployment_branch_policy") != {
@@ -957,6 +980,16 @@ def verify_environments(
             f"repos/{slug}/environments/{wanted['name']}/variables"
         ).get("total_count") != 0:
             problems.append(f"environment {wanted['name']}: variables exist")
+        try:
+            custom_rules = custom_deployment_rules(slug, wanted["name"])
+            if custom_rules:
+                problems.append(
+                    f"environment {wanted['name']}: custom protection rules exist"
+                )
+        except BootstrapError as error:
+            problems.append(
+                f"environment {wanted['name']} custom-rule inventory: {error}"
+            )
 
 
 def verify_security(
@@ -1083,6 +1116,46 @@ def environment_payload(
     }
 
 
+def environment_inventory(slug: str) -> dict[str, str]:
+    value = api(f"repos/{slug}/environments")
+    if (
+        not isinstance(value, dict)
+        or not isinstance(value.get("total_count"), int)
+        or not isinstance(value.get("environments"), list)
+    ):
+        raise BootstrapError(
+            "GitHub did not return a complete environment inventory."
+        )
+    names: list[str] = []
+    for item in value["environments"]:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            raise BootstrapError("GitHub returned an invalid environment inventory item.")
+        names.append(item["name"])
+    if value["total_count"] != len(names) or len({name.casefold() for name in names}) != len(names):
+        raise BootstrapError("The GitHub environment inventory is incomplete or duplicated.")
+    return {name.casefold(): name for name in names}
+
+
+def custom_deployment_rules(slug: str, environment: str) -> list[dict[str, Any]]:
+    value = api(
+        f"repos/{slug}/environments/{environment}/deployment_protection_rules"
+    )
+    rules = value.get("custom_deployment_protection_rules")
+    count = value.get("total_count")
+    if not isinstance(count, int) or not isinstance(rules, list):
+        raise BootstrapError(
+            f"GitHub did not return a complete custom-rule inventory for {environment}."
+        )
+    if count != len(rules) or any(
+        not isinstance(rule, dict) or rule.get("enabled") is not True
+        for rule in rules
+    ):
+        raise BootstrapError(
+            f"GitHub returned an invalid custom-rule inventory for {environment}."
+        )
+    return rules
+
+
 def plan_partial_recovery(
     manifest: dict[str, Any],
     baseline: dict[str, Any],
@@ -1113,14 +1186,16 @@ def plan_partial_recovery(
             + "\n- ".join(problems)
         )
     slug = repository_slug(manifest)
-    expected_names = {item["name"] for item in baseline["environments"]}
-    listing = api(f"repos/{slug}/environments")
-    existing_names = {item["name"] for item in listing.get("environments", [])}
+    expected_names = {
+        item["name"].casefold() for item in baseline["environments"]
+    }
+    inventory = environment_inventory(slug)
+    existing_names = set(inventory)
     extras = existing_names - expected_names
     if extras:
         raise BootstrapError(
             "Unexpected environments exist during recovery: "
-            + ", ".join(sorted(extras))
+            + ", ".join(sorted(inventory[name] for name in extras))
         )
     plan: dict[str, Any] = {
         "enable_pages_https": https_state is False,
@@ -1133,7 +1208,7 @@ def plan_partial_recovery(
             allow_missing=True,
         )
         if current is None:
-            if wanted["name"] in existing_names:
+            if wanted["name"].casefold() in existing_names:
                 raise BootstrapError(
                     f"Environment {wanted['name']} appeared in inventory but has no "
                     "readable detail; the conflicting read is a blocker."
@@ -1212,6 +1287,10 @@ def plan_partial_recovery(
             raise BootstrapError(
                 f"Existing environment {wanted['name']} has variables."
             )
+        if custom_deployment_rules(slug, wanted["name"]):
+            raise BootstrapError(
+                f"Existing environment {wanted['name']} has custom protection rules."
+            )
     return plan
 
 
@@ -1249,11 +1328,8 @@ def apply_partial_recovery(
             payload={"https_enforced": True},
         )
     for wanted in plan["create_environments"]:
-        current_names = {
-            item["name"]
-            for item in api(f"repos/{slug}/environments").get("environments", [])
-        }
-        if wanted["name"] in current_names:
+        current_names = environment_inventory(slug)
+        if wanted["name"].casefold() in current_names:
             raise BootstrapError(
                 f"Environment {wanted['name']} appeared after the recovery preflight."
             )
