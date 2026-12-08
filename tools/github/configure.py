@@ -1378,7 +1378,6 @@ def apply_partial_recovery(
             payload=environment_payload(wanted, user),
         )
     for environment_name, items in plan["add_policies"].items():
-        actual = set(deployment_policy_inventory(slug, environment_name))
         expected_environment = next(
             candidate
             for candidate in baseline["environments"]
@@ -1388,13 +1387,14 @@ def apply_partial_recovery(
             (candidate["name"], candidate["type"])
             for candidate in expected_environment["branches"]
         }
-        unexpected = actual - allowed
-        if unexpected:
-            raise BootstrapError(
-                f"Unexpected deployment policies appeared for "
-                f"{environment_name}: {sorted(unexpected)!r}"
-            )
         for item in items:
+            actual = set(deployment_policy_inventory(slug, environment_name))
+            unexpected = actual - allowed
+            if unexpected:
+                raise BootstrapError(
+                    f"Unexpected deployment policies appeared for "
+                    f"{environment_name}: {sorted(unexpected)!r}"
+                )
             if (item["name"], item["type"]) in actual:
                 continue
             if (item["name"], item["type"]) not in allowed:
