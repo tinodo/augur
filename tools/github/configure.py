@@ -919,13 +919,15 @@ def verify_environments(
                     f"expected {wanted['can_admins_bypass']!r}, "
                     f"got {actual.get('can_admins_bypass')!r}"
                 )
-        policies = api(
-            f"repos/{slug}/environments/{wanted['name']}/deployment-branch-policies"
-        ).get("branch_policies", [])
+        try:
+            policy_pairs = deployment_policy_inventory(slug, wanted["name"])
+        except BootstrapError as error:
+            problems.append(f"environment {wanted['name']} policy inventory: {error}")
+            continue
         actual_policy = sorted(
             [
-                {"name": item["name"], "type": item["type"]}
-                for item in policies
+                {"name": name, "type": policy_type}
+                for name, policy_type in policy_pairs
             ],
             key=lambda item: (item["type"], item["name"]),
         )
@@ -1120,7 +1122,7 @@ def environment_inventory(slug: str) -> dict[str, str]:
     value = api(f"repos/{slug}/environments")
     if (
         not isinstance(value, dict)
-        or not isinstance(value.get("total_count"), int)
+        or type(value.get("total_count")) is not int
         or not isinstance(value.get("environments"), list)
     ):
         raise BootstrapError(
@@ -1140,9 +1142,13 @@ def custom_deployment_rules(slug: str, environment: str) -> list[dict[str, Any]]
     value = api(
         f"repos/{slug}/environments/{environment}/deployment_protection_rules"
     )
+    if not isinstance(value, dict):
+        raise BootstrapError(
+            f"GitHub did not return a JSON object for {environment} custom rules."
+        )
     rules = value.get("custom_deployment_protection_rules")
     count = value.get("total_count")
-    if not isinstance(count, int) or not isinstance(rules, list):
+    if type(count) is not int or not isinstance(rules, list):
         raise BootstrapError(
             f"GitHub did not return a complete custom-rule inventory for {environment}."
         )
@@ -1154,6 +1160,40 @@ def custom_deployment_rules(slug: str, environment: str) -> list[dict[str, Any]]
             f"GitHub returned an invalid custom-rule inventory for {environment}."
         )
     return rules
+
+
+def deployment_policy_inventory(
+    slug: str, environment: str
+) -> list[tuple[str, str]]:
+    value = api(
+        f"repos/{slug}/environments/{environment}/deployment-branch-policies"
+    )
+    if (
+        not isinstance(value, dict)
+        or type(value.get("total_count")) is not int
+        or not isinstance(value.get("branch_policies"), list)
+    ):
+        raise BootstrapError(
+            f"GitHub did not return a complete deployment-policy inventory "
+            f"for {environment}."
+        )
+    policies: list[tuple[str, str]] = []
+    for item in value["branch_policies"]:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("name"), str)
+            or item.get("type") not in {"branch", "tag"}
+        ):
+            raise BootstrapError(
+                f"GitHub returned an invalid deployment policy for {environment}."
+            )
+        policies.append((item["name"], item["type"]))
+    if value["total_count"] != len(policies) or len(set(policies)) != len(policies):
+        raise BootstrapError(
+            f"GitHub returned an incomplete or duplicate deployment-policy "
+            f"inventory for {environment}."
+        )
+    return policies
 
 
 def plan_partial_recovery(
@@ -1251,20 +1291,19 @@ def plan_partial_recovery(
         expected_rule_types = {"branch_policy"}
         if wanted["reviewers"]:
             expected_rule_types.add("required_reviewers")
-        actual_rule_types = {
+        rule_types = [
             rule.get("type") for rule in current.get("protection_rules", [])
-        }
+        ]
+        actual_rule_types = set(rule_types)
+        if len(rule_types) != len(actual_rule_types):
+            raise BootstrapError(
+                f"Existing environment {wanted['name']} has duplicate protection rules."
+            )
         if actual_rule_types != expected_rule_types:
             raise BootstrapError(
                 f"Existing environment {wanted['name']} has unexpected protection rules."
             )
-        policies = api(
-            f"repos/{slug}/environments/{wanted['name']}/deployment-branch-policies"
-        ).get("branch_policies", [])
-        actual = {
-            (item["name"], item["type"])
-            for item in policies
-        }
+        actual = set(deployment_policy_inventory(slug, wanted["name"]))
         expected = {(item["name"], item["type"]) for item in wanted["branches"]}
         if actual - expected:
             raise BootstrapError(
@@ -1339,22 +1378,26 @@ def apply_partial_recovery(
             payload=environment_payload(wanted, user),
         )
     for environment_name, items in plan["add_policies"].items():
-        policies = api(
-            f"repos/{slug}/environments/{environment_name}/deployment-branch-policies"
-        ).get("branch_policies", [])
-        actual = {(item["name"], item["type"]) for item in policies}
+        actual = set(deployment_policy_inventory(slug, environment_name))
+        expected_environment = next(
+            candidate
+            for candidate in baseline["environments"]
+            if candidate["name"] == environment_name
+        )
+        allowed = {
+            (candidate["name"], candidate["type"])
+            for candidate in expected_environment["branches"]
+        }
+        unexpected = actual - allowed
+        if unexpected:
+            raise BootstrapError(
+                f"Unexpected deployment policies appeared for "
+                f"{environment_name}: {sorted(unexpected)!r}"
+            )
         for item in items:
             if (item["name"], item["type"]) in actual:
                 continue
-            expected = next(
-                candidate
-                for candidate in baseline["environments"]
-                if candidate["name"] == environment_name
-            )
-            if (item["name"], item["type"]) not in {
-                (candidate["name"], candidate["type"])
-                for candidate in expected["branches"]
-            }:
+            if (item["name"], item["type"]) not in allowed:
                 raise BootstrapError(
                     f"Recovery plan contains an unapproved policy for {environment_name}."
                 )
