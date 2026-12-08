@@ -30,7 +30,7 @@ API_VERSION = "2026-03-10"
 ACCEPT = "Accept: application/vnd.github+json"
 SEED_PATHS = {
     ".gitignore",
-    "AGENTS.md",
+    "CONTRIBUTING.md",
     "LICENSE",
     "README.md",
     "SECURITY.md",

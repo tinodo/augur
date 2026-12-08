@@ -18,7 +18,6 @@ ROOT = SCRIPT.parents[2]
 API_HOST = "github.com"
 API_VERSION = "2026-03-10"
 NO_REPLY_DOMAIN = chr(64) + "users.noreply.github.com"
-COPILOT_MAILBOX = "223556219+Copilot" + NO_REPLY_DOMAIN
 EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}(?![\w-])")
 GUID = re.compile(
     r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-"
@@ -88,6 +87,17 @@ def git(*arguments: str, binary: bool = False) -> str | bytes:
         message = result.stderr.decode("utf-8", errors="replace").strip()
         raise ScanError(f"git {' '.join(arguments[:2])}: {message}")
     return result.stdout if binary else result.stdout.decode("utf-8", errors="strict")
+
+
+def default_revision() -> str:
+    result = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"],
+        cwd=ROOT,
+        capture_output=True,
+        env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"},
+        check=False,
+    )
+    return "origin/main..HEAD" if result.returncode == 0 else "HEAD"
 
 
 def gh(endpoint: str) -> object:
@@ -219,7 +229,7 @@ def scan_commit(
             literals,
         )
     )
-    approved_mailboxes = {owner_email, COPILOT_MAILBOX}
+    approved_mailboxes = {owner_email}
     findings.extend(
         scan_message(
             message,
@@ -279,10 +289,12 @@ def self_test() -> None:
     ]
     if any(not value for value in labels):
         raise ScanError("A seeded private-data test was not detected.")
-    approved = {"owner-id+owner" + NO_REPLY_DOMAIN, COPILOT_MAILBOX}
+    approved = {"owner-id+owner" + NO_REPLY_DOMAIN}
     allowed_trailer = (
-        "Co-authored-by: Copilot App "
-        f"<{COPILOT_MAILBOX}>"
+        "Co-authored-by: Maintainer "
+        "<owner-id+owner"
+        + NO_REPLY_DOMAIN
+        + ">"
     )
     if scan_message(allowed_trailer, "test trailer", words, approved):
         raise ScanError("An approved no-reply trailer was rejected.")
@@ -303,8 +315,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--commit",
-        default="HEAD",
-        help="A revision or revision range; use origin/main..HEAD before a push.",
+        default=default_revision(),
+        help="A revision or revision range; defaults to outgoing commits after origin/main when available.",
     )
     parser.add_argument(
         "--self-test", action="store_true", help="Run fixed positive and negative checks."
