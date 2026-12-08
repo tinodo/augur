@@ -746,54 +746,8 @@ def apply_environments(
     baseline: dict[str, Any],
     user: dict[str, Any],
 ) -> None:
-    slug = repository_slug(manifest)
-    expected_names = {item["name"] for item in baseline["environments"]}
-    current = api(f"repos/{slug}/environments")
-    extras = {
-        item["name"] for item in current.get("environments", [])
-    } - expected_names
-    if extras:
-        raise BootstrapError(
-            "Unexpected environments exist; refusing to adopt or remove: "
-            + ", ".join(sorted(extras))
-        )
-    for wanted in baseline["environments"]:
-        payload = {
-            "wait_timer": 0,
-            "prevent_self_review": wanted["prevent_self_review"],
-            "reviewers": (
-                [{"type": "User", "id": user["id"]}] if wanted["reviewers"] else []
-            ),
-            "deployment_branch_policy": {
-                "protected_branches": False,
-                "custom_branch_policies": True,
-            },
-        }
-        api(
-            f"repos/{slug}/environments/{wanted['name']}",
-            method="PUT",
-            payload=payload,
-        )
-        policies = api(
-            f"repos/{slug}/environments/{wanted['name']}/deployment-branch-policies"
-        ).get("branch_policies", [])
-        actual = {
-            (item["name"], item["type"])
-            for item in policies
-        }
-        expected = {(item["name"], item["type"]) for item in wanted["branches"]}
-        if actual - expected:
-            raise BootstrapError(
-                f"{wanted['name']} has unexpected deployment policies: "
-                f"{sorted(actual - expected)!r}"
-            )
-        for item in wanted["branches"]:
-            if (item["name"], item["type"]) not in actual:
-                api(
-                    f"repos/{slug}/environments/{wanted['name']}/deployment-branch-policies",
-                    method="POST",
-                    payload=item,
-                )
+    plan = plan_partial_recovery(manifest, baseline, user)
+    apply_partial_recovery(manifest, baseline, user, plan)
 
 
 def rule_problems(
