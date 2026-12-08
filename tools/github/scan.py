@@ -89,7 +89,7 @@ def git(*arguments: str, binary: bool = False) -> str | bytes:
     return result.stdout if binary else result.stdout.decode("utf-8", errors="strict")
 
 
-def default_revision() -> str:
+def default_revision() -> str | None:
     result = subprocess.run(
         ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"],
         cwd=ROOT,
@@ -97,7 +97,12 @@ def default_revision() -> str:
         env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"},
         check=False,
     )
-    return "origin/main..HEAD" if result.returncode == 0 else "HEAD"
+    if result.returncode != 0:
+        return None
+    return (
+        result.stdout.decode("utf-8", errors="strict").strip()
+        + "..HEAD"
+    )
 
 
 def gh(endpoint: str) -> object:
@@ -331,6 +336,10 @@ def main() -> int:
         if args.self_test:
             self_test()
             return 0
+        if args.commit is None:
+            raise ScanError(
+                "No origin/main tracking ref exists; pass an explicit --commit."
+            )
         user = gh("user")
         if not isinstance(user, dict) or not user.get("name"):
             raise ScanError("The owner name is not available from GitHub.")
