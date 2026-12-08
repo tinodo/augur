@@ -30,7 +30,7 @@ API_VERSION = "2026-03-10"
 ACCEPT = "Accept: application/vnd.github+json"
 SEED_PATHS = {
     ".gitignore",
-    "AGENTS.md",
+    "CONTRIBUTING.md",
     "LICENSE",
     "README.md",
     "SECURITY.md",
@@ -431,7 +431,8 @@ def ensure_local_seed(
     tree = set(run(["git", "ls-tree", "-r", "--name-only", "HEAD"]).splitlines())
     if tree != SEED_PATHS:
         raise BootstrapError(
-            "The seed commit must contain exactly: " + ", ".join(sorted(SEED_PATHS))
+            "The seed commit must contain exactly: "
+            + ", ".join(sorted(SEED_PATHS))
         )
     if run(["git", "diff", "--name-only"]).strip():
         raise BootstrapError("Tracked seed files differ from the pinned commit.")

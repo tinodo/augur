@@ -1,6 +1,6 @@
 # Augur
 
-Augur is an AI-driven Azure Monitor autopilot. AI authors the workload monitoring specifications from evidence; the operator does not supply a resource-type alert-rule list.
+Augur is an Azure Monitor autopilot. It derives workload monitoring specifications from evidence through a model; the operator does not supply a resource-type alert-rule list.
 
 **Status:** design preview; not built.
 
