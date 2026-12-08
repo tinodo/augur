@@ -1,0 +1,14 @@
+# Private local records and hygiene word lists
+local/
+
+# Build output
+bin/
+obj/
+_site/
+docs/_site/
+
+# Editor and test state
+.vs/
+TestResults/
+*.user
+*.suo
