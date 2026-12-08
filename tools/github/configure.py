@@ -915,6 +915,18 @@ def verify_environments(
             for rule in actual.get("protection_rules", [])
             if rule.get("type") == "required_reviewers"
         ]
+        expected_rule_types = {"branch_policy"}
+        if wanted["reviewers"]:
+            expected_rule_types.add("required_reviewers")
+        actual_rule_types = [
+            rule.get("type") for rule in actual.get("protection_rules", [])
+        ]
+        if len(actual_rule_types) != len(expected_rule_types) or set(
+            actual_rule_types
+        ) != expected_rule_types:
+            problems.append(
+                f"environment {wanted['name']} protection rule types: mismatch"
+            )
         if wanted["reviewers"]:
             if len(reviewer_rules) != 1:
                 problems.append(
@@ -1121,6 +1133,11 @@ def plan_partial_recovery(
             allow_missing=True,
         )
         if current is None:
+            if wanted["name"] in existing_names:
+                raise BootstrapError(
+                    f"Environment {wanted['name']} appeared in inventory but has no "
+                    "readable detail; the conflicting read is a blocker."
+                )
             plan["create_environments"].append(wanted)
             plan["add_policies"][wanted["name"]] = list(wanted["branches"])
             continue
@@ -1205,23 +1222,38 @@ def apply_partial_recovery(
     plan: dict[str, Any],
 ) -> None:
     slug = repository_slug(manifest)
+    if (
+        plan["create_environments"]
+        and manifest.get("authorization", {}).get(
+            "exclusive_environment_provisioning"
+        )
+        is not True
+    ):
+        raise BootstrapError(
+            "Creating an environment requires the private execution manifest to "
+            "authorize an exclusive provisioning window."
+        )
     if plan["enable_pages_https"]:
         pages = api(f"repos/{slug}/pages")
-        if pages.get("https_enforced") is False:
-            api(
-                f"repos/{slug}/pages",
-                method="PUT",
-                payload={
-                    "build_type": baseline["pages"]["build_type"],
-                    "https_enforced": True,
-                },
+        if (
+            pages.get("build_type") != baseline["pages"]["build_type"]
+            or pages.get("public") is not baseline["pages"]["public"]
+            or pages.get("https_enforced") is not False
+        ):
+            raise BootstrapError(
+                "Pages changed after the recovery preflight; refusing to overwrite it."
             )
-    for wanted in plan["create_environments"]:
-        current = api(
-            f"repos/{slug}/environments/{wanted['name']}",
-            allow_missing=True,
+        api(
+            f"repos/{slug}/pages",
+            method="PUT",
+            payload={"https_enforced": True},
         )
-        if current is not None:
+    for wanted in plan["create_environments"]:
+        current_names = {
+            item["name"]
+            for item in api(f"repos/{slug}/environments").get("environments", [])
+        }
+        if wanted["name"] in current_names:
             raise BootstrapError(
                 f"Environment {wanted['name']} appeared after the recovery preflight."
             )
