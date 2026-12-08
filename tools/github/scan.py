@@ -91,7 +91,7 @@ def git(*arguments: str, binary: bool = False) -> str | bytes:
 
 def default_revision() -> str | None:
     result = subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"],
+        ["git", "show-ref", "--verify", "--hash", "refs/remotes/origin/main"],
         cwd=ROOT,
         capture_output=True,
         env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"},
@@ -99,10 +99,10 @@ def default_revision() -> str | None:
     )
     if result.returncode != 0:
         return None
-    return (
-        result.stdout.decode("utf-8", errors="strict").strip()
-        + "..HEAD"
-    )
+    commit = result.stdout.decode("utf-8", errors="strict").strip()
+    if re.fullmatch(r"[0-9a-f]{40}", commit) is None:
+        raise ScanError("origin/main did not resolve to one exact commit.")
+    return commit + "..HEAD"
 
 
 def gh(endpoint: str) -> object:
