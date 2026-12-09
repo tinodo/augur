@@ -368,6 +368,166 @@ def run_git(checkout: Path, *arguments: str, check: bool = True) -> str:
     ).strip()
 
 
+def verify_full_git_graph(checkout: Path, label: str) -> None:
+    if run_git(checkout, "rev-parse", "--is-shallow-repository") != "false":
+        raise CheckError(f"{label}: shallow repositories are not trusted")
+    grafts_text = run_git(
+        checkout, "rev-parse", "--git-path", "info/grafts"
+    )
+    grafts = Path(grafts_text)
+    if not grafts.is_absolute():
+        grafts = checkout / grafts
+    reject_link_ancestors(grafts, f"{label} graft file")
+    if grafts.exists() and grafts.read_bytes().strip():
+        raise CheckError(f"{label}: grafted histories are not trusted")
+
+
+def raw_commit_parents(checkout: Path, commit: str) -> list[str]:
+    raw = run_git_bytes(checkout, "cat-file", "commit", commit)
+    headers = raw.partition(b"\n\n")[0].splitlines()
+    parents = []
+    for line in headers:
+        if not line.startswith(b"parent "):
+            continue
+        parent = line[7:].decode("ascii")
+        if not COMMIT.fullmatch(parent):
+            raise CheckError(f"commit {commit}: malformed parent object")
+        parents.append(parent)
+    return parents
+
+
+def checkout_changes(checkout: Path) -> list[bytes]:
+    filter_config = run_git_bytes(
+        checkout,
+        "config",
+        "--local",
+        "--includes",
+        "--get-regexp",
+        r"^(filter\..*|core\.attributesfile)$",
+        check=False,
+    )
+    if filter_config.strip():
+        raise CheckError(
+            f"{checkout.name}: local Git filters or attribute overrides "
+            "are not allowed"
+        )
+    indexed = run_git_bytes(checkout, "ls-files", "-v", "-z")
+    for record in filter(None, indexed.split(b"\0")):
+        if len(record) < 3 or record[1:2] != b" " or record[0:1] != b"H":
+            raise CheckError(
+                f"{checkout.name}: tracked index entry hides worktree changes"
+            )
+    index_entries: dict[bytes, tuple[str, str]] = {}
+    staged = run_git_bytes(checkout, "ls-files", "--stage", "-z")
+    for record in filter(None, staged.split(b"\0")):
+        try:
+            header, path = record.split(b"\t", 1)
+            mode, object_id, stage = header.decode("ascii").split()
+        except (ValueError, UnicodeDecodeError) as error:
+            raise CheckError(
+                f"{checkout.name}: malformed index record"
+            ) from error
+        if stage != "0":
+            raise CheckError(
+                f"{checkout.name}: unmerged index entry is not trusted"
+            )
+        index_entries[path] = mode, object_id
+    changes: list[bytes] = []
+    worktree_candidates = list(
+        filter(
+            None,
+            run_git_bytes(
+                checkout,
+                "diff-files",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+                "--name-only",
+                "-z",
+                "--",
+            ).split(b"\0"),
+        )
+    )
+    for raw_path in worktree_candidates:
+        entry = index_entries.get(raw_path)
+        try:
+            path = raw_path.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as error:
+            raise CheckError(
+                f"{checkout.name}: tracked path is not valid UTF-8"
+            ) from error
+        if entry is None:
+            changes.append(raw_path)
+            continue
+        mode, expected = entry
+        target = checkout / path
+        if mode in {"100644", "100755"}:
+            actual = run_git(
+                checkout,
+                "hash-object",
+                f"--path={path}",
+                "--",
+                path,
+            )
+            if actual != expected:
+                changes.append(raw_path)
+        elif mode == "120000":
+            try:
+                raw_target = os.readlink(target).encode("utf-8")
+            except (FileNotFoundError, OSError):
+                changes.append(raw_path)
+                continue
+            # Git stores the symlink target bytes as a blob.
+            if sha256_bytes(raw_target) != sha256_bytes(
+                run_git_bytes(checkout, "cat-file", "blob", expected)
+            ):
+                changes.append(raw_path)
+        elif mode == "160000":
+            if not target.is_dir():
+                changes.append(raw_path)
+                continue
+            submodule_head = run_git(
+                target, "rev-parse", "HEAD", check=False
+            )
+            if (
+                submodule_head != expected
+                or (target / ".git").exists()
+                and checkout_changes(target)
+            ):
+                changes.append(raw_path)
+        else:
+            changes.append(raw_path)
+    changes.extend(
+        filter(
+            None,
+            run_git_bytes(
+                checkout,
+                "diff-index",
+                "--cached",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-only",
+                "-z",
+                "HEAD",
+                "--",
+            ).split(b"\0"),
+        )
+    )
+    changes.extend(
+        filter(
+            None,
+            run_git_bytes(
+                checkout,
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ).split(b"\0"),
+        )
+    )
+    return sorted(set(changes))
+
+
 def parse_remote(remote: str) -> tuple[str, str]:
     value = remote.strip()
     if value.startswith("https://github.com/"):
@@ -376,10 +536,17 @@ def parse_remote(remote: str) -> tuple[str, str]:
         path = value.removeprefix("git" + chr(64) + "github.com:")
     else:
         raise CheckError("origin URL is not a supported GitHub URL")
+    if any(character in path for character in "?#@%"):
+        raise CheckError("origin URL contains an unsupported component")
     if path.endswith(".git"):
         path = path[:-4]
     parts = path.split("/")
-    if len(parts) != 2 or not all(parts):
+    if (
+        len(parts) != 2
+        or not all(
+            re.fullmatch(r"[A-Za-z0-9_.-]+", part) for part in parts
+        )
+    ):
         raise CheckError("origin URL does not identify one GitHub repository")
     return parts[0], parts[1]
 
@@ -759,17 +926,11 @@ def verify_checkouts(
         if not COMMIT.fullmatch(default_ref):
             raise CheckError(f"{row['id']}: invalid default-ref commit")
         branch = run_git(checkout, "branch", "--show-current")
-        status = run_git(
-            checkout,
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-        )
+        changes = checkout_changes(checkout)
         head = run_git(checkout, "rev-parse", "HEAD")
         if not COMMIT.fullmatch(head):
             raise CheckError(f"{row['id']}: invalid HEAD {head!r}")
-        if require_clean and status:
+        if require_clean and changes:
             raise CheckError(f"{row['id']}: dirty checkout")
         if require_default_branch and branch != row["default_branch"]:
             raise CheckError(
@@ -790,7 +951,7 @@ def verify_checkouts(
                 "head": head,
                 "default_ref": default_ref,
                 "head_matches_default_ref": head == default_ref,
-                "clean": not bool(status),
+                "clean": not bool(changes),
             }
         )
     return results
@@ -984,6 +1145,8 @@ def validate_record(
     if not isinstance(value, dict):
         raise CheckError(f"{path}: record must be an object")
     kind = value.get("record_type")
+    if not isinstance(kind, str):
+        raise CheckError(f"{path}: record_type must be a string")
     if kind not in SCHEMA_NAMES:
         raise CheckError(f"{path}: unknown record_type {kind!r}")
     validate_json(value, config.schemas[SCHEMA_NAMES[kind]], path=str(path))
@@ -1001,21 +1164,31 @@ def load_records(config: Config, records_root: Path) -> RecordSet:
     }
     record_ids: set[str] = set()
     record_paths: list[Path] = []
-
-    def walk_error(error: OSError) -> None:
-        raise CheckError(f"Cannot enumerate records directory: {error}") from error
-
-    for directory, directory_names, file_names in os.walk(
-        records_root, followlinks=False, onerror=walk_error
-    ):
-        base = Path(directory)
-        for name in directory_names:
-            candidate = base / name
-            if is_link(candidate):
-                raise CheckError(f"{candidate}: record-directory links are not allowed")
-        for name in file_names:
-            candidate = base / name
-            if name.endswith(".json"):
+    pending = [records_root]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                current = list(entries)
+        except OSError as error:
+            raise CheckError(
+                f"Cannot enumerate records directory: {error}"
+            ) from error
+        for entry in current:
+            try:
+                linked = entry.is_symlink()
+                directory_entry = entry.is_dir(follow_symlinks=False)
+                file_entry = entry.is_file(follow_symlinks=False)
+            except OSError as error:
+                raise CheckError(
+                    f"Cannot classify records entry {entry.path}: {error}"
+                ) from error
+            candidate = Path(entry.path)
+            if linked:
+                raise CheckError(f"{candidate}: record links are not allowed")
+            if directory_entry:
+                pending.append(candidate)
+            elif file_entry and entry.name.endswith(".json"):
                 record_paths.append(candidate)
     for path in sorted(record_paths):
         reject_link_ancestors(path, "record")
@@ -1356,6 +1529,22 @@ def checkout_by_repository(
     return paths
 
 
+def authorized_execution_input_paths(
+    config: Config,
+    package: dict[str, Any],
+    repository: str,
+) -> list[str]:
+    nodes = catalog_nodes(config)
+    allowed = list(package["allowed_paths"])
+    for dependency in package["requires"]:
+        prerequisite = nodes.get(dependency)
+        if prerequisite is None or not dependency.startswith("WP-"):
+            continue
+        if prerequisite["repository"] in {"both", repository}:
+            allowed.extend(prerequisite["allowed_paths"])
+    return allowed
+
+
 def git_tree_records(
     checkout: Path, commit: str, label: str
 ) -> dict[str, tuple[str, str, str]]:
@@ -1386,8 +1575,16 @@ def read_regular_text_blob(
     if mode not in {"100644", "100755"} or object_type != "blob":
         raise CheckError(f"{label}: {path} is not a regular blob")
     raw = run_git_bytes(checkout, "cat-file", "blob", object_id)
-    if b"\0" in raw:
-        raise CheckError(f"{label}: {path} is binary")
+    try:
+        raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as error:
+        raise CheckError(f"{label}: {path} is not UTF-8 text") from error
+    if b"\0" in raw or any(
+        (byte < 0x20 and byte not in {0x09, 0x0A, 0x0D})
+        or byte == 0x7F
+        for byte in raw
+    ):
+        raise CheckError(f"{label}: {path} contains binary control bytes")
     return raw
 
 
@@ -1398,8 +1595,10 @@ def verify_artifact_manifest(
     *,
     require_head: bool = False,
     trusted_tip: str | None = None,
+    execution_input_paths: Iterable[str] = (),
 ) -> None:
     manifest = manifest_record.value
+    verify_full_git_graph(checkout, str(manifest_record.path))
     if manifest["repository"] != package["repository"] and package["repository"] != "both":
         raise CheckError(f"{manifest_record.path}: wrong repository for {package['id']}")
     commit = manifest["commit"]
@@ -1407,6 +1606,11 @@ def verify_artifact_manifest(
     if run_git(checkout, "cat-file", "-t", commit) != "commit":
         raise CheckError(f"{manifest_record.path}: commit field is not a commit")
     base_commit = manifest["base_commit"]
+    parents = raw_commit_parents(checkout, commit)
+    if base_commit is None and parents:
+        raise CheckError(
+            f"{manifest_record.path}: a null base was supplied for a non-root commit"
+        )
     if base_commit is not None:
         run_git(checkout, "cat-file", "-e", f"{base_commit}^{{commit}}")
         if run_git(checkout, "cat-file", "-t", base_commit) != "commit":
@@ -1414,15 +1618,6 @@ def verify_artifact_manifest(
                 f"{manifest_record.path}: base_commit field is not a commit"
             )
         run_git(checkout, "merge-base", "--is-ancestor", base_commit, commit)
-    else:
-        ancestry = run_git(
-            checkout, "rev-list", "--parents", "-n", "1", commit
-        ).split()
-        if ancestry != [commit]:
-            raise CheckError(
-                f"{manifest_record.path}: a null base is allowed only "
-                "for a root commit"
-            )
     if trusted_tip is not None:
         if run_git(checkout, "cat-file", "-t", trusted_tip) != "commit":
             raise CheckError(f"{manifest_record.path}: trusted tip is not a commit")
@@ -1436,13 +1631,7 @@ def verify_artifact_manifest(
     if require_head:
         if run_git(checkout, "rev-parse", "HEAD") != commit:
             raise CheckError(f"{manifest_record.path}: checkout HEAD differs")
-        if run_git(
-            checkout,
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-        ):
+        if checkout_changes(checkout):
             raise CheckError(f"{manifest_record.path}: checkout is dirty")
 
     expected_changes: dict[str, str] = {}
@@ -1527,7 +1716,9 @@ def verify_artifact_manifest(
         )
 
     for item in manifest["files"]:
-        normalized = item["path"]
+        normalized = safe_relative_path(
+            item["path"], f"{manifest_record.path}.files"
+        ).as_posix()
         tree_record = tree_records.get(normalized)
         base_record = base_tree_records.get(normalized)
         if base_record is not None:
@@ -1541,6 +1732,11 @@ def verify_artifact_manifest(
             if tree_record is not None:
                 raise CheckError(
                     f"{manifest_record.path}: delete {normalized} still exists"
+                )
+            if base_record is None:
+                raise CheckError(
+                    f"{manifest_record.path}: delete {normalized} "
+                    "has no base object"
                 )
             continue
         if tree_record is None:
@@ -1564,7 +1760,11 @@ def verify_artifact_manifest(
         normalized = safe_relative_path(
             item["path"], f"{manifest_record.path}.execution_inputs"
         ).as_posix()
-        if not path_allowed(normalized, package["allowed_paths"]):
+        input_paths = [
+            *package["allowed_paths"],
+            *execution_input_paths,
+        ]
+        if not path_allowed(normalized, input_paths):
             raise CheckError(
                 f"{manifest_record.path}: execution input {normalized} "
                 "is outside package file boundaries"
@@ -1639,6 +1839,9 @@ def evaluate_records(
             package,
             checkout,
             trusted_tip=trusted_tips[record.value["repository"]],
+            execution_input_paths=authorized_execution_input_paths(
+                config, package, record.value["repository"]
+            ),
         )
 
     active_evidence = active_record_versions(
@@ -1836,6 +2039,20 @@ def evaluate_records(
                             "operation artifact"
                         ],
                     )
+                elif any(
+                    binding["scope_reference"]
+                    not in record.value["scopes"]
+                    for repository, bindings in approval_bindings.items()
+                    for binding in bindings
+                    for record in present
+                    if record.value["repository"] == repository
+                ):
+                    states[ident] = NodeState(
+                        "not_authorized",
+                        [
+                            "approved scope is absent from package test evidence"
+                        ],
+                    )
                 else:
                     states[ident] = NodeState("passed", [])
             else:
@@ -1873,7 +2090,8 @@ def evaluate_records(
         else:
             required_digests: set[str] = set()
             decision_time = parse_time(decision.value["signed_at"])
-            witnessed_scopes: set[str] = set()
+            all_scope_sets: list[set[str]] = []
+            privileged_scope_sets: list[set[str]] = []
             for dependency in node["requires"]:
                 if dependency.startswith("WP-"):
                     dependency_node = nodes[dependency]
@@ -1894,7 +2112,13 @@ def evaluate_records(
                                 )
                             elif record.value["status"] == "passed":
                                 required_digests.add(record.sha256)
-                                witnessed_scopes.update(record.value["scopes"])
+                                record_scopes = set(record.value["scopes"])
+                                all_scope_sets.append(record_scopes)
+                                if dependency_node["mode"] in {
+                                    "read_only",
+                                    "live",
+                                }:
+                                    privileged_scope_sets.append(record_scopes)
                                 if (
                                     parse_time(record.value["recorded_at"])
                                     > decision_time
@@ -1925,6 +2149,12 @@ def evaluate_records(
                             )
             cited = set(decision.value["evidence_digests"])
             admitted_scopes = set(decision.value.get("scope_references", []))
+            scope_sets = privileged_scope_sets or all_scope_sets
+            witnessed_scopes = (
+                set.intersection(*scope_sets)
+                if scope_sets
+                else set()
+            )
             unsupported_scopes = admitted_scopes - witnessed_scopes
             if node["requires"] and unsupported_scopes:
                 reasons.append(
@@ -2314,6 +2544,9 @@ def verify_ticket(
                 package,
                 checkouts[ticket["repository"]],
                 require_head=True,
+                execution_input_paths=authorized_execution_input_paths(
+                    config, package, ticket["repository"]
+                ),
             )
         except CheckError as error:
             problems.append(f"artifact verification failed: {error}")
@@ -2339,6 +2572,32 @@ def verify_ticket(
             problems.append(
                 f"approval {approval_id} expired during verification"
             )
+    try:
+        final_states = evaluate_records(
+            config,
+            records,
+            workspace_root,
+            final_as_of,
+            verified_approval_ids=verified_approval_ids,
+        )
+        final_package_state = final_states[package["id"]]
+        if final_package_state.status in {
+            "failed",
+            "blocked",
+            "not_authorized",
+        }:
+            problems.append(
+                f"package {package['id']} became "
+                f"{final_package_state.status} during verification"
+            )
+        for dependency in package["requires"]:
+            if final_states[dependency].status != "passed":
+                problems.append(
+                    f"dependency {dependency} became "
+                    f"{final_states[dependency].status} during verification"
+                )
+    except CheckError as error:
+        problems.append(f"final state verification failed: {error}")
     direct_gates = {
         dependency
         for dependency in package["requires"]

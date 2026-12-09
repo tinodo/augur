@@ -80,6 +80,7 @@ class Fixture:
         "WP-006",
         "WP-007",
         "WP-008",
+        "WP-009",
         "WP-010",
         "WP-013",
     }
@@ -92,6 +93,7 @@ class Fixture:
         "WP-005",
         "WP-006",
         "WP-008",
+        "WP-009",
         "WP-013",
         "WP-010",
         "WP-007",
@@ -749,6 +751,7 @@ class CheckExecutionTests(unittest.TestCase):
         ticket: dict[str, Any],
         *,
         states: dict[str, checker.NodeState] | None = None,
+        final_states: dict[str, checker.NodeState] | None = None,
         now_values: list[datetime] | None = None,
     ) -> dict[str, Any]:
         records = self.fixture.records()
@@ -757,6 +760,19 @@ class CheckExecutionTests(unittest.TestCase):
         evaluated_states = states or {
             ident: checker.NodeState("passed", []) for ident in nodes
         }
+        state_evaluation = (
+            patch.object(
+                checker,
+                "evaluate_records",
+                side_effect=[evaluated_states, final_states],
+            )
+            if final_states is not None
+            else patch.object(
+                checker,
+                "evaluate_records",
+                return_value=evaluated_states,
+            )
+        )
         clock = (
             patch.object(checker, "utc_now", side_effect=now_values)
             if now_values is not None
@@ -764,9 +780,7 @@ class CheckExecutionTests(unittest.TestCase):
         )
         with (
             clock,
-            patch.object(
-                checker, "evaluate_records", return_value=evaluated_states
-            ),
+            state_evaluation,
             patch.object(
                 checker,
                 "verify_approval_signatures",
@@ -865,6 +879,11 @@ class CheckExecutionTests(unittest.TestCase):
                 f"https://{secret}@github.com/example/repository.git"
             )
         self.assertNotIn(secret, str(captured.exception))
+        with self.assertRaises(checker.CheckError) as captured:
+            checker.parse_remote(
+                f"https://github.com/example/repository.git?token={secret}"
+            )
+        self.assertNotIn(secret, str(captured.exception))
 
     def test_policy_files_are_parsed_from_the_hashed_bytes(self) -> None:
         with patch.object(
@@ -922,6 +941,41 @@ class CheckExecutionTests(unittest.TestCase):
                 self.fixture.config,
                 self.fixture.workspace,
                 expected_owner=owner,
+                require_clean=True,
+            )
+
+    def test_checkout_rejects_hidden_index_and_filter_changes(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        selected = self.fixture.selected_paths[
+            ("WP-001", "autopilot")
+        ][0]
+        (checkout / selected).write_text(
+            "hidden tracked change\n", encoding="utf-8"
+        )
+        git(checkout, "update-index", "--assume-unchanged", selected)
+        with self.assertRaisesRegex(
+            checker.CheckError, "hides worktree changes"
+        ):
+            checker.verify_checkouts(
+                self.fixture.config,
+                self.fixture.workspace,
+                require_clean=True,
+            )
+        git(checkout, "update-index", "--no-assume-unchanged", selected)
+        git(checkout, "restore", "--worktree", "--", selected)
+        git(
+            checkout,
+            "config",
+            "--local",
+            "filter.private.clean",
+            "external-filter",
+        )
+        with self.assertRaisesRegex(
+            checker.CheckError, "filters or attribute overrides"
+        ):
+            checker.verify_checkouts(
+                self.fixture.config,
+                self.fixture.workspace,
                 require_clean=True,
             )
 
@@ -1061,6 +1115,46 @@ class CheckExecutionTests(unittest.TestCase):
                 checkout,
             )
 
+    def test_artifact_rejects_shallow_and_false_root_history(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        artifact, digest = self.fixture.artifact("WP-001", "autopilot")
+        record_path = (
+            self.fixture.records_root / "artifact-wp-001.json"
+        )
+        record = checker.Record(record_path, digest, artifact)
+
+        false_root = copy.deepcopy(artifact)
+        false_root["record_id"] = "artifact-false-root"
+        false_root["base_commit"] = None
+        with self.assertRaisesRegex(
+            checker.CheckError, "non-root commit"
+        ):
+            checker.verify_artifact_manifest(
+                checker.Record(
+                    self.fixture.root / "false-root.json",
+                    canonical_digest(false_root),
+                    false_root,
+                ),
+                self.fixture.packages["WP-001"],
+                checkout,
+            )
+
+        git_dir = Path(git(checkout, "rev-parse", "--git-dir"))
+        if not git_dir.is_absolute():
+            git_dir = checkout / git_dir
+        (git_dir / "shallow").write_text(
+            f"{git(checkout, 'rev-parse', 'HEAD')}\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(
+            checker.CheckError, "shallow repositories"
+        ):
+            checker.verify_artifact_manifest(
+                record,
+                self.fixture.packages["WP-001"],
+                checkout,
+            )
+
     def test_submodule_change_cannot_be_hidden_by_ignore_setting(self) -> None:
         checkout = self.fixture.paths["autopilot"]
         git(
@@ -1152,7 +1246,7 @@ class CheckExecutionTests(unittest.TestCase):
             "created_at": timestamp(NOW),
             "files": [
                 {
-                    "path": relative,
+                    "path": f"./{relative}",
                     "operation": "delete",
                     "role": "source",
                 }
@@ -1164,6 +1258,49 @@ class CheckExecutionTests(unittest.TestCase):
             checker.verify_artifact_manifest(
                 checker.Record(
                     self.fixture.root / "delete-gitlink.json",
+                    canonical_digest(value),
+                    value,
+                ),
+                self.fixture.packages["WP-001"],
+                checkout,
+            )
+
+    def test_manifest_rejects_binary_base_blob_on_deletion(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        relative = "docs/plan/binary-data.fixture"
+        payload = b"P6\n\xff\xfe\xfd\n1 1\n\x01\x02"
+        (checkout / relative).write_bytes(payload)
+        git(checkout, "add", "--", relative)
+        git(checkout, "commit", "-m", "add binary base fixture")
+        base_commit = git(checkout, "rev-parse", "HEAD")
+        (checkout / relative).unlink()
+        git(checkout, "add", "-u", "--", relative)
+        git(checkout, "commit", "-m", "delete binary base fixture")
+        commit = git(checkout, "rev-parse", "HEAD")
+        value = {
+            "record_type": "artifact_manifest",
+            "schema_version": 1,
+            "record_id": "artifact-delete-binary-base",
+            "plan_version": "1.4",
+            "package_id": "WP-001",
+            "repository": "autopilot",
+            "commit": commit,
+            "base_commit": base_commit,
+            "created_at": timestamp(NOW),
+            "files": [
+                {
+                    "path": relative,
+                    "operation": "delete",
+                    "role": "source",
+                }
+            ],
+        }
+        with self.assertRaisesRegex(
+            checker.CheckError, "not UTF-8 text"
+        ):
+            checker.verify_artifact_manifest(
+                checker.Record(
+                    self.fixture.root / "delete-binary-base.json",
                     canonical_digest(value),
                     value,
                 ),
@@ -1265,6 +1402,83 @@ class CheckExecutionTests(unittest.TestCase):
             ),
             self.fixture.packages["WP-010"],
             checkout,
+        )
+
+    def test_live_inputs_allow_only_authorized_prerequisite_paths(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        package = self.fixture.packages["WP-010"]
+        prerequisite = self.fixture.selected_paths[
+            ("WP-006", "autopilot")
+        ][0]
+        parameter = self.fixture.selected_paths[
+            ("WP-010", "autopilot")
+        ][1]
+        base_commit = git(checkout, "rev-parse", "HEAD")
+        changed_path = "iac/proof/flex/prerequisite-input-change.txt"
+        (checkout / changed_path).write_text(
+            "authorized prerequisite input witness\n",
+            encoding="utf-8",
+        )
+        git(checkout, "add", "--", changed_path)
+        git(checkout, "commit", "-m", "approved input consumption")
+        commit = git(checkout, "rev-parse", "HEAD")
+        changed_raw = git_blob(checkout, commit, changed_path)
+        template_raw = git_blob(checkout, commit, prerequisite)
+        parameter_raw = git_blob(checkout, commit, parameter)
+        value = {
+            "record_type": "artifact_manifest",
+            "schema_version": 1,
+            "record_id": "artifact-prerequisite-input-paths",
+            "plan_version": "1.4",
+            "package_id": "WP-010",
+            "repository": "autopilot",
+            "commit": commit,
+            "base_commit": base_commit,
+            "created_at": timestamp(NOW),
+            "files": [
+                {
+                    "path": changed_path,
+                    "operation": "write",
+                    "role": "source",
+                    "sha256": hashlib.sha256(changed_raw).hexdigest(),
+                    "bytes": len(changed_raw),
+                }
+            ],
+            "execution_inputs": [
+                {
+                    "path": prerequisite,
+                    "role": "template",
+                    "sha256": hashlib.sha256(template_raw).hexdigest(),
+                    "bytes": len(template_raw),
+                },
+                {
+                    "path": parameter,
+                    "role": "parameter",
+                    "sha256": hashlib.sha256(parameter_raw).hexdigest(),
+                    "bytes": len(parameter_raw),
+                },
+            ],
+        }
+        record = checker.Record(
+            self.fixture.root / "artifact-prerequisite-input-paths.json",
+            canonical_digest(value),
+            value,
+        )
+        with self.assertRaisesRegex(
+            checker.CheckError, "outside package file boundaries"
+        ):
+            checker.verify_artifact_manifest(
+                record, package, checkout
+            )
+        checker.verify_artifact_manifest(
+            record,
+            package,
+            checkout,
+            execution_input_paths=(
+                checker.authorized_execution_input_paths(
+                    self.fixture.config, package, "autopilot"
+                )
+            ),
         )
 
     def test_live_inputs_reject_equal_digests(self) -> None:
@@ -1510,6 +1724,44 @@ class CheckExecutionTests(unittest.TestCase):
             any("does not admit ticket scope" in problem for problem in problems)
         )
 
+    def test_g2_scope_must_come_from_cloud_preflight_evidence(self) -> None:
+        self.fixture.pass_g1()
+        wp7 = self.fixture.evidence("WP-007")
+        self.fixture.owner_approval(
+            "O02", "WP-007", repository="autopilot"
+        )
+        wp9 = self.fixture.evidence("WP-009")
+        cloud_only_scope = "cloud-only-scope"
+        for path in wp9:
+            value = json.loads(path.read_text(encoding="utf-8"))
+            value["scopes"] = [
+                AUTHORIZED_SCOPE,
+                cloud_only_scope,
+            ]
+            path.write_text(json.dumps(value), encoding="utf-8")
+        self.fixture.owner_approval("O02", "G2")
+        self.fixture.owner_approval("O11", "G2")
+        witnesses = [
+            self.fixture.records_root / "gate-g1-passed.json",
+            *wp7,
+            *wp9,
+        ]
+        gate_path = self.fixture.gate_decision("G2", witnesses)
+        gate = json.loads(gate_path.read_text(encoding="utf-8"))
+        gate["scope_references"] = [
+            AUTHORIZED_SCOPE,
+            cloud_only_scope,
+        ]
+        gate_path.write_text(json.dumps(gate), encoding="utf-8")
+        states = self.evaluate()
+        self.assertEqual(states["G2"].status, "blocked")
+        self.assertTrue(
+            any(
+                cloud_only_scope in reason
+                for reason in states["G2"].reasons
+            )
+        )
+
     def test_gate_cannot_predate_its_witnesses(self) -> None:
         self.fixture.pass_g1()
         gate_path = self.fixture.records_root / "gate-g1-passed.json"
@@ -1715,6 +1967,35 @@ class CheckExecutionTests(unittest.TestCase):
         self.assertFalse(result["runnable"])
         self.assertTrue(
             any("expired" in problem for problem in result["problems"])
+        )
+
+    def test_ticket_rechecks_prerequisite_owner_approvals(self) -> None:
+        approval = self.fixture.owner_approval("O02", "WP-007")
+        ticket, _ = self.fixture.ticket(
+            "WP-007",
+            approval_ids=[json.loads(approval.read_text())["record_id"]],
+        )
+        initial = {
+            ident: checker.NodeState("passed", [])
+            for ident in checker.catalog_nodes(self.fixture.config)
+        }
+        final = dict(initial)
+        final["G1"] = checker.NodeState(
+            "blocked", ["owner item O03 expired"]
+        )
+        result = self.verify_ticket(
+            ticket,
+            states=initial,
+            final_states=final,
+            now_values=[NOW, NOW + timedelta(minutes=1)],
+        )
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any(
+                "dependency G1 became blocked" in problem
+                for problem in result["problems"]
+            ),
+            result["problems"],
         )
 
     def test_future_manifest_cannot_bind_an_operation(self) -> None:
@@ -1925,6 +2206,17 @@ class CheckExecutionTests(unittest.TestCase):
         with self.assertRaisesRegex(checker.CheckError, "unknown record_type"):
             self.fixture.records()
 
+    def test_nonstring_record_type_is_rejected_as_structured_error(self) -> None:
+        path = self.fixture.records_root / "invalid-record-type.json"
+        path.write_text(
+            json.dumps({"record_type": []}),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(
+            checker.CheckError, "record_type must be a string"
+        ):
+            self.fixture.records()
+
     def test_duplicate_json_keys_are_rejected(self) -> None:
         path = self.fixture.root / "duplicate.json"
         path.write_text('{"record_type":"one","record_type":"two"}', encoding="utf-8")
@@ -1940,13 +2232,46 @@ class CheckExecutionTests(unittest.TestCase):
             checker.canonical_bytes({"value": float("inf")})
 
     def test_records_walk_error_is_not_silently_ignored(self) -> None:
-        def fail_walk(root: Path, followlinks: bool, onerror: Any) -> Any:
-            onerror(PermissionError("fixture denied"))
-            return iter(())
-
-        with patch.object(checker.os, "walk", side_effect=fail_walk):
+        with patch.object(
+            checker.os,
+            "scandir",
+            side_effect=PermissionError("fixture denied"),
+        ):
             with self.assertRaisesRegex(
                 checker.CheckError, "Cannot enumerate records"
+            ):
+                checker.load_records(
+                    self.fixture.config, self.fixture.records_root
+                )
+
+        class Entry:
+            path = str(self.fixture.records_root / "blocked")
+            name = "blocked"
+
+            @staticmethod
+            def is_symlink() -> bool:
+                return False
+
+            @staticmethod
+            def is_dir(*, follow_symlinks: bool) -> bool:
+                raise PermissionError("classification denied")
+
+            @staticmethod
+            def is_file(*, follow_symlinks: bool) -> bool:
+                return False
+
+        class Scan:
+            def __enter__(self) -> list[Entry]:
+                return [Entry()]
+
+            def __exit__(self, *_: object) -> None:
+                return None
+
+        with patch.object(
+            checker.os, "scandir", return_value=Scan()
+        ):
+            with self.assertRaisesRegex(
+                checker.CheckError, "Cannot classify records entry"
             ):
                 checker.load_records(
                     self.fixture.config, self.fixture.records_root
