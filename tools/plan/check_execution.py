@@ -379,6 +379,7 @@ def run_git_bytes(
     *arguments: str,
     check: bool = True,
     input_bytes: bytes | None = None,
+    env_extra: dict[str, str] | None = None,
 ) -> bytes:
     configuration = [
         "-c",
@@ -391,6 +392,9 @@ def run_git_bytes(
     if os.name == "nt":
         configuration.extend(["-c", "core.autocrlf=true"])
     try:
+        environment = git_environment()
+        if env_extra:
+            environment.update(env_extra)
         result = subprocess.run(
             [
                 find_git(),
@@ -401,7 +405,7 @@ def run_git_bytes(
             cwd=checkout,
             capture_output=True,
             input=input_bytes,
-            env=git_environment(),
+            env=environment,
             check=False,
             timeout=COMMAND_TIMEOUT_SECONDS,
         )
@@ -419,8 +423,15 @@ def run_git_bytes(
     return result.stdout
 
 
-def run_git(checkout: Path, *arguments: str, check: bool = True) -> str:
-    return run_git_bytes(checkout, *arguments, check=check).decode(
+def run_git(
+    checkout: Path,
+    *arguments: str,
+    check: bool = True,
+    env_extra: dict[str, str] | None = None,
+) -> str:
+    return run_git_bytes(
+        checkout, *arguments, check=check, env_extra=env_extra
+    ).decode(
         "utf-8", errors="strict"
     ).strip()
 
@@ -430,10 +441,13 @@ def run_git_ordinary_bytes(
     *arguments: str,
     check: bool = True,
     input_bytes: bytes | None = None,
+    env_extra: dict[str, str] | None = None,
 ) -> bytes:
     environment = os.environ.copy()
     environment["GIT_TERMINAL_PROMPT"] = "0"
     environment["GIT_NO_LAZY_FETCH"] = "1"
+    if env_extra:
+        environment.update(env_extra)
     try:
         result = subprocess.run(
             [
@@ -507,7 +521,30 @@ def raw_commit_parents(checkout: Path, commit: str) -> list[str]:
     return parents
 
 
-def checkout_changes(checkout: Path) -> list[bytes]:
+def checkout_changes(
+    checkout: Path, expected_commit: str | None = None
+) -> list[bytes]:
+    if expected_commit is None:
+        expected_commit = run_git(checkout, "rev-parse", "HEAD")
+    if not COMMIT.fullmatch(expected_commit):
+        raise CheckError(f"{checkout.name}: invalid pinned HEAD")
+    index_path_text = run_git(checkout, "rev-parse", "--git-path", "index")
+    index_path = Path(index_path_text)
+    if not index_path.is_absolute():
+        index_path = checkout / index_path
+    reject_link_ancestors(index_path, f"{checkout.name} index")
+    if not index_path.is_file() or is_link(index_path):
+        raise CheckError(f"{checkout.name}: index is missing or is a link")
+    index_before = read_bytes(index_path)
+    materialization = tempfile.TemporaryDirectory(
+        prefix="augur-checkout-"
+    )
+    materialization_root = Path(materialization.name)
+    materialized = materialization_root / "files"
+    materialized.mkdir()
+    pinned_index = materialization_root / "pinned-index"
+    pinned_index.write_bytes(index_before)
+    index_environment = {"GIT_INDEX_FILE": str(pinned_index)}
     filter_config = run_git_bytes(
         checkout,
         "config",
@@ -540,14 +577,26 @@ def checkout_changes(checkout: Path) -> list[bytes]:
         raise CheckError(
             f"{checkout.name}: local Git info attributes are not allowed"
         )
-    indexed = run_git_bytes(checkout, "ls-files", "-v", "-z")
+    indexed = run_git_bytes(
+        checkout,
+        "ls-files",
+        "-v",
+        "-z",
+        env_extra=index_environment,
+    )
     for record in filter(None, indexed.split(b"\0")):
         if len(record) < 3 or record[1:2] != b" " or record[0:1] != b"H":
             raise CheckError(
                 f"{checkout.name}: tracked index entry hides worktree changes"
             )
     index_entries: dict[bytes, tuple[str, str]] = {}
-    staged = run_git_bytes(checkout, "ls-files", "--stage", "-z")
+    staged = run_git_bytes(
+        checkout,
+        "ls-files",
+        "--stage",
+        "-z",
+        env_extra=index_environment,
+    )
     for record in filter(None, staged.split(b"\0")):
         try:
             header, path = record.split(b"\t", 1)
@@ -594,10 +643,6 @@ def checkout_changes(checkout: Path) -> list[bytes]:
                     f"Git attribute {attribute.decode('ascii')}: "
                     f"{path.decode('utf-8', errors='replace')}"
                 )
-    materialization = tempfile.TemporaryDirectory(
-        prefix="augur-checkout-"
-    )
-    materialized = Path(materialization.name)
     if regular_paths:
         run_git_ordinary_bytes(
             checkout,
@@ -607,6 +652,7 @@ def checkout_changes(checkout: Path) -> list[bytes]:
             "-z",
             f"--prefix={materialized}{os.sep}",
             input_bytes=b"\0".join(regular_paths) + b"\0",
+            env_extra=index_environment,
         )
     changes: list[bytes] = []
     for raw_path, entry in index_entries.items():
@@ -675,8 +721,9 @@ def checkout_changes(checkout: Path) -> list[bytes]:
                 "--no-textconv",
                 "--name-only",
                 "-z",
-                "HEAD",
+                expected_commit,
                 "--",
+                env_extra=index_environment,
             ).split(b"\0"),
         )
     )
@@ -689,9 +736,15 @@ def checkout_changes(checkout: Path) -> list[bytes]:
                 "--others",
                 "--exclude-standard",
                 "-z",
+                env_extra=index_environment,
             ).split(b"\0"),
         )
     )
+    index_after = read_bytes(index_path)
+    if sha256_bytes(index_after) != sha256_bytes(index_before):
+        raise CheckError(f"{checkout.name}: Git index changed during verification")
+    if run_git(checkout, "rev-parse", "HEAD") != expected_commit:
+        raise CheckError(f"{checkout.name}: HEAD changed during verification")
     result = sorted(set(changes))
     materialization.cleanup()
     return result
@@ -1220,10 +1273,10 @@ def verify_checkouts(
         if not COMMIT.fullmatch(default_ref):
             raise CheckError(f"{row['id']}: invalid default-ref commit")
         branch = run_git(checkout, "branch", "--show-current")
-        changes = checkout_changes(checkout)
         head = run_git(checkout, "rev-parse", "HEAD")
         if not COMMIT.fullmatch(head):
             raise CheckError(f"{row['id']}: invalid HEAD {head!r}")
+        changes = checkout_changes(checkout, head)
         if require_clean and changes:
             raise CheckError(f"{row['id']}: dirty checkout")
         if require_default_branch and branch != row["default_branch"]:
@@ -2049,7 +2102,7 @@ def verify_artifact_manifest(
     if require_head:
         if run_git(checkout, "rev-parse", "HEAD") != commit:
             raise CheckError(f"{manifest_record.path}: checkout HEAD differs")
-        if checkout_changes(checkout):
+        if checkout_changes(checkout, commit):
             raise CheckError(f"{manifest_record.path}: checkout is dirty")
 
     expected_changes: dict[str, str] = {}
