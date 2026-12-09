@@ -1,0 +1,61 @@
+# Execution records and pins
+
+This directory describes the offline verifier for Augur. The verifier checks; it does not grant access, approve a gate, deploy, or run an action.
+
+## What is pinned
+
+- The IDEA, DESIGN, PLAN, work-package source, and this package.
+- The Herald and Augur checkout registrations.
+- The package and gate dependency graph.
+- The four record schemas: package evidence, owner/gate approval, immutable artifact manifest, and protected execution ticket.
+
+The full governance sources and real records stay outside the public repositories. A command receives the approved private governance root and records directory for one run; their paths are never committed here.
+
+## Checks
+
+From the Augur repository:
+
+```text
+python tools\plan\check_execution.py verify \
+  --governance-root <approved-private-root> \
+  --workspace-root <approved-workspace-root> \
+  --expected-owner <github-owner> \
+  --require-clean
+
+python tools\plan\check_execution.py status \
+  --governance-root <approved-private-root> \
+  --workspace-root <approved-workspace-root> \
+  --records-dir <approved-private-records>
+
+python tools\plan\check_execution.py ticket \
+  --governance-root <approved-private-root> \
+  --workspace-root <approved-workspace-root> \
+  --records-dir <approved-private-records> \
+  --ticket <approved-private-ticket.json> \
+  --owner-allowed-signers <approved-private-allowed-signers> \
+  --owner-signature-identity <owner-signing-identity> \
+  --owner-signature-namespace <owner-signing-namespace>
+```
+
+`ticket` can only report whether a ticket is runnable. It uses the actual UTC clock; `--as-of` is available only for diagnostic status output, never for a runnable verdict. The command returns no credential and performs no network, Azure, GitHub, release, or deployment action.
+
+The owner provisions the external allowed-signers file and detached signatures; this package does not create, import, rotate, or publish a signing key. A status report without an owner trust anchor can show structure and unsigned readiness gaps, but it cannot pass a signed gate or make a ticket runnable.
+
+## Record invariants
+
+- A record with an unknown package, gate, owner item, test ID, source pin, or mode is rejected.
+- A package needs all of its numbered tests and all of its prerequisites.
+- A package whose plan boundary is `both` needs independent evidence from Herald and Augur.
+- A blocked or failed prerequisite never satisfies a later package or gate.
+- A blocked record remains blocked until a later explicit `supersedes` chain replaces it; ambiguous parallel records are rejected.
+- Every ticket has a signed operation-bound authorization. Packages with listed owner items use their exact signed owner-item approvals; ownerless repository packages use a signed `operation_approval`.
+- A package passed with `read_only`, `repository`, or `live` mode cannot rely on weaker offline evidence.
+- Every required test for one package and repository must use one commit and artifact manifest; multiple required owner approvals for that package/repository must bind the same operation.
+- A gate needs current owner signatures, a current owner decision, approvals for every named owner item, and the exact required witness digests. An unrelated or incomplete witness set cannot pass the gate.
+- A ticket needs current signed approvals, an operation binding to its exact repository, action, scope reference, commit, artifact digest, distinct template/parameter digests where mutation is allowed, a clean current checkout, and a verified manifest.
+- Artifact bytes are read from the pinned Git commit and checked by SHA-256 and byte count.
+- An artifact manifest proves the complete base-to-head change set. Unlisted additions, modifications, deletions, renames, symlinks, binaries, and out-of-bound paths are rejected.
+- JSON configuration and record identities use canonical JSON SHA-256, so CRLF and LF line endings do not change a pin.
+- A changed source pin, stale evidence, malformed approval, expired ticket, wrong repository, wrong action mode, missing parameter digest, or dirty checkout produces no runnable ticket.
+
+The records checked by this package are private operating data. Do not put real scope identifiers, credentials, proof output, or owner decisions in public test fixtures or public documentation.

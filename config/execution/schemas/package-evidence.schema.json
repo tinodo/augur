@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Package test evidence",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "record_type",
+    "schema_version",
+    "record_id",
+    "plan_version",
+    "node_id",
+    "repository",
+    "test_id",
+    "status",
+    "evidence_class",
+    "recorded_at",
+    "source_commit",
+    "source_pins_sha256",
+    "artifact_manifest_sha256",
+    "expected_result",
+    "observed_result",
+    "scopes",
+    "identity_references",
+    "reviewed_by"
+  ],
+  "properties": {
+    "record_type": {
+      "const": "package_test"
+    },
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "record_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120,
+      "pattern": "^[A-Za-z0-9._-]+$"
+    },
+    "supersedes": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]+$"
+    },
+    "plan_version": {
+      "const": "1.4"
+    },
+    "node_id": {
+      "type": "string",
+      "pattern": "^WP-[0-9]{3}$"
+    },
+    "repository": {
+      "enum": [
+        "feed",
+        "autopilot"
+      ]
+    },
+    "test_id": {
+      "type": "string",
+      "pattern": "^WP-[0-9]{3}\\.T[0-9]{2}$"
+    },
+    "status": {
+      "enum": [
+        "passed",
+        "failed",
+        "blocked",
+        "in_progress",
+        "not_authorized"
+      ]
+    },
+    "evidence_class": {
+      "enum": [
+        "offline",
+        "read_only",
+        "live"
+      ]
+    },
+    "recorded_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "source_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "source_pins_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "artifact_manifest_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "expected_result": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000
+    },
+    "observed_result": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000
+    },
+    "scopes": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+      }
+    },
+    "identity_references": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+      }
+    },
+    "reviewed_by": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    }
+  }
+}

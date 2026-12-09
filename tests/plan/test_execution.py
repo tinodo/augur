@@ -1,0 +1,1729 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import copy
+import hashlib
+import io
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from argparse import Namespace
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
+from pathlib import Path, PurePosixPath
+from typing import Any
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools" / "plan"))
+import check_execution as checker  # noqa: E402
+
+
+NOW = datetime(2026, 12, 8, 18, 0, tzinfo=timezone.utc)
+SCHEMA_RECORDS = {
+    "package_test": "package-evidence.schema.json",
+    "approval": "approval.schema.json",
+    "artifact_manifest": "artifact-manifest.schema.json",
+}
+ACTION_FOR_FIXTURE_MODE = {
+    "repository": "github_admin",
+    "read_only": "read_only_azure",
+    "live": "mutate_azure",
+}
+
+
+def canonical_digest(value: dict[str, Any]) -> str:
+    return hashlib.sha256(checker.canonical_bytes(value)).hexdigest()
+
+
+def timestamp(value: datetime) -> str:
+    return value.isoformat().replace("+00:00", "Z")
+
+
+def git(path: Path, *arguments: str, binary: bool = False) -> str | bytes:
+    result = subprocess.run(
+        ["git", *arguments],
+        cwd=path,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode:
+        raise AssertionError(
+            f"git {' '.join(arguments)} failed: "
+            f"{result.stderr.decode('utf-8', errors='replace')}"
+        )
+    return result.stdout if binary else result.stdout.decode().strip()
+
+
+def git_blob(path: Path, commit: str, relative: str) -> bytes:
+    raw = git(path, "show", f"{commit}:{relative}", binary=True)
+    if not isinstance(raw, bytes):
+        raise AssertionError("git show returned text")
+    return raw
+
+
+class Fixture:
+    PACKAGE_FIXTURE_IDS = {
+        "WP-012",
+        "WP-001",
+        "WP-002",
+        "WP-003",
+        "WP-004",
+        "WP-005",
+        "WP-006",
+        "WP-007",
+        "WP-008",
+        "WP-010",
+        "WP-013",
+    }
+    PACKAGE_FIXTURE_ORDER = (
+        "WP-012",
+        "WP-001",
+        "WP-002",
+        "WP-003",
+        "WP-004",
+        "WP-005",
+        "WP-006",
+        "WP-008",
+        "WP-013",
+        "WP-010",
+        "WP-007",
+    )
+
+    def __init__(self, temporary: str) -> None:
+        self.root = Path(temporary)
+        self.workspace = self.root / "workspace"
+        self.records_root = self.root / "records"
+        self.workspace.mkdir()
+        self.records_root.mkdir()
+        self.config = checker.load_config()
+        self.packages = {
+            row["id"]: row for row in self.config.catalog["packages"]
+        }
+        self.paths = {
+            "autopilot": self.workspace / "augur",
+            "feed": self.workspace / "herald",
+        }
+        self.commits: dict[str, str] = {}
+        self.package_commits: dict[
+            tuple[str, str], tuple[str | None, str]
+        ] = {}
+        self.manifests: dict[str, tuple[dict[str, Any], str]] = {}
+        self.record_ids: set[str] = set()
+        self._init_repositories()
+
+    @classmethod
+    def from_template(cls, template: "Fixture", temporary: str) -> "Fixture":
+        result = cls.__new__(cls)
+        result.root = Path(temporary)
+        result.workspace = result.root / "workspace"
+        result.records_root = result.root / "records"
+        result.workspace.mkdir()
+        result.records_root.mkdir()
+        result.config = template.config
+        result.packages = template.packages
+        result.paths = {
+            repository: result.workspace / checkout.name
+            for repository, checkout in template.paths.items()
+        }
+        for repository, source in template.paths.items():
+            shutil.copytree(source, result.paths[repository])
+        result.commits = dict(template.commits)
+        result.package_commits = dict(template.package_commits)
+        result.selected_paths = dict(template.selected_paths)
+        result.manifests = {}
+        result.record_ids = set()
+        return result
+
+    def _init_repositories(self) -> None:
+        selected: dict[tuple[str, str], list[str]] = {}
+        for repository, checkout in self.paths.items():
+            checkout.mkdir(parents=True)
+            git(checkout, "init", "-b", "main")
+            git(checkout, "config", "user.name", "Fixture")
+            git(
+                checkout,
+                "config",
+                "user.email",
+                "fixture" + chr(64) + "example.invalid",
+            )
+            git(checkout, "commit", "--allow-empty", "-m", "base")
+            owner = "ti" + "nodo"
+            repository_name = "herald" if repository == "feed" else "augur"
+            git(
+                checkout,
+                "remote",
+                "add",
+                "origin",
+                f"https://github.com/{owner}/{repository_name}.git",
+            )
+            git(checkout, "update-ref", "refs/remotes/origin/main", "HEAD")
+            self.commits[repository] = git(checkout, "rev-parse", "HEAD")
+        for package_id in self.PACKAGE_FIXTURE_ORDER:
+            package = self.packages[package_id]
+            relative = self.fixture_path(package["allowed_paths"][0])
+            relatives = [relative]
+            if package["mode"] == "live":
+                relatives.append(
+                    str(PurePosixPath(relative).with_name("parameters.fixture.json"))
+                )
+            repositories = (
+                ["feed", "autopilot"]
+                if package["repository"] == "both"
+                else [self.repository_for(package_id)]
+            )
+            for repository in repositories:
+                checkout = self.paths[repository]
+                selected[(package_id, repository)] = relatives
+                for index, item in enumerate(relatives):
+                    target = checkout / item
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(
+                        f"fixture {index + 1} for {item}\n", encoding="utf-8"
+                    )
+                base = git(checkout, "rev-parse", "HEAD")
+                git(checkout, "add", "--", *relatives)
+                git(checkout, "commit", "-m", f"fixture {package_id}")
+                commit = git(checkout, "rev-parse", "HEAD")
+                self.commits[repository] = commit
+                self.package_commits[(package_id, repository)] = base, commit
+        for repository, checkout in self.paths.items():
+            git(
+                checkout,
+                "update-ref",
+                "refs/remotes/origin/main",
+                self.commits[repository],
+            )
+        self.selected_paths = selected
+
+    @staticmethod
+    def fixture_path(pattern: str) -> str:
+        value = pattern.replace("\\", "/")
+        value = value.replace("*", "fixture").replace("[", "x").replace("]", "x")
+        name = PurePosixPath(value)
+        files = {
+            "LICENSE",
+            "README.md",
+            "SECURITY.md",
+            "AGENTS.md",
+            ".gitignore",
+            ".gitattributes",
+            "CODEOWNERS",
+            "CONTRIBUTING.md",
+            "global.json",
+            "Directory.Build.props",
+            "Directory.Packages.props",
+            "packages.lock.json",
+        }
+        if name.name in files or "." in name.name:
+            return str(name)
+        return str(name / "fixture.txt")
+
+    def repository_for(self, package_id: str) -> str:
+        package = self.packages[package_id]
+        return "feed" if package["repository"] == "feed" else "autopilot"
+
+    def write(self, value: dict[str, Any]) -> Path:
+        record_id = value.get("record_id", value.get("ticket_id"))
+        if not isinstance(record_id, str):
+            raise AssertionError("record has no ID")
+        if record_id in self.record_ids:
+            raise AssertionError(f"duplicate fixture record ID: {record_id}")
+        self.record_ids.add(record_id)
+        path = self.records_root / f"{record_id}.json"
+        path.write_text(
+            json.dumps(value, indent=2, ensure_ascii=True) + "\n",
+            encoding="utf-8",
+        )
+        return path
+
+    def artifact(
+        self, package_id: str, repository: str | None = None
+    ) -> tuple[dict[str, Any], str]:
+        repository = repository or self.repository_for(package_id)
+        cache_key = f"{package_id}/{repository}"
+        if cache_key in self.manifests:
+            return self.manifests[cache_key]
+        checkout = self.paths[repository]
+        relatives = self.selected_paths[(package_id, repository)]
+        base_commit, commit = self.package_commits[(package_id, repository)]
+        package = self.packages[package_id]
+        files = []
+        for index, relative in enumerate(relatives):
+            raw = git(
+                checkout,
+                "show",
+                f"{commit}:{relative}",
+                binary=True,
+            )
+            if not isinstance(raw, bytes):
+                raise AssertionError("git show returned text")
+            role = "source"
+            if package["mode"] == "live":
+                role = "template" if index == 0 else "parameter"
+            files.append(
+                {
+                    "path": relative,
+                    "operation": "write",
+                    "role": role,
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "bytes": len(raw),
+                }
+            )
+        suffix = (
+            f"-{repository}" if package["repository"] == "both" else ""
+        )
+        value = {
+            "record_type": "artifact_manifest",
+            "schema_version": 1,
+            "record_id": f"artifact-{package_id.lower()}{suffix}",
+            "plan_version": "1.4",
+            "package_id": package_id,
+            "repository": repository,
+            "commit": commit,
+            "base_commit": base_commit,
+            "created_at": timestamp(NOW - timedelta(hours=1)),
+            "files": files,
+        }
+        path = self.write(value)
+        result = value, checker.sha256_bytes(checker.canonical_bytes(value))
+        self.manifests[cache_key] = result
+        return result
+
+    def evidence(
+        self,
+        package_id: str,
+        *,
+        status: str = "passed",
+        plan_version: str = "1.4",
+    ) -> list[Path]:
+        package = self.packages[package_id]
+        repositories = (
+            ["feed", "autopilot"]
+            if package["repository"] == "both"
+            else [package["repository"]]
+        )
+        paths = []
+        for repository in repositories:
+            artifact, artifact_digest = self.artifact(package_id, repository)
+            for index, test_id in enumerate(
+                package["expected_test_ids"], start=1
+            ):
+                suffix = (
+                    f"-{repository}" if package["repository"] == "both" else ""
+                )
+                value = {
+                    "record_type": "package_test",
+                    "schema_version": 1,
+                    "record_id": (
+                        f"evidence-{package_id.lower()}{suffix}-{index:02d}"
+                    ),
+                    "plan_version": plan_version,
+                    "node_id": package_id,
+                    "repository": repository,
+                    "test_id": test_id,
+                    "status": status,
+                    "evidence_class": (
+                        "live"
+                        if package["mode"] in {"live", "repository"}
+                        else (
+                            "read_only"
+                            if package["mode"] == "read_only"
+                            else "offline"
+                        )
+                    ),
+                    "recorded_at": timestamp(NOW - timedelta(minutes=30)),
+                    "source_commit": artifact["commit"],
+                    "source_pins_sha256": self.config.pins_sha256,
+                    "artifact_manifest_sha256": artifact_digest,
+                    "expected_result": "The package witness passes.",
+                    "observed_result": f"The fixture reports {status}.",
+                    "scopes": [],
+                    "identity_references": [],
+                    "reviewed_by": "WP-001 unit test",
+                }
+                paths.append(self.write(value))
+        return paths
+
+    def owner_approval(
+        self,
+        owner_item: str,
+        scope: str,
+        *,
+        decision: str = "approved",
+        expires: datetime | None = None,
+        repository: str | None = None,
+    ) -> Path:
+        suffix = f"-{repository}" if repository is not None else ""
+        value: dict[str, Any] = {
+            "record_type": "approval",
+            "schema_version": 1,
+            "record_id": (
+                f"approval-{owner_item.lower()}-{scope.lower()}{suffix}"
+            ),
+            "plan_version": "1.4",
+            "kind": "owner_item",
+            "subject_id": owner_item,
+            "scope_id": scope,
+            "decision": decision,
+            "source_pins_sha256": self.config.pins_sha256,
+            "evidence_digests": [],
+            "signed_at": timestamp(NOW - timedelta(hours=1)),
+            "valid_until": timestamp(expires or NOW + timedelta(days=1)),
+            "signed_by": "owner",
+        }
+        if scope.startswith("WP-"):
+            repository = repository or self.repository_for(scope)
+            artifact, artifact_digest = self.artifact(scope, repository)
+            package = self.packages[scope]
+            action = {
+                "repository": "github_admin",
+                "read_only": "read_only_azure",
+                "live": "mutate_azure",
+            }[package["mode"]]
+            operation: dict[str, Any] = {
+                "action": action,
+                "repository": artifact["repository"],
+                "scope_reference": "authorized-development-fixture",
+                "source_commit": artifact["commit"],
+                "artifact_manifest_sha256": artifact_digest,
+            }
+            if package["mode"] == "live":
+                operation["parameter_manifest_sha256"] = next(
+                    item["sha256"]
+                    for item in artifact["files"]
+                    if item["role"] == "parameter"
+                )
+                operation["template_manifest_sha256"] = next(
+                    item["sha256"]
+                    for item in artifact["files"]
+                    if item["role"] == "template"
+                )
+            value["operation_binding"] = operation
+        return self.write(value)
+
+    def operation_approval(
+        self,
+        package_id: str,
+        *,
+        repository: str | None = None,
+        decision: str = "approved",
+        artifact_record: tuple[dict[str, Any], str] | None = None,
+    ) -> Path:
+        package = self.packages[package_id]
+        if package["owner_needs"]:
+            raise AssertionError("operation approval belongs to ownerless packages")
+        repository = repository or self.repository_for(package_id)
+        artifact, artifact_digest = (
+            artifact_record
+            or self.artifact(package_id, repository)
+        )
+        binding = {
+            "action": ACTION_FOR_FIXTURE_MODE[package["mode"]],
+            "repository": artifact["repository"],
+            "scope_reference": "authorized-development-fixture",
+            "source_commit": artifact["commit"],
+            "artifact_manifest_sha256": artifact_digest,
+        }
+        if package["mode"] == "live":
+            binding["parameter_manifest_sha256"] = next(
+                item["sha256"]
+                for item in artifact["files"]
+                if item["role"] == "parameter"
+            )
+            binding["template_manifest_sha256"] = next(
+                item["sha256"]
+                for item in artifact["files"]
+                if item["role"] == "template"
+            )
+        value = {
+            "record_type": "approval",
+            "schema_version": 1,
+            "record_id": (
+                f"operation-{package_id.lower()}-{repository}"
+            ),
+            "plan_version": "1.4",
+            "kind": "operation_approval",
+            "subject_id": "OWNER",
+            "scope_id": package_id,
+            "decision": decision,
+            "source_pins_sha256": self.config.pins_sha256,
+            "evidence_digests": [],
+            "operation_binding": binding,
+            "signed_at": timestamp(NOW),
+            "valid_until": timestamp(NOW + timedelta(days=1)),
+            "signed_by": "owner",
+        }
+        return self.write(value)
+
+    def signing_trust(self) -> tuple[Path, str, str]:
+        identity = "owner"
+        namespace = "augur-execution-approval"
+        private_key = self.root / "owner-signing-key"
+        allowed_signers = self.root / "allowed-signers"
+        subprocess.run(
+            [
+                checker.find_ssh_keygen(),
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-f",
+                str(private_key),
+            ],
+            capture_output=True,
+            check=True,
+        )
+        public_key = Path(str(private_key) + ".pub").read_text(
+            encoding="utf-8"
+        ).strip()
+        allowed_signers.write_text(
+            f"{identity} {public_key}\n", encoding="utf-8"
+        )
+        records = self.records()
+        for record in records.approvals:
+            message = self.root / f"signature-{record.value['record_id']}"
+            message.write_bytes(checker.canonical_bytes(record.value))
+            subprocess.run(
+                [
+                    checker.find_ssh_keygen(),
+                    "-Y",
+                    "sign",
+                    "-f",
+                    str(private_key),
+                    "-n",
+                    namespace,
+                    str(message),
+                ],
+                capture_output=True,
+                check=True,
+            )
+            Path(str(message) + ".sig").replace(
+                record.path.with_name(record.path.name + ".sig")
+            )
+        return allowed_signers, identity, namespace
+
+    def gate_decision(
+        self, gate: str, evidence_paths: list[Path] | None = None
+    ) -> Path:
+        digests = [
+            checker.sha256_bytes(
+                checker.canonical_bytes(
+                    json.loads(path.read_text(encoding="utf-8"))
+                )
+            )
+            for path in evidence_paths or []
+        ]
+        value = {
+            "record_type": "approval",
+            "schema_version": 1,
+            "record_id": f"gate-{gate.lower()}-passed",
+            "plan_version": "1.4",
+            "kind": "gate_decision",
+            "subject_id": gate,
+            "scope_id": gate,
+            "decision": "passed",
+            "source_pins_sha256": self.config.pins_sha256,
+            "evidence_digests": digests,
+            "signed_at": timestamp(NOW),
+            "valid_until": timestamp(NOW + timedelta(days=1)),
+            "signed_by": "owner",
+        }
+        return self.write(value)
+
+    def records(self) -> checker.RecordSet:
+        return checker.load_records(self.config, self.records_root)
+
+    def verified_approval_ids(
+        self, records: checker.RecordSet
+    ) -> set[str]:
+        return {record.value["record_id"] for record in records.approvals}
+
+    def pass_g0_and_wp012(self) -> Path:
+        wp12 = self.evidence("WP-012")
+        self.owner_approval("O01", "G0")
+        self.owner_approval("O11", "G0")
+        self.gate_decision("G0")
+        return wp12[0]
+
+    def pass_g1(self) -> None:
+        self.pass_g0_and_wp012()
+        for package_id in (
+            "WP-001",
+            "WP-002",
+            "WP-003",
+            "WP-004",
+            "WP-005",
+            "WP-006",
+            "WP-008",
+            "WP-013",
+        ):
+            self.evidence(package_id)
+        self.owner_approval("O11", "G1")
+        self.owner_approval("O03", "G1")
+        witnesses = []
+        g1 = next(
+            gate for gate in self.config.catalog["gates"] if gate["id"] == "G1"
+        )
+        for dependency in g1["requires"]:
+            if dependency.startswith("G"):
+                witnesses.append(
+                    self.records_root
+                    / f"gate-{dependency.lower()}-passed.json"
+                )
+                continue
+            if not dependency.startswith("WP-"):
+                continue
+            package = self.packages[dependency]
+            repositories = (
+                ["feed", "autopilot"]
+                if package["repository"] == "both"
+                else [package["repository"]]
+            )
+            for repository in repositories:
+                suffix = (
+                    f"-{repository}" if package["repository"] == "both" else ""
+                )
+                for index in range(1, len(package["expected_test_ids"]) + 1):
+                    witnesses.append(
+                        self.records_root
+                        / (
+                            f"evidence-{dependency.lower()}"
+                            f"{suffix}-{index:02d}.json"
+                        )
+                    )
+        self.gate_decision("G1", witnesses)
+
+    def ticket(
+        self,
+        package_id: str,
+        *,
+        approval_ids: list[str] | None = None,
+        dirty: bool = False,
+    ) -> tuple[dict[str, Any], Path]:
+        artifact, artifact_digest = self.artifact(package_id)
+        if dirty:
+            checkout = self.paths[artifact["repository"]]
+            path = checkout / artifact["files"][0]["path"]
+            path.write_text(path.read_text(encoding="utf-8") + "dirty\n", encoding="utf-8")
+        package = self.packages[package_id]
+        mode = package["mode"]
+        action = {
+            "repository": "github_admin",
+            "read_only": "read_only_azure",
+            "live": "mutate_azure",
+        }.get(mode, "read_only_azure")
+        value = {
+            "record_type": "live_ticket",
+            "schema_version": 1,
+            "ticket_id": f"ticket-{package_id.lower()}",
+            "plan_version": "1.4",
+            "package_id": package_id,
+            "repository": artifact["repository"],
+            "mode": mode,
+            "action": action,
+            "azure_changes": mode == "live",
+            "workload_alert_mutations": package["workload_alert_mutations"],
+            "environment_class": "development",
+            "source_commit": artifact["commit"],
+            "source_pins_sha256": self.config.pins_sha256,
+            "artifact_manifest_sha256": artifact_digest,
+            "approval_ids": approval_ids or [],
+            "scope_reference": "authorized-development-fixture",
+            "created_at": timestamp(NOW),
+            "expires_at": timestamp(NOW + timedelta(hours=1)),
+        }
+        if mode == "live":
+            value["parameter_manifest_sha256"] = next(
+                item["sha256"]
+                for item in artifact["files"]
+                if item["role"] == "parameter"
+            )
+            value["template_manifest_sha256"] = next(
+                item["sha256"]
+                for item in artifact["files"]
+                if item["role"] == "template"
+            )
+        path = self.root / f"{package_id.lower()}-ticket.json"
+        path.write_text(
+            json.dumps(value, indent=2, ensure_ascii=True) + "\n",
+            encoding="utf-8",
+        )
+        return value, path
+
+
+class CheckExecutionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.template_temporary = tempfile.TemporaryDirectory()
+        cls.template_fixture = Fixture(cls.template_temporary.name)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.template_temporary.cleanup()
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.fixture = Fixture.from_template(
+            self.template_fixture, self.temporary.name
+        )
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def evaluate(self) -> dict[str, checker.NodeState]:
+        records = self.fixture.records()
+        return checker.evaluate_records(
+            self.fixture.config,
+            records,
+            self.fixture.workspace,
+            NOW,
+            verified_approval_ids=self.fixture.verified_approval_ids(records),
+        )
+
+    def verify_ticket(self, ticket: dict[str, Any]) -> dict[str, Any]:
+        records = self.fixture.records()
+        verified = self.fixture.verified_approval_ids(records)
+        nodes = checker.catalog_nodes(self.fixture.config)
+        passing_states = {
+            ident: checker.NodeState("passed", []) for ident in nodes
+        }
+        with (
+            patch.object(checker, "utc_now", return_value=NOW),
+            patch.object(
+                checker, "evaluate_records", return_value=passing_states
+            ),
+            patch.object(
+                checker,
+                "verify_approval_signatures",
+                return_value=(verified, {}),
+            ),
+        ):
+            return checker.verify_ticket(
+                self.fixture.config,
+                ticket,
+                records,
+                self.fixture.workspace,
+                self.fixture.root / "allowed-signers",
+                "owner",
+                "augur-execution-approval",
+            )
+
+    def test_config_pins_match_committed_execution_files(self) -> None:
+        config = self.fixture.config
+        for item in config.pins["execution_files"]["schemas"]:
+            path = ROOT / item["relative_path"]
+            self.assertEqual(
+                checker.sha256_bytes(
+                    checker.canonical_bytes(checker.load_json(path))
+                ),
+                item["sha256"],
+            )
+        self.assertEqual(
+            checker.sha256_bytes(
+                checker.canonical_bytes(
+                    checker.load_json(
+                        ROOT / "config/execution/package-catalog.json"
+                    )
+                )
+            ),
+            config.pins["execution_files"]["package_catalog"]["sha256"],
+        )
+        self.assertEqual(
+            checker.sha256_bytes(checker.canonical_bytes(config.pins)),
+            config.pins_sha256,
+        )
+
+    def test_changed_source_pin_is_rejected(self) -> None:
+        governance = self.fixture.root / "governance"
+        governance.mkdir()
+        source = self.fixture.config.pins["source_documents"][0]
+        target = governance / source["relative_path"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"changed")
+        with self.assertRaisesRegex(checker.CheckError, "SHA-256 differs"):
+            checker.verify_sources(
+                self.fixture.config, governance
+            )
+
+    def test_private_paths_cannot_cross_checkout_boundary(self) -> None:
+        with self.assertRaisesRegex(
+            checker.CheckError, "enclose a public checkout"
+        ):
+            checker.require_private_path(
+                self.fixture.config,
+                self.fixture.root,
+                self.fixture.workspace,
+                "records directory",
+            )
+        governance = self.fixture.paths["autopilot"] / "private-governance"
+        for source in self.fixture.config.pins["source_documents"]:
+            target = governance / source["relative_path"]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            original = ROOT.parent / source["relative_path"]
+            shutil.copy2(original, target)
+        with self.assertRaisesRegex(
+            checker.CheckError, "outside the public checkouts"
+        ):
+            checker.verify_sources(
+                self.fixture.config,
+                governance,
+                self.fixture.workspace,
+            )
+
+    def test_checkout_registration_rejects_dirty_work_and_wrong_repo(self) -> None:
+        owner = "ti" + "nodo"
+        for row in self.fixture.config.checkouts["checkouts"]:
+            checkout = self.fixture.paths[row["id"]]
+            git(
+                checkout,
+                "remote",
+                "set-url",
+                "origin",
+                f"https://github.com/{owner}/{row['repository_name']}.git",
+            )
+            git(
+                checkout,
+                "update-ref",
+                f"refs/remotes/origin/{row['default_branch']}",
+                "HEAD",
+            )
+        results = checker.verify_checkouts(
+            self.fixture.config,
+            self.fixture.workspace,
+            expected_owner=owner,
+        )
+        self.assertTrue(all(row["clean"] for row in results))
+        dirty = self.fixture.paths["autopilot"] / "dirty.txt"
+        dirty.write_text("not committed\n", encoding="utf-8")
+        with self.assertRaisesRegex(checker.CheckError, "dirty checkout"):
+            checker.verify_checkouts(
+                self.fixture.config,
+                self.fixture.workspace,
+                expected_owner=owner,
+                require_clean=True,
+            )
+
+    def test_checkout_owner_hash_rejects_another_owner(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        git(
+            checkout,
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/another-owner/augur.git",
+        )
+        with self.assertRaisesRegex(
+            checker.CheckError, "origin owner differs from registration"
+        ):
+            checker.verify_checkouts(
+                self.fixture.config,
+                self.fixture.workspace,
+                require_clean=True,
+            )
+
+    def test_unknown_package_is_rejected(self) -> None:
+        paths = self.fixture.evidence("WP-001")
+        value = json.loads(paths[0].read_text(encoding="utf-8"))
+        value["record_id"] = "unknown-package"
+        value["node_id"] = "WP-999"
+        value["test_id"] = "WP-999.T01"
+        self.fixture.write(value)
+        with self.assertRaisesRegex(checker.CheckError, "unknown package"):
+            self.fixture.records()
+
+    def test_stale_source_pins_are_rejected(self) -> None:
+        paths = self.fixture.evidence("WP-001")
+        value = json.loads(paths[0].read_text(encoding="utf-8"))
+        value["source_pins_sha256"] = "0" * 64
+        paths[0].write_text(json.dumps(value), encoding="utf-8")
+        with self.assertRaisesRegex(checker.CheckError, "stale source pins"):
+            self.fixture.records()
+
+    def test_disallowed_artifact_scope_is_rejected(self) -> None:
+        repository = "autopilot"
+        checkout = self.fixture.paths[repository]
+        outside = checkout / "outside.txt"
+        outside.write_text("outside\n", encoding="utf-8")
+        base_commit = git(checkout, "rev-parse", "HEAD")
+        git(checkout, "add", "outside.txt")
+        git(checkout, "commit", "-m", "outside")
+        commit = git(checkout, "rev-parse", "HEAD")
+        raw = git_blob(checkout, commit, "outside.txt")
+        value = {
+            "record_type": "artifact_manifest",
+            "schema_version": 1,
+            "record_id": "artifact-wrong-scope",
+            "plan_version": "1.4",
+            "package_id": "WP-001",
+            "repository": repository,
+            "commit": commit,
+            "base_commit": base_commit,
+            "created_at": timestamp(NOW),
+            "files": [
+                {
+                    "path": "outside.txt",
+                    "operation": "write",
+                    "role": "source",
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "bytes": len(raw),
+                }
+            ],
+        }
+        path = self.fixture.write(value)
+        with self.assertRaisesRegex(checker.CheckError, "outside package file boundaries"):
+            checker.verify_artifact_manifest(
+                checker.Record(path, checker.sha256_file(path), value),
+                self.fixture.packages["WP-001"],
+                checkout,
+            )
+
+    def test_artifact_rejects_tag_and_unmerged_commit(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        base_commit = git(checkout, "rev-parse", "HEAD")
+        trusted_tip = git(
+            checkout, "rev-parse", "refs/remotes/origin/main"
+        )
+        git(checkout, "switch", "-c", "abandoned-witness")
+        relative = "docs/plan/abandoned.txt"
+        (checkout / relative).write_text("abandoned\n", encoding="utf-8")
+        git(checkout, "add", "--", relative)
+        git(checkout, "commit", "-m", "abandoned witness")
+        commit = git(checkout, "rev-parse", "HEAD")
+        raw = git_blob(checkout, commit, relative)
+        value = {
+            "record_type": "artifact_manifest",
+            "schema_version": 1,
+            "record_id": "artifact-abandoned",
+            "plan_version": "1.4",
+            "package_id": "WP-001",
+            "repository": "autopilot",
+            "commit": commit,
+            "base_commit": base_commit,
+            "created_at": timestamp(NOW),
+            "files": [
+                {
+                    "path": relative,
+                    "operation": "write",
+                    "role": "source",
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "bytes": len(raw),
+                }
+            ],
+        }
+        record = checker.Record(
+            self.fixture.root / "abandoned.json",
+            canonical_digest(value),
+            value,
+        )
+        with self.assertRaises(checker.CheckError):
+            checker.verify_artifact_manifest(
+                record,
+                self.fixture.packages["WP-001"],
+                checkout,
+                trusted_tip=trusted_tip,
+            )
+        git(checkout, "switch", "main")
+        git(checkout, "branch", "-D", "abandoned-witness")
+        git(checkout, "tag", "-a", "abandoned-tag", "-m", "abandoned", commit)
+        tag = git(checkout, "rev-parse", "refs/tags/abandoned-tag")
+        tagged = dict(value)
+        tagged["commit"] = tag
+        with self.assertRaises(checker.CheckError):
+            checker.verify_artifact_manifest(
+                checker.Record(
+                    self.fixture.root / "tagged.json",
+                    canonical_digest(tagged),
+                    tagged,
+                ),
+                self.fixture.packages["WP-001"],
+                checkout,
+            )
+
+    def test_submodule_change_cannot_be_hidden_by_ignore_setting(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        git(
+            checkout,
+            "config",
+            "diff.ignoreSubmodules",
+            "all",
+        )
+        gitmodules = checkout / ".gitmodules"
+        gitmodules.write_text(
+            "[submodule \"fixture\"]\n"
+            "\tpath = docs/plan/submodule\n"
+            "\turl = fixture.invalid/repository\n"
+            "\tignore = all\n",
+            encoding="utf-8",
+        )
+        git(checkout, "add", "--", ".gitmodules")
+        git(checkout, "commit", "-m", "register fixture submodule")
+        base_commit = git(checkout, "rev-parse", "HEAD")
+        git(
+            checkout,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            f"160000,{base_commit},docs/plan/submodule",
+        )
+        marker = checkout / "docs/plan/submodule-marker.txt"
+        marker.write_text("marker\n", encoding="utf-8")
+        git(checkout, "add", "--", "docs/plan/submodule-marker.txt")
+        git(checkout, "commit", "-m", "change hidden submodule")
+        commit = git(checkout, "rev-parse", "HEAD")
+        raw = git_blob(checkout, commit, marker.relative_to(checkout).as_posix())
+        value = {
+            "record_type": "artifact_manifest",
+            "schema_version": 1,
+            "record_id": "artifact-hidden-submodule",
+            "plan_version": "1.4",
+            "package_id": "WP-001",
+            "repository": "autopilot",
+            "commit": commit,
+            "base_commit": base_commit,
+            "created_at": timestamp(NOW),
+            "files": [
+                {
+                    "path": "docs/plan/submodule-marker.txt",
+                    "operation": "write",
+                    "role": "source",
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "bytes": len(raw),
+                }
+            ],
+        }
+        with self.assertRaisesRegex(checker.CheckError, "change set differs"):
+            checker.verify_artifact_manifest(
+                checker.Record(
+                    self.fixture.root / "submodule.json",
+                    canonical_digest(value),
+                    value,
+                ),
+                self.fixture.packages["WP-001"],
+                checkout,
+            )
+
+    def test_artifact_manifest_covers_complete_change_set(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        base_commit = git(checkout, "rev-parse", "HEAD")
+        first = checkout / "docs/plan/first.txt"
+        second = checkout / "docs/plan/second.txt"
+        first.write_text("first\n", encoding="utf-8")
+        second.write_text("second\n", encoding="utf-8")
+        git(
+            checkout,
+            "add",
+            "--",
+            "docs/plan/first.txt",
+            "docs/plan/second.txt",
+        )
+        git(checkout, "commit", "-m", "two package files")
+        commit = git(checkout, "rev-parse", "HEAD")
+        raw = git_blob(
+            checkout, commit, first.relative_to(checkout).as_posix()
+        )
+        value = {
+            "record_type": "artifact_manifest",
+            "schema_version": 1,
+            "record_id": "artifact-incomplete-change-set",
+            "plan_version": "1.4",
+            "package_id": "WP-001",
+            "repository": "autopilot",
+            "commit": commit,
+            "base_commit": base_commit,
+            "created_at": timestamp(NOW),
+            "files": [
+                {
+                    "path": "docs/plan/first.txt",
+                    "operation": "write",
+                    "role": "source",
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "bytes": len(raw),
+                }
+            ],
+        }
+        path = self.fixture.write(value)
+        with self.assertRaisesRegex(checker.CheckError, "change set differs"):
+            checker.verify_artifact_manifest(
+                checker.Record(
+                    path,
+                    checker.sha256_bytes(checker.canonical_bytes(value)),
+                    value,
+                ),
+                self.fixture.packages["WP-001"],
+                checkout,
+            )
+
+    def test_evidence_class_cannot_downgrade_read_only_proof(self) -> None:
+        paths = self.fixture.evidence("WP-007")
+        evidence = json.loads(paths[0].read_text(encoding="utf-8"))
+        evidence["evidence_class"] = "offline"
+        paths[0].write_text(json.dumps(evidence), encoding="utf-8")
+        with self.assertRaisesRegex(checker.CheckError, "evidence_class"):
+            self.fixture.records()
+
+    def test_owner_approval_requires_valid_detached_signature(self) -> None:
+        approval_path = self.fixture.owner_approval("O01", "G0")
+        records = self.fixture.records()
+        allowed_signers = self.fixture.root / "allowed-signers"
+        private_key = self.fixture.root / "owner-key"
+        identity = "owner"
+        namespace = "augur-execution-approval"
+        allowed_signers.write_text("", encoding="utf-8")
+        verified, failures = checker.verify_approval_signatures(
+            records, allowed_signers, identity, namespace
+        )
+        self.assertFalse(verified)
+        self.assertIn("missing", failures[next(iter(failures))])
+
+        subprocess.run(
+            [
+                checker.find_ssh_keygen(),
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-f",
+                str(private_key),
+            ],
+            capture_output=True,
+            check=True,
+        )
+        allowed_signers.write_text(
+            f"{identity} "
+            f"{Path(str(private_key) + '.pub').read_text(encoding='utf-8').strip()}\n",
+            encoding="utf-8",
+        )
+        message = self.fixture.root / "approval-message"
+        message.write_bytes(
+            checker.canonical_bytes(
+                json.loads(approval_path.read_text(encoding="utf-8"))
+            )
+        )
+        subprocess.run(
+            [
+                checker.find_ssh_keygen(),
+                "-Y",
+                "sign",
+                "-f",
+                str(private_key),
+                "-n",
+                namespace,
+                str(message),
+            ],
+            capture_output=True,
+            check=True,
+        )
+        Path(str(message) + ".sig").replace(
+            approval_path.with_name(approval_path.name + ".sig")
+        )
+        verified, failures = checker.verify_approval_signatures(
+            records, allowed_signers, identity, namespace
+        )
+        self.assertEqual(verified, {json.loads(approval_path.read_text())["record_id"]})
+        self.assertFalse(failures)
+
+    def test_blocked_package_does_not_unblock_later_package(self) -> None:
+        self.fixture.pass_g0_and_wp012()
+        self.fixture.evidence("WP-001", status="blocked")
+        self.fixture.evidence("WP-002", status="passed")
+        states = self.evaluate()
+        self.assertEqual(states["WP-001"].status, "blocked")
+        self.assertEqual(states["WP-002"].status, "blocked")
+        records = self.fixture.records()
+        self.assertNotIn(
+            "WP-002",
+            checker.ready_packages(
+                self.fixture.config,
+                records,
+                states,
+                NOW,
+                self.fixture.verified_approval_ids(records),
+            ),
+        )
+
+    def test_partial_blocked_evidence_is_not_in_progress(self) -> None:
+        self.fixture.pass_g0_and_wp012()
+        paths = self.fixture.evidence("WP-001")
+        first = json.loads(paths[0].read_text(encoding="utf-8"))
+        first["status"] = "blocked"
+        paths[0].write_text(json.dumps(first), encoding="utf-8")
+        paths[1].unlink()
+        states = self.evaluate()
+        self.assertEqual(states["WP-001"].status, "blocked")
+        self.assertNotIn(
+            "WP-001",
+            checker.ready_packages(
+                self.fixture.config,
+                self.fixture.records(),
+                states,
+                NOW,
+                self.fixture.verified_approval_ids(self.fixture.records()),
+            ),
+        )
+
+    def test_explicit_retry_supersedes_blocked_evidence(self) -> None:
+        self.fixture.pass_g0_and_wp012()
+        blocked = self.fixture.evidence("WP-001", status="blocked")
+        for index, path in enumerate(blocked, start=1):
+            old = json.loads(path.read_text(encoding="utf-8"))
+            retry = dict(old)
+            retry["record_id"] = f"evidence-wp-001-retry-{index:02d}"
+            retry["supersedes"] = old["record_id"]
+            retry["recorded_at"] = timestamp(NOW - timedelta(minutes=10))
+            retry["status"] = "passed"
+            self.fixture.write(retry)
+        self.assertEqual(self.evaluate()["WP-001"].status, "passed")
+
+    def test_package_tests_must_share_one_commit_and_manifest(self) -> None:
+        self.fixture.pass_g0_and_wp012()
+        evidence_paths = self.fixture.evidence("WP-001")
+        checkout = self.fixture.paths["autopilot"]
+        selected = self.fixture.selected_paths[("WP-001", "autopilot")][0]
+        base_commit = git(checkout, "rev-parse", "HEAD")
+        (checkout / selected).write_text("changed for second test\n", encoding="utf-8")
+        git(checkout, "add", "--", selected)
+        git(checkout, "commit", "-m", "WP-001 second witness")
+        commit = git(checkout, "rev-parse", "HEAD")
+        git(checkout, "update-ref", "refs/remotes/origin/main", commit)
+        raw = git_blob(checkout, commit, selected)
+        manifest = {
+            "record_type": "artifact_manifest",
+            "schema_version": 1,
+            "record_id": "artifact-wp-001-second",
+            "plan_version": "1.4",
+            "package_id": "WP-001",
+            "repository": "autopilot",
+            "commit": commit,
+            "base_commit": base_commit,
+            "created_at": timestamp(NOW - timedelta(minutes=20)),
+            "files": [
+                {
+                    "path": selected,
+                    "operation": "write",
+                    "role": "source",
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "bytes": len(raw),
+                }
+            ],
+        }
+        self.fixture.write(manifest)
+        manifest_digest = canonical_digest(manifest)
+        evidence = json.loads(evidence_paths[1].read_text(encoding="utf-8"))
+        evidence["record_id"] = "evidence-wp-001-second-commit"
+        evidence["supersedes"] = "evidence-wp-001-02"
+        evidence["recorded_at"] = timestamp(NOW - timedelta(minutes=10))
+        evidence["source_commit"] = commit
+        evidence["artifact_manifest_sha256"] = manifest_digest
+        self.fixture.write(evidence)
+        self.assertEqual(self.evaluate()["WP-001"].status, "failed")
+
+    def test_both_repository_package_requires_both_witnesses(self) -> None:
+        self.fixture.pass_g0_and_wp012()
+        feed_evidence = self.fixture.records_root / "evidence-wp-012-feed-01.json"
+        feed_evidence.unlink()
+        states = self.evaluate()
+        self.assertEqual(states["WP-012"].status, "in_progress")
+        self.assertIn("missing evidence", states["WP-012"].reasons[0])
+
+    def test_gate_rejects_unrelated_evidence_digest(self) -> None:
+        self.fixture.pass_g0_and_wp012()
+        gate_path = self.fixture.records_root / "gate-g0-passed.json"
+        gate = json.loads(gate_path.read_text(encoding="utf-8"))
+        evidence = json.loads(
+            (
+                self.fixture.records_root
+                / "evidence-wp-012-autopilot-01.json"
+            ).read_text(encoding="utf-8")
+        )
+        gate["evidence_digests"] = [canonical_digest(evidence)]
+        gate_path.write_text(json.dumps(gate), encoding="utf-8")
+        self.assertEqual(self.evaluate()["G0"].status, "blocked")
+
+    def test_gate_cannot_predate_its_witnesses(self) -> None:
+        self.fixture.pass_g1()
+        gate_path = self.fixture.records_root / "gate-g1-passed.json"
+        gate = json.loads(gate_path.read_text(encoding="utf-8"))
+        gate["signed_at"] = timestamp(NOW - timedelta(hours=2))
+        gate_path.write_text(json.dumps(gate), encoding="utf-8")
+        states = self.evaluate()
+        self.assertEqual(states["G1"].status, "blocked")
+        self.assertTrue(
+            any("predates witness" in reason for reason in states["G1"].reasons)
+        )
+
+    def test_unsigned_owner_decision_does_not_pass_a_gate(self) -> None:
+        self.fixture.pass_g0_and_wp012()
+        states = checker.evaluate_records(
+            self.fixture.config,
+            self.fixture.records(),
+            self.fixture.workspace,
+            NOW,
+            verified_approval_ids=set(),
+        )
+        self.assertNotEqual(states["G0"].status, "passed")
+        self.assertNotEqual(states["WP-012"].status, "passed")
+
+    def test_required_owner_approvals_must_agree(self) -> None:
+        for repository in ("feed", "autopilot"):
+            for owner in ("O03", "O04", "O12"):
+                self.fixture.owner_approval(
+                    owner, "WP-010", repository=repository
+                )
+        o12_path = (
+            self.fixture.records_root
+            / "approval-o12-wp-010-autopilot.json"
+        )
+        o12 = json.loads(o12_path.read_text(encoding="utf-8"))
+        o12["operation_binding"]["scope_reference"] = (
+            "different-approved-scope"
+        )
+        o12_path.write_text(json.dumps(o12), encoding="utf-8")
+        records = self.fixture.records()
+        states = {
+            ident: checker.NodeState("passed", [])
+            for ident in checker.catalog_nodes(self.fixture.config)
+        }
+        states["WP-010"] = checker.NodeState(
+            "not_started", ["ready for scoped approval"]
+        )
+        ready = checker.ready_packages(
+            self.fixture.config,
+            records,
+            states,
+            NOW,
+            self.fixture.verified_approval_ids(records),
+        )
+        self.assertNotIn("WP-010", ready)
+
+    def test_fixture_or_old_plan_cannot_pass_live_gate(self) -> None:
+        self.fixture.pass_g0_and_wp012()
+        self.fixture.evidence("WP-001", plan_version="1.3")
+        with self.assertRaises(checker.CheckError):
+            self.fixture.records()
+
+    def test_wp001_is_ready_only_after_g0_and_wp012(self) -> None:
+        self.fixture.evidence("WP-012")
+        states = self.evaluate()
+        records = self.fixture.records()
+        self.assertNotIn(
+            "WP-001",
+            checker.ready_packages(
+                self.fixture.config,
+                records,
+                states,
+                NOW,
+                self.fixture.verified_approval_ids(records),
+            ),
+        )
+        self.fixture.owner_approval("O01", "G0")
+        self.fixture.owner_approval("O11", "G0")
+        self.fixture.gate_decision("G0")
+        states = self.evaluate()
+        self.assertEqual(states["G0"].status, "passed")
+        self.assertEqual(states["WP-012"].status, "passed")
+        records = self.fixture.records()
+        self.assertIn(
+            "WP-001",
+            checker.ready_packages(
+                self.fixture.config,
+                records,
+                states,
+                NOW,
+                self.fixture.verified_approval_ids(records),
+            ),
+        )
+
+    def test_ticket_requires_live_approval_and_clean_artifact(self) -> None:
+        ticket, ticket_path = self.fixture.ticket("WP-007")
+        records = self.fixture.records()
+        result = self.verify_ticket(ticket)
+        self.assertFalse(result["runnable"])
+        self.assertTrue(any("O02" in problem for problem in result["problems"]))
+
+        approval = self.fixture.owner_approval("O02", "WP-007")
+        ticket["approval_ids"] = [json.loads(approval.read_text())["record_id"]]
+        ticket_path.write_text(json.dumps(ticket), encoding="utf-8")
+        records = self.fixture.records()
+        result = self.verify_ticket(ticket)
+        self.assertTrue(result["runnable"], result["problems"])
+
+        ticket["parameter_manifest_sha256"] = "c" * 64
+        result = self.verify_ticket(ticket)
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any("non-live ticket contains" in problem for problem in result["problems"])
+        )
+        ticket.pop("parameter_manifest_sha256")
+
+        ticket["scope_reference"] = "another-authorized-scope"
+        result = self.verify_ticket(ticket)
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any("operation binding differs" in problem for problem in result["problems"])
+        )
+        ticket["scope_reference"] = "authorized-development-fixture"
+
+        unrelated = self.fixture.owner_approval(
+            "O04", "WP-010", decision="denied", repository="autopilot"
+        )
+        ticket["approval_ids"].append(
+            json.loads(unrelated.read_text(encoding="utf-8"))["record_id"]
+        )
+        result = self.verify_ticket(ticket)
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any("not a valid approval" in problem for problem in result["problems"])
+        )
+        ticket["approval_ids"].pop()
+
+        ticket["expires_at"] = timestamp(NOW + timedelta(days=2))
+        result = self.verify_ticket(ticket)
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any("expires before the ticket" in problem for problem in result["problems"])
+        )
+        ticket["expires_at"] = timestamp(NOW + timedelta(hours=1))
+        ticket["created_at"] = timestamp(NOW - timedelta(hours=2))
+        result = self.verify_ticket(ticket)
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any("signed after ticket creation" in problem for problem in result["problems"])
+        )
+        ticket["created_at"] = timestamp(NOW)
+
+        ticket["scope_reference"] = "../broader-scope"
+        result = self.verify_ticket(ticket)
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any("scope reference" in problem for problem in result["problems"])
+        )
+        ticket["scope_reference"] = "authorized-development-fixture"
+        expired = json.loads(approval.read_text(encoding="utf-8"))
+        expired["valid_until"] = timestamp(NOW - timedelta(seconds=1))
+        approval.write_text(json.dumps(expired), encoding="utf-8")
+        result = self.verify_ticket(ticket)
+        self.assertFalse(result["runnable"])
+        self.assertTrue(any("O02" in problem for problem in result["problems"]))
+
+    def test_dirty_ticket_checkout_is_not_runnable(self) -> None:
+        approval = self.fixture.owner_approval("O02", "WP-007")
+        ticket, ticket_path = self.fixture.ticket(
+            "WP-007",
+            approval_ids=[json.loads(approval.read_text())["record_id"]],
+            dirty=True,
+        )
+        result = self.verify_ticket(ticket)
+        self.assertFalse(result["runnable"])
+        self.assertTrue(any("dirty" in problem for problem in result["problems"]))
+
+    def test_future_manifest_cannot_bind_an_operation(self) -> None:
+        ticket, _ = self.fixture.ticket("WP-007")
+        approval_path = self.fixture.owner_approval("O02", "WP-007")
+        manifest_path = (
+            self.fixture.records_root / "artifact-wp-007.json"
+        )
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["created_at"] = timestamp(NOW + timedelta(days=1))
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        approval = json.loads(approval_path.read_text(encoding="utf-8"))
+        approval["operation_binding"]["artifact_manifest_sha256"] = (
+            canonical_digest(manifest)
+        )
+        approval_path.write_text(json.dumps(approval), encoding="utf-8")
+        with self.assertRaisesRegex(
+            checker.CheckError, "artifact was created after operation approval"
+        ):
+            self.fixture.records()
+        self.assertEqual(ticket["package_id"], "WP-007")
+
+    def test_offline_package_cannot_create_live_ticket(self) -> None:
+        ticket, _ = self.fixture.ticket("WP-001")
+        ticket["mode"] = "live"
+        ticket["action"] = "mutate_azure"
+        ticket["azure_changes"] = True
+        ticket["parameter_manifest_sha256"] = "b" * 64
+        result = self.verify_ticket(ticket)
+        self.assertFalse(result["runnable"])
+        self.assertTrue(any("mode" in problem or "action" in problem for problem in result["problems"]))
+
+    def test_live_parameter_digest_must_belong_to_artifact_manifest(self) -> None:
+        ticket, _ = self.fixture.ticket("WP-010")
+        original_parameter = ticket["parameter_manifest_sha256"]
+        ticket["template_manifest_sha256"] = "b" * 64
+        result = self.verify_ticket(ticket)
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any(
+                "template manifest digest is not present" in problem
+                for problem in result["problems"]
+            )
+        )
+
+        ticket["template_manifest_sha256"] = next(
+            item["sha256"]
+            for item in self.fixture.artifact("WP-010")[0]["files"]
+            if item["role"] == "template"
+        )
+        ticket["parameter_manifest_sha256"] = "b" * 64
+        result = self.verify_ticket(ticket)
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any(
+                "parameter manifest digest is not present" in problem
+                for problem in result["problems"]
+            )
+        )
+        self.assertNotEqual(original_parameter, "b" * 64)
+
+    def test_ownerless_package_needs_signed_operation_approval(self) -> None:
+        ticket, _ = self.fixture.ticket("WP-008", approval_ids=[])
+        result = self.verify_ticket(ticket)
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any("signed operation approval" in problem for problem in result["problems"])
+        )
+
+    def test_repository_ticket_with_real_signatures_and_dependencies(self) -> None:
+        self.fixture.pass_g0_and_wp012()
+        checkout = self.fixture.paths["autopilot"]
+        base_commit = git(checkout, "rev-parse", "HEAD")
+        relative = "docs/proof-summary/wp012-ticket.txt"
+        target = checkout / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("offline repository witness\n", encoding="utf-8")
+        git(checkout, "add", "--", relative)
+        git(checkout, "commit", "-m", "WP-012 current operation")
+        commit = git(checkout, "rev-parse", "HEAD")
+        git(checkout, "update-ref", "refs/remotes/origin/main", commit)
+        raw = git_blob(checkout, commit, relative)
+        manifest = {
+            "record_type": "artifact_manifest",
+            "schema_version": 1,
+            "record_id": "artifact-wp-012-current-operation",
+            "plan_version": "1.4",
+            "package_id": "WP-012",
+            "repository": "autopilot",
+            "commit": commit,
+            "base_commit": base_commit,
+            "created_at": timestamp(NOW - timedelta(minutes=20)),
+            "files": [
+                {
+                    "path": relative,
+                    "operation": "write",
+                    "role": "source",
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "bytes": len(raw),
+                }
+            ],
+        }
+        manifest_digest = canonical_digest(manifest)
+        self.fixture.write(manifest)
+        approval = self.fixture.operation_approval(
+            "WP-012",
+            repository="autopilot",
+            artifact_record=(manifest, manifest_digest),
+        )
+        ticket = {
+            "record_type": "live_ticket",
+            "schema_version": 1,
+            "ticket_id": "ticket-wp-012-current-operation",
+            "plan_version": "1.4",
+            "package_id": "WP-012",
+            "repository": "autopilot",
+            "mode": "repository",
+            "action": "github_admin",
+            "azure_changes": False,
+            "workload_alert_mutations": False,
+            "environment_class": "development",
+            "source_commit": commit,
+            "source_pins_sha256": self.fixture.config.pins_sha256,
+            "artifact_manifest_sha256": manifest_digest,
+            "approval_ids": [
+                json.loads(approval.read_text(encoding="utf-8"))["record_id"]
+            ],
+            "scope_reference": "authorized-development-fixture",
+            "created_at": timestamp(NOW),
+            "expires_at": timestamp(NOW + timedelta(hours=1)),
+        }
+        allowed_signers, identity, namespace = self.fixture.signing_trust()
+        records = self.fixture.records()
+        with patch.object(checker, "utc_now", return_value=NOW):
+            result = checker.verify_ticket(
+                self.fixture.config,
+                ticket,
+                records,
+                self.fixture.workspace,
+                allowed_signers,
+                identity,
+                namespace,
+            )
+        self.assertTrue(result["runnable"], result["problems"])
+
+        ticket_path = self.fixture.root / "signed-wp012-ticket.json"
+        ticket_path.write_text(json.dumps(ticket), encoding="utf-8")
+        captured = io.StringIO()
+        with (
+            patch.object(checker, "utc_now", return_value=NOW),
+            redirect_stdout(captured),
+        ):
+            self.assertEqual(
+                checker.command_verify(
+                    Namespace(
+                        governance_root=str(ROOT.parent),
+                        workspace_root=str(self.fixture.workspace),
+                        expected_owner="ti" + "nodo",
+                        require_clean=True,
+                    )
+                ),
+                0,
+            )
+            self.assertEqual(
+                checker.command_status(
+                    Namespace(
+                        governance_root=str(ROOT.parent),
+                        workspace_root=str(self.fixture.workspace),
+                        records_dir=str(self.fixture.records_root),
+                        as_of=timestamp(NOW),
+                        owner_allowed_signers=str(allowed_signers),
+                        owner_signature_identity=identity,
+                        owner_signature_namespace=namespace,
+                    )
+                ),
+                0,
+            )
+            self.assertEqual(
+                checker.command_ticket(
+                    Namespace(
+                        governance_root=str(ROOT.parent),
+                        workspace_root=str(self.fixture.workspace),
+                        records_dir=str(self.fixture.records_root),
+                        ticket=str(ticket_path),
+                        owner_allowed_signers=str(allowed_signers),
+                        owner_signature_identity=identity,
+                        owner_signature_namespace=namespace,
+                    )
+                ),
+                0,
+            )
+        self.assertIn('"runnable": true', captured.getvalue())
+
+    def test_unknown_record_type_is_rejected(self) -> None:
+        path = self.fixture.records_root / "unknown.json"
+        path.write_text(
+            json.dumps({"record_type": "credential_grant"}),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(checker.CheckError, "unknown record_type"):
+            self.fixture.records()
+
+    def test_duplicate_json_keys_are_rejected(self) -> None:
+        path = self.fixture.root / "duplicate.json"
+        path.write_text('{"record_type":"one","record_type":"two"}', encoding="utf-8")
+        with self.assertRaisesRegex(checker.CheckError, "duplicate JSON key"):
+            checker.load_json(path)
+
+    def test_nonfinite_json_is_rejected(self) -> None:
+        path = self.fixture.root / "nonfinite.json"
+        path.write_text('{"value":NaN}', encoding="utf-8")
+        with self.assertRaisesRegex(checker.CheckError, "invalid JSON constant"):
+            checker.load_json(path)
+        with self.assertRaises(checker.CheckError):
+            checker.canonical_bytes({"value": float("inf")})
+
+    def test_schema_rejects_an_absolute_artifact_path(self) -> None:
+        schema = self.fixture.config.schemas["artifact-manifest.schema.json"]
+        value = {
+            "record_type": "artifact_manifest",
+            "schema_version": 1,
+            "record_id": "absolute-path",
+            "plan_version": "1.4",
+            "package_id": "WP-001",
+            "repository": "autopilot",
+            "commit": "a" * 40,
+            "base_commit": "b" * 40,
+            "created_at": timestamp(NOW),
+            "files": [
+                {
+                    "path": "absolute/path",
+                    "operation": "write",
+                    "role": "source",
+                    "sha256": "a" * 64,
+                    "bytes": 0,
+                }
+            ],
+        }
+        checker.validate_json(value, schema)
+        value["files"][0]["path"] = "../outside"
+        with self.assertRaises(checker.CheckError):
+            checker.validate_json(value, schema)
+
+        value["files"][0]["path"] = (
+            "C:" + "/" + "private" + "/" + "file.txt"
+        )
+        with self.assertRaises(checker.CheckError):
+            checker.validate_json(value, schema)
+
+    def test_schema_rejects_boolean_version_and_trailing_newline(self) -> None:
+        schema = self.fixture.config.schemas["approval.schema.json"]
+        value = {
+            "record_type": "approval",
+            "schema_version": True,
+            "record_id": "gate-g0",
+            "plan_version": "1.4",
+            "kind": "gate_decision",
+            "subject_id": "G0",
+            "scope_id": "G0",
+            "decision": "passed",
+            "source_pins_sha256": self.fixture.config.pins_sha256,
+            "evidence_digests": [],
+            "signed_at": timestamp(NOW),
+            "valid_until": timestamp(NOW + timedelta(hours=1)),
+            "signed_by": "owner",
+        }
+        with self.assertRaises(checker.CheckError):
+            checker.validate_json(value, schema)
+        value["schema_version"] = 1
+        value["record_id"] = "gate-g0"
+        value["schema_version"] = 1.0
+        with self.assertRaises(checker.CheckError):
+            checker.validate_json(value, schema)
+        value["schema_version"] = 1
+        value["record_id"] = "gate-g0\n"
+        with self.assertRaises(checker.CheckError):
+            checker.validate_json(value, schema)
+
+    def test_artifact_schema_shape_errors_are_explicit(self) -> None:
+        with self.assertRaises(checker.CheckError):
+            checker.safe_relative_path(".", "artifact path")
+        value = {
+            "record_type": "artifact_manifest",
+            "schema_version": 1,
+            "record_id": "artifact-missing-hash",
+            "plan_version": "1.4",
+            "package_id": "WP-001",
+            "repository": "autopilot",
+            "commit": "a" * 40,
+            "base_commit": "b" * 40,
+            "created_at": timestamp(NOW),
+            "files": [
+                {
+                    "path": "docs/plan/file.txt",
+                    "operation": "write",
+                    "role": "source",
+                }
+            ],
+        }
+        self.fixture.write(value)
+        with self.assertRaisesRegex(checker.CheckError, "lacks hash or bytes"):
+            self.fixture.records()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
