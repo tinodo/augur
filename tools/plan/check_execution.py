@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -696,12 +697,23 @@ def checkout_changes(checkout: Path) -> list[bytes]:
                     or not ordinary_core_eol
                 )
             else:
+                core_native_crlf = (
+                    policy.get(b"text") == b"set"
+                    and (
+                        ordinary_core_eol == "crlf"
+                        or (
+                            ordinary_core_eol in {"", "native"}
+                            and os.name == "nt"
+                        )
+                    )
+                )
                 crlf_is_permitted = (
                     policy.get(b"crlf") == b"set"
                     or (
                         ordinary_autocrlf
                         and ordinary_core_eol != "lf"
                     )
+                    or core_native_crlf
                 )
             if (
                 policy_disallows_crlf
@@ -1397,16 +1409,25 @@ def find_ssh_keygen() -> str:
 
 
 def validate_allowed_signers_bytes(raw: bytes) -> None:
-    try:
-        text = raw.decode("utf-8", errors="strict")
-    except UnicodeDecodeError as error:
-        raise CheckError("Owner allowed-signers file is not UTF-8") from error
+    if any(
+        byte >= 0x80
+        or (byte < 0x20 and byte not in {0x09, 0x0A, 0x0D})
+        or byte == 0x7F
+        for byte in raw
+    ):
+        raise CheckError(
+            "Owner allowed-signers file contains non-ASCII or "
+            "ambiguous whitespace"
+        )
+    text = raw.decode("ascii")
     entries = 0
-    for line_number, raw_line in enumerate(text.splitlines(), 1):
-        line = raw_line.strip()
+    for line_number, raw_line in enumerate(text.split("\n"), 1):
+        if raw_line.endswith("\r"):
+            raw_line = raw_line[:-1]
+        line = raw_line.strip(" \t")
         if not line or line.startswith("#"):
             continue
-        parts = line.split()
+        parts = re.split(r"[ \t]+", line)
         if any(
             token.startswith(("valid-after=", "valid-before=", "cert-authority"))
             for token in parts
@@ -2241,6 +2262,24 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def monotonic_now() -> float:
+    return time.monotonic()
+
+
+def verify_clock_pair(
+    anchor_utc: datetime,
+    anchor_monotonic: float,
+    observed_utc: datetime,
+    observed_monotonic: float,
+) -> None:
+    elapsed_monotonic = observed_monotonic - anchor_monotonic
+    elapsed_utc = (observed_utc - anchor_utc).total_seconds()
+    if elapsed_monotonic < 0:
+        raise CheckError("Monotonic clock moved backwards")
+    if abs(elapsed_utc - elapsed_monotonic) > 1.0:
+        raise CheckError("UTC and monotonic clocks materially diverged")
+
+
 def state_clock_boundaries(records: RecordSet) -> tuple[datetime, ...]:
     boundaries = []
     for record in records.approvals:
@@ -2859,6 +2898,7 @@ def verify_ticket(
 ) -> dict[str, Any]:
     validate_json(ticket, config.schemas["live-ticket.schema.json"])
     as_of = utc_now()
+    as_of_monotonic = monotonic_now()
     problems: list[str] = []
     allowed_signers = require_private_path(
         config,
@@ -3134,6 +3174,16 @@ def verify_ticket(
     except CheckError as error:
         problems.append(f"checkout snapshot changed during verification: {error}")
     final_as_of = utc_now()
+    final_monotonic = monotonic_now()
+    try:
+        verify_clock_pair(
+            as_of,
+            as_of_monotonic,
+            final_as_of,
+            final_monotonic,
+        )
+    except CheckError as error:
+        problems.append(str(error))
     if final_as_of < as_of:
         problems.append("UTC clock moved backwards before final verification")
     if final_as_of < as_of:
@@ -3213,6 +3263,17 @@ def verify_ticket(
     last_clock = final_as_of
     for _ in range(3):
         evaluation_as_of = utc_now()
+        evaluation_monotonic = monotonic_now()
+        try:
+            verify_clock_pair(
+                as_of,
+                as_of_monotonic,
+                evaluation_as_of,
+                evaluation_monotonic,
+            )
+        except CheckError as error:
+            problems.append(str(error))
+            break
         if evaluation_as_of < last_clock:
             problems.append(
                 "UTC clock moved backwards during final state evaluation"
@@ -3232,6 +3293,17 @@ def verify_ticket(
             problems.append(f"return-time state verification failed: {error}")
             break
         confirmed_as_of = utc_now()
+        confirmed_monotonic = monotonic_now()
+        try:
+            verify_clock_pair(
+                as_of,
+                as_of_monotonic,
+                confirmed_as_of,
+                confirmed_monotonic,
+            )
+        except CheckError as error:
+            problems.append(str(error))
+            break
         if confirmed_as_of < last_clock:
             problems.append(
                 "UTC clock moved backwards during final state confirmation"
@@ -3306,6 +3378,16 @@ def verify_ticket(
     except CheckError as error:
         problems.append(str(error))
     post_io_as_of = utc_now()
+    post_io_monotonic = monotonic_now()
+    try:
+        verify_clock_pair(
+            as_of,
+            as_of_monotonic,
+            post_io_as_of,
+            post_io_monotonic,
+        )
+    except CheckError as error:
+        problems.append(str(error))
     if return_as_of is not None:
         try:
             if state_clock_crossed(

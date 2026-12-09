@@ -758,6 +758,7 @@ class CheckExecutionTests(unittest.TestCase):
         final_states: dict[str, checker.NodeState] | None = None,
         return_states: dict[str, checker.NodeState] | None = None,
         now_values: list[datetime] | None = None,
+        monotonic_values: list[float] | None = None,
     ) -> dict[str, Any]:
         records = self.fixture.records()
         verified = self.fixture.verified_approval_ids(records)
@@ -787,10 +788,25 @@ class CheckExecutionTests(unittest.TestCase):
             if now_values is not None
             else patch.object(checker, "utc_now", return_value=NOW)
         )
+        if monotonic_values is None and now_values is not None:
+            monotonic_values = [
+                (value - NOW).total_seconds()
+                for value in now_values
+            ]
+        monotonic = (
+            patch.object(
+                checker,
+                "monotonic_now",
+                side_effect=monotonic_values,
+            )
+            if monotonic_values is not None
+            else patch.object(checker, "monotonic_now", return_value=0.0)
+        )
         allowed_signers = self.fixture.root / "allowed-signers"
         allowed_signers.write_bytes(b"fixture allowed signers\n")
         with (
             clock,
+            monotonic,
             state_evaluation,
             patch.object(
                 checker,
@@ -2397,6 +2413,26 @@ class CheckExecutionTests(unittest.TestCase):
             result["problems"],
         )
 
+    def test_ticket_rejects_monotonic_clock_divergence(self) -> None:
+        approval = self.fixture.owner_approval("O02", "WP-007")
+        ticket, _ = self.fixture.ticket(
+            "WP-007",
+            approval_ids=[json.loads(approval.read_text())["record_id"]],
+        )
+        result = self.verify_ticket(
+            ticket,
+            now_values=[NOW] * 5,
+            monotonic_values=[0.0, 12.0, 13.0, 14.0, 15.0],
+        )
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any(
+                "clocks materially diverged" in problem
+                for problem in result["problems"]
+            ),
+            result["problems"],
+        )
+
     def test_ticket_rechecks_prerequisite_owner_approvals(self) -> None:
         approval = self.fixture.owner_approval("O02", "WP-007")
         ticket, _ = self.fixture.ticket(
@@ -2551,6 +2587,7 @@ class CheckExecutionTests(unittest.TestCase):
         }
         with (
             patch.object(checker, "utc_now", return_value=NOW),
+            patch.object(checker, "monotonic_now", return_value=0.0),
             patch.object(
                 checker,
                 "evaluate_records",
@@ -2626,6 +2663,7 @@ class CheckExecutionTests(unittest.TestCase):
 
         with (
             patch.object(checker, "utc_now", return_value=NOW),
+            patch.object(checker, "monotonic_now", return_value=0.0),
             patch.object(
                 checker,
                 "evaluate_records",
@@ -2687,6 +2725,7 @@ class CheckExecutionTests(unittest.TestCase):
         }
         with (
             patch.object(checker, "utc_now", return_value=NOW),
+            patch.object(checker, "monotonic_now", return_value=0.0),
             patch.object(
                 checker,
                 "evaluate_records",
@@ -2829,7 +2868,10 @@ class CheckExecutionTests(unittest.TestCase):
         }
         allowed_signers, identity, namespace = self.fixture.signing_trust()
         records = self.fixture.records()
-        with patch.object(checker, "utc_now", return_value=NOW):
+        with (
+            patch.object(checker, "utc_now", return_value=NOW),
+            patch.object(checker, "monotonic_now", return_value=0.0),
+        ):
             result = checker.verify_ticket(
                 self.fixture.config,
                 ticket,
@@ -2846,6 +2888,7 @@ class CheckExecutionTests(unittest.TestCase):
         captured = io.StringIO()
         with (
             patch.object(checker, "utc_now", return_value=NOW),
+            patch.object(checker, "monotonic_now", return_value=0.0),
             patch.object(
                 checker,
                 "load_config",
