@@ -1158,6 +1158,29 @@ class CheckExecutionTests(unittest.TestCase):
                     self.fixture.workspace,
                 )
 
+    def test_checkout_compares_effective_url_bytes_exactly(self) -> None:
+        original = checker.run_git_ordinary_bytes
+
+        def padded_push(checkout: Path, *arguments: str) -> bytes:
+            result = original(checkout, *arguments)
+            if "--push" in arguments:
+                return result.rstrip(b"\r\n") + b" \n"
+            return result
+
+        with patch.object(
+            checker,
+            "run_git_ordinary_bytes",
+            side_effect=padded_push,
+        ):
+            with self.assertRaisesRegex(
+                checker.CheckError,
+                "ordinary Git resolves a different origin URL",
+            ):
+                checker.verify_checkouts(
+                    self.fixture.config,
+                    self.fixture.workspace,
+                )
+
     def test_unknown_package_is_rejected(self) -> None:
         paths = self.fixture.evidence("WP-001")
         value = json.loads(paths[0].read_text(encoding="utf-8"))
@@ -2182,6 +2205,7 @@ class CheckExecutionTests(unittest.TestCase):
                 NOW,
                 NOW + timedelta(hours=2),
                 NOW + timedelta(hours=2),
+                NOW + timedelta(hours=2),
             ],
         )
         self.assertFalse(result["runnable"])
@@ -2211,6 +2235,7 @@ class CheckExecutionTests(unittest.TestCase):
                 NOW,
                 NOW + timedelta(minutes=1),
                 NOW + timedelta(minutes=1),
+                NOW + timedelta(minutes=1),
             ],
         )
         self.assertFalse(result["runnable"])
@@ -2233,6 +2258,7 @@ class CheckExecutionTests(unittest.TestCase):
             now_values=[
                 NOW,
                 NOW + timedelta(minutes=1),
+                NOW + timedelta(minutes=2),
                 NOW + timedelta(minutes=2),
             ],
         )
@@ -2377,6 +2403,71 @@ class CheckExecutionTests(unittest.TestCase):
         self.assertEqual(
             result["records_inventory_sha256"],
             records.inventory_sha256,
+        )
+
+    def test_ticket_rejects_signer_rotation_during_first_checkout(self) -> None:
+        approval_path = self.fixture.owner_approval("O02", "WP-007")
+        approval_id = json.loads(approval_path.read_text())["record_id"]
+        ticket, _ = self.fixture.ticket(
+            "WP-007", approval_ids=[approval_id]
+        )
+        records = self.fixture.records()
+        verified = self.fixture.verified_approval_ids(records)
+        allowed_signers = self.fixture.root / "allowed-signers"
+        allowed_signers.write_bytes(b"initial allowed signer\n")
+        original_verify = checker.verify_checkouts
+        calls = 0
+
+        def rotate_at_first_checkout(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            result = original_verify(*args, **kwargs)
+            calls += 1
+            if calls == 1:
+                allowed_signers.write_bytes(b"rotated allowed signer\n")
+            return result
+
+        states = {
+            ident: checker.NodeState("passed", [])
+            for ident in checker.catalog_nodes(self.fixture.config)
+        }
+        with (
+            patch.object(checker, "utc_now", return_value=NOW),
+            patch.object(
+                checker,
+                "evaluate_records",
+                return_value=states,
+            ),
+            patch.object(
+                checker,
+                "verify_approval_signatures",
+                return_value=(verified, {}),
+            ),
+            patch.object(
+                checker,
+                "verify_gate_scope",
+                return_value=[],
+            ),
+            patch.object(
+                checker,
+                "verify_checkouts",
+                side_effect=rotate_at_first_checkout,
+            ),
+        ):
+            result = checker.verify_ticket(
+                self.fixture.config,
+                ticket,
+                records,
+                self.fixture.workspace,
+                allowed_signers,
+                "owner",
+                "augur-execution-approval",
+            )
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any(
+                "allowed-signers file changed" in problem
+                for problem in result["problems"]
+            )
         )
 
     def test_ownerless_package_needs_signed_operation_approval(self) -> None:

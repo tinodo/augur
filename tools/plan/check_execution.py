@@ -424,7 +424,7 @@ def run_git(checkout: Path, *arguments: str, check: bool = True) -> str:
     ).strip()
 
 
-def run_git_ordinary(checkout: Path, *arguments: str) -> str:
+def run_git_ordinary_bytes(checkout: Path, *arguments: str) -> bytes:
     environment = os.environ.copy()
     environment["GIT_TERMINAL_PROMPT"] = "0"
     environment["GIT_NO_LAZY_FETCH"] = "1"
@@ -449,7 +449,27 @@ def run_git_ordinary(checkout: Path, *arguments: str) -> str:
         raise CheckError(
             f"{checkout.name}: ordinary Git URL lookup failed"
         )
-    return result.stdout.decode("utf-8", errors="strict").strip()
+    return result.stdout
+
+
+def run_git_ordinary(checkout: Path, *arguments: str) -> str:
+    return run_git_ordinary_bytes(checkout, *arguments).decode(
+        "utf-8", errors="strict"
+    ).strip()
+
+
+def nul_delimited_lines(raw: bytes) -> list[bytes]:
+    lines = raw.split(b"\0")
+    if lines and lines[-1] == b"":
+        lines.pop()
+    return lines
+
+
+def newline_delimited_lines(raw: bytes) -> list[bytes]:
+    lines = raw.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()
+    return lines
 
 
 def verify_full_git_graph(checkout: Path, label: str) -> None:
@@ -1030,42 +1050,62 @@ def verify_checkouts(
         top = Path(run_git(checkout, "rev-parse", "--show-toplevel")).resolve()
         if top != checkout:
             raise CheckError(f"{row['id']}: checkout root differs from registration")
-        remotes = run_git(
-            checkout, "config", "--get-all", "remote.origin.url"
-        ).splitlines()
+        remotes = nul_delimited_lines(
+            run_git_bytes(
+                checkout,
+                "config",
+                "-z",
+                "--get-all",
+                "remote.origin.url",
+            )
+        )
         if len(remotes) != 1:
             raise CheckError(f"{row['id']}: origin has not exactly one fetch URL")
-        remote = remotes[0]
-        effective_remotes = run_git(
-            checkout, "remote", "get-url", "--all", "origin"
-        ).splitlines()
+        remote_bytes = remotes[0]
+        try:
+            remote = remote_bytes.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as error:
+            raise CheckError(
+                f"{row['id']}: origin URL is not UTF-8"
+            ) from error
+        effective_remotes = newline_delimited_lines(
+            run_git_bytes(
+                checkout, "remote", "get-url", "--all", "origin"
+            )
+        )
         if effective_remotes != remotes:
             raise CheckError(
                 f"{row['id']}: Git URL rewriting of origin is not allowed"
             )
-        effective_push_remotes = run_git(
-            checkout,
-            "remote",
-            "get-url",
-            "--push",
-            "--all",
-            "origin",
-        ).splitlines()
+        effective_push_remotes = newline_delimited_lines(
+            run_git_bytes(
+                checkout,
+                "remote",
+                "get-url",
+                "--push",
+                "--all",
+                "origin",
+            )
+        )
         if effective_push_remotes != remotes:
             raise CheckError(
                 f"{row['id']}: Git push URL rewriting of origin is not allowed"
             )
-        ordinary_fetch_remotes = run_git_ordinary(
-            checkout, "remote", "get-url", "--all", "origin"
-        ).splitlines()
-        ordinary_push_remotes = run_git_ordinary(
-            checkout,
-            "remote",
-            "get-url",
-            "--push",
-            "--all",
-            "origin",
-        ).splitlines()
+        ordinary_fetch_remotes = newline_delimited_lines(
+            run_git_ordinary_bytes(
+                checkout, "remote", "get-url", "--all", "origin"
+            )
+        )
+        ordinary_push_remotes = newline_delimited_lines(
+            run_git_ordinary_bytes(
+                checkout,
+                "remote",
+                "get-url",
+                "--push",
+                "--all",
+                "origin",
+            )
+        )
         if (
             ordinary_fetch_remotes != remotes
             or ordinary_push_remotes != remotes
@@ -2052,6 +2092,21 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def state_clock_crossed(
+    records: RecordSet, before: datetime, after: datetime
+) -> bool:
+    if after < before:
+        raise CheckError("UTC clock moved backwards during verification")
+    for record in records.approvals:
+        if valid_at(record, before) != valid_at(record, after):
+            return True
+    for record in records.evidence:
+        recorded_at = parse_time(record.value["recorded_at"])
+        if (recorded_at <= before) != (recorded_at <= after):
+            return True
+    return False
+
+
 def evaluate_records(
     config: Config,
     records: RecordSet,
@@ -2638,6 +2693,13 @@ def verify_ticket(
     validate_json(ticket, config.schemas["live-ticket.schema.json"])
     as_of = utc_now()
     problems: list[str] = []
+    allowed_signers = require_private_path(
+        config,
+        owner_allowed_signers,
+        workspace_root,
+        "owner allowed-signers file",
+    )
+    signer_bytes = read_bytes(allowed_signers)
     scope_reference = ticket["scope_reference"]
     scope_windows = PureWindowsPath(scope_reference)
     if (
@@ -2704,13 +2766,6 @@ def verify_ticket(
             "non-live ticket contains template or parameter artifact digest"
         )
 
-    allowed_signers = require_private_path(
-        config,
-        owner_allowed_signers,
-        workspace_root,
-        "owner allowed-signers file",
-    )
-    signer_bytes = read_bytes(allowed_signers)
     verified_approval_ids, signature_failures = verify_approval_signatures(
         records,
         allowed_signers,
@@ -2973,16 +3028,40 @@ def verify_ticket(
             )
     except CheckError as error:
         problems.append(f"owner allowed-signers file became invalid: {error}")
-    return_as_of = utc_now()
-    try:
-        return_states = evaluate_records(
-            config,
-            records,
-            workspace_root,
-            return_as_of,
-            verified_approval_ids=verified_approval_ids,
-            verify_environment=False,
-        )
+    return_states: dict[str, NodeState] | None = None
+    return_as_of: datetime | None = None
+    state_stable = False
+    for _ in range(3):
+        evaluation_as_of = utc_now()
+        try:
+            candidate_states = evaluate_records(
+                config,
+                records,
+                workspace_root,
+                evaluation_as_of,
+                verified_approval_ids=verified_approval_ids,
+                verify_environment=False,
+            )
+        except CheckError as error:
+            problems.append(f"return-time state verification failed: {error}")
+            break
+        confirmed_as_of = utc_now()
+        ticket_validity_changed = (
+            created <= evaluation_as_of < expires
+        ) != (created <= confirmed_as_of < expires)
+        if (
+            not ticket_validity_changed
+            and not state_clock_crossed(
+                records, evaluation_as_of, confirmed_as_of
+            )
+        ):
+            return_states = candidate_states
+            return_as_of = confirmed_as_of
+            state_stable = True
+            break
+    if not state_stable or return_as_of is None or return_states is None:
+        problems.append("authorization time did not stabilize at return")
+    elif return_states:
         return_package_state = return_states[package["id"]]
         if return_package_state.status in {
             "failed",
@@ -2999,20 +3078,19 @@ def verify_ticket(
                     f"dependency {dependency} is "
                     f"{return_states[dependency].status} at return"
                 )
-    except CheckError as error:
-        problems.append(f"return-time state verification failed: {error}")
-    if not (created <= return_as_of < expires):
+    if return_as_of is not None and not (
+        created <= return_as_of < expires
+    ):
         problems.append("ticket expired before the verifier returned")
-    for record in active_approvals:
-        if (
-            record.value["record_id"] in verified_approval_ids
-            and valid_at(record, final_as_of)
-            and not valid_at(record, return_as_of)
-        ):
-            problems.append(
-                f"approval {record.value['record_id']} expired "
-                "before the verifier returned"
-            )
+    if return_as_of is not None:
+        for approval_id in referenced & set(approvals):
+            record = approvals[approval_id]
+            if approval_id in active_ids and not valid_at(
+                record, return_as_of
+            ):
+                problems.append(
+                    f"approval {approval_id} expired before return"
+                )
     return {
         "runnable": not problems,
         "ticket_id": ticket["ticket_id"],
