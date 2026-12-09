@@ -1130,6 +1130,36 @@ class CheckExecutionTests(unittest.TestCase):
                 checker.checkout_changes(checkout), []
             )
 
+    def test_checkout_rejects_legacy_crlf_input(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows-only CRLF normalization regression")
+        checkout = self.fixture.paths["autopilot"]
+        relative = "tests/plan/crlf-input.fixture"
+        target = checkout / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"first\nsecond\n")
+        attributes = checkout / ".gitattributes"
+        attributes.write_text(
+            f"{relative} text crlf=input\n", encoding="utf-8"
+        )
+        git(checkout, "add", "--", relative, ".gitattributes")
+        git(checkout, "commit", "-m", "CRLF input attribute")
+        tracked = git(
+            checkout, "ls-files", "-z", binary=True
+        ).split(b"\0")
+        for encoded in filter(None, tracked):
+            path = encoded.decode("utf-8")
+            destination = checkout / path
+            blob = git(checkout, "show", f":{path}", binary=True)
+            if not isinstance(blob, bytes):
+                raise AssertionError("git show returned text")
+            destination.write_bytes(blob)
+        target.write_bytes(b"first\r\nsecond\r\n")
+        self.assertIn(
+            relative.encode("utf-8"),
+            checker.checkout_changes(checkout),
+        )
+
     def test_checkout_owner_hash_rejects_another_owner(self) -> None:
         checkout = self.fixture.paths["autopilot"]
         git(
@@ -1228,6 +1258,26 @@ class CheckExecutionTests(unittest.TestCase):
                     self.fixture.workspace,
                 )
 
+    def test_checkout_rejects_process_raw_push_url(self) -> None:
+        environment = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "remote.origin.pushurl",
+            "GIT_CONFIG_VALUE_0": (
+                "https://process-raw.invalid/"
+                + "ti"
+                + "nodo/augur.git"
+            ),
+        }
+        with patch.dict(os.environ, environment, clear=False):
+            with self.assertRaisesRegex(
+                checker.CheckError,
+                "ordinary Git raw origin URLs differ",
+            ):
+                checker.verify_checkouts(
+                    self.fixture.config,
+                    self.fixture.workspace,
+                )
+
     def test_checkout_rejects_process_autocrlf_override(self) -> None:
         if os.name != "nt":
             self.skipTest("Windows-only CRLF policy regression")
@@ -1249,8 +1299,10 @@ class CheckExecutionTests(unittest.TestCase):
     def test_checkout_compares_effective_url_bytes_exactly(self) -> None:
         original = checker.run_git_ordinary_bytes
 
-        def padded_push(checkout: Path, *arguments: str) -> bytes:
-            result = original(checkout, *arguments)
+        def padded_push(
+            checkout: Path, *arguments: str, **kwargs: Any
+        ) -> bytes:
+            result = original(checkout, *arguments, **kwargs)
             if "--push" in arguments:
                 return result.rstrip(b"\r\n") + b" \n"
             return result

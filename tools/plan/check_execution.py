@@ -528,6 +528,7 @@ def checkout_changes(checkout: Path) -> list[bytes]:
             f"{checkout.name}: local Git info attributes are not allowed"
         )
     ordinary_autocrlf = False
+    ordinary_core_eol = ""
     if os.name == "nt":
         ordinary_autocrlf = (
             run_git_ordinary_bytes(
@@ -540,6 +541,18 @@ def checkout_changes(checkout: Path) -> list[bytes]:
             .decode("ascii", errors="strict")
             .strip()
             == "true"
+        )
+        ordinary_core_eol = (
+            run_git_ordinary_bytes(
+                checkout,
+                "config",
+                "--get",
+                "core.eol",
+                check=False,
+            )
+            .decode("ascii", errors="strict")
+            .strip()
+            .lower()
         )
     indexed = run_git_bytes(checkout, "ls-files", "-v", "-z")
     for record in filter(None, indexed.split(b"\0")):
@@ -668,13 +681,28 @@ def checkout_changes(checkout: Path) -> list[bytes]:
                 policy.get(b"text") == b"unset"
                 or policy.get(b"crlf") == b"unset"
                 or policy.get(b"eol") == b"lf"
+                or policy.get(b"crlf") == b"input"
                 or policy.get(b"working-tree-encoding")
                 not in {b"unspecified", b"unset"}
             )
-            crlf_is_permitted = (
-                policy.get(b"eol") == b"crlf"
-                or ordinary_autocrlf
-            )
+            eol_policy = policy.get(b"eol")
+            if eol_policy == b"crlf":
+                crlf_is_permitted = True
+            elif eol_policy == b"lf":
+                crlf_is_permitted = False
+            elif eol_policy == b"native":
+                crlf_is_permitted = (
+                    ordinary_core_eol == "crlf"
+                    or not ordinary_core_eol
+                )
+            else:
+                crlf_is_permitted = (
+                    policy.get(b"crlf") == b"set"
+                    or (
+                        ordinary_autocrlf
+                        and ordinary_core_eol != "lf"
+                    )
+                )
             if (
                 policy_disallows_crlf
                 or not crlf_is_permitted
@@ -1152,6 +1180,34 @@ def verify_checkouts(
                 "origin",
             )
         )
+        ordinary_raw_fetch = nul_delimited_lines(
+            run_git_ordinary_bytes(
+                checkout,
+                "config",
+                "-z",
+                "--get-all",
+                "remote.origin.url",
+                check=False,
+            )
+        )
+        ordinary_raw_push = nul_delimited_lines(
+            run_git_ordinary_bytes(
+                checkout,
+                "config",
+                "-z",
+                "--get-all",
+                "remote.origin.pushurl",
+                check=False,
+            )
+        )
+        if ordinary_raw_fetch != remotes or (
+            ordinary_raw_push
+            and ordinary_raw_push != remotes
+        ):
+            raise CheckError(
+                f"{row['id']}: ordinary Git raw origin URLs differ "
+                "from the registered fetch URL"
+            )
         if (
             ordinary_fetch_remotes != remotes
             or ordinary_push_remotes != remotes
@@ -3078,6 +3134,8 @@ def verify_ticket(
     except CheckError as error:
         problems.append(f"checkout snapshot changed during verification: {error}")
     final_as_of = utc_now()
+    if final_as_of < as_of:
+        problems.append("UTC clock moved backwards before final verification")
     if final_as_of < as_of:
         problems.append("UTC clock moved backwards during verification")
     if not (created <= final_as_of < expires):
