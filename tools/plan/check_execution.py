@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -40,6 +41,15 @@ ACTION_FOR_MODE = {
     "read_only": "read_only_azure",
     "live": "mutate_azure",
 }
+BINARY_SIGNATURES = (
+    b"\x7fELF",
+    b"MZ",
+    b"PK\x03\x04",
+    b"\x89PNG",
+    b"%PDF-",
+    b"GIF87a",
+    b"GIF89a",
+)
 
 
 class CheckError(RuntimeError):
@@ -355,7 +365,10 @@ def find_git() -> str:
 
 
 def run_git_bytes(
-    checkout: Path, *arguments: str, check: bool = True
+    checkout: Path,
+    *arguments: str,
+    check: bool = True,
+    input_bytes: bytes | None = None,
 ) -> bytes:
     configuration = [
         "-c",
@@ -377,6 +390,7 @@ def run_git_bytes(
             ],
             cwd=checkout,
             capture_output=True,
+            input=input_bytes,
             env=git_environment(),
             check=False,
             timeout=COMMAND_TIMEOUT_SECONDS,
@@ -477,6 +491,7 @@ def checkout_changes(checkout: Path) -> list[bytes]:
             )
         index_entries[path] = mode, object_id
     changes: list[bytes] = []
+    eol_candidates: dict[bytes, bytes] = {}
     for raw_path, entry in index_entries.items():
         try:
             path = raw_path.decode("utf-8", errors="strict")
@@ -504,11 +519,13 @@ def checkout_changes(checkout: Path) -> list[bytes]:
                 if os.name == "nt"
                 else worktree
             )
-            if (
-                (worktree != indexed and normalized_worktree != indexed)
-                or (os.name != "nt" and executable != expected_executable)
-            ):
+            if os.name != "nt" and executable != expected_executable:
                 changes.append(raw_path)
+            elif worktree != indexed:
+                if os.name == "nt" and normalized_worktree == indexed:
+                    eol_candidates[raw_path] = indexed
+                else:
+                    changes.append(raw_path)
         elif mode == "120000":
             reject_link_ancestors(target.parent, f"{checkout.name} symlink path")
             if not target.is_symlink():
@@ -540,6 +557,37 @@ def checkout_changes(checkout: Path) -> list[bytes]:
                 changes.append(raw_path)
         else:
             changes.append(raw_path)
+    if eol_candidates:
+        attribute_output = run_git_bytes(
+            checkout,
+            "check-attr",
+            "-z",
+            "--stdin",
+            "text",
+            "working-tree-encoding",
+            input_bytes=(
+                b"\0".join(eol_candidates)
+                + b"\0"
+            ),
+        )
+        fields = list(filter(None, attribute_output.split(b"\0")))
+        if len(fields) % 3:
+            raise CheckError(
+                f"{checkout.name}: malformed Git attribute output"
+            )
+        attributes: dict[bytes, dict[bytes, bytes]] = {}
+        for index in range(0, len(fields), 3):
+            path, attribute, value = fields[index : index + 3]
+            attributes.setdefault(path, {})[attribute] = value
+        for raw_path, indexed in eol_candidates.items():
+            policy = attributes.get(raw_path, {})
+            if (
+                policy.get(b"text") == b"unset"
+                or policy.get(b"working-tree-encoding")
+                not in {b"unspecified", b"unset"}
+                or not is_text_blob(indexed)
+            ):
+                changes.append(raw_path)
     changes.extend(
         filter(
             None,
@@ -950,6 +998,18 @@ def verify_checkouts(
             raise CheckError(
                 f"{row['id']}: Git URL rewriting of origin is not allowed"
             )
+        effective_push_remotes = run_git(
+            checkout,
+            "remote",
+            "get-url",
+            "--push",
+            "--all",
+            "origin",
+        ).splitlines()
+        if effective_push_remotes != remotes:
+            raise CheckError(
+                f"{row['id']}: Git push URL rewriting of origin is not allowed"
+            )
         owner, repository = parse_remote(remote)
         if repository != row["repository_name"]:
             raise CheckError(
@@ -1018,6 +1078,7 @@ class Record:
 class RecordSet:
     root: Path
     inventory_sha256: str
+    files: dict[str, bytes]
     evidence: list[Record]
     approvals: list[Record]
     artifacts: list[Record]
@@ -1135,12 +1196,16 @@ def verify_approval_signatures(
     allowed_signers: Path,
     identity: str,
     namespace: str,
+    *,
+    signer_bytes: bytes | None = None,
 ) -> tuple[set[str], dict[str, str]]:
     if not identity or not namespace:
         raise CheckError("Owner signature identity and namespace are required")
     reject_link_ancestors(allowed_signers, "owner allowed-signers file")
     if not allowed_signers.is_file() or is_link(allowed_signers):
         raise CheckError("Owner allowed-signers file is missing or is a link")
+    if signer_bytes is None:
+        signer_bytes = read_bytes(allowed_signers)
     active = active_record_versions(
         records.approvals,
         approval_version_key,
@@ -1150,44 +1215,61 @@ def verify_approval_signatures(
     ssh_keygen = find_ssh_keygen()
     verified: set[str] = set()
     failures: dict[str, str] = {}
-    for record in active:
-        signature = record.path.with_name(record.path.name + ".sig")
-        reject_link_ancestors(signature, "owner approval signature")
-        if not signature.is_file() or is_link(signature):
-            failures[record.value["record_id"]] = "detached signature is missing"
-            continue
-        try:
-            result = subprocess.run(
-                [
-                    ssh_keygen,
-                    "-Y",
-                    "verify",
-                    "-f",
-                    str(allowed_signers),
-                    "-I",
-                    identity,
-                    "-n",
-                    namespace,
-                    "-s",
-                    str(signature),
-                ],
-                cwd=signature.parent,
-                input=canonical_bytes(record.value),
-                capture_output=True,
-                check=False,
-                timeout=COMMAND_TIMEOUT_SECONDS,
-            )
-        except subprocess.TimeoutExpired:
-            failures[record.value["record_id"]] = "signature verification timed out"
-            continue
-        if result.returncode:
-            failures[record.value["record_id"]] = (
-                result.stderr.decode("utf-8", errors="replace").strip()
-                or result.stdout.decode("utf-8", errors="replace").strip()
-                or "signature verification failed"
-            )
-        else:
-            verified.add(record.value["record_id"])
+    with tempfile.TemporaryDirectory(prefix="augur-signature-") as temporary:
+        temporary_root = Path(temporary)
+        snapshot_signers = temporary_root / "allowed-signers"
+        snapshot_signers.write_bytes(signer_bytes)
+        for index, record in enumerate(active):
+            signature = record.path.with_name(record.path.name + ".sig")
+            reject_link_ancestors(signature, "owner approval signature")
+            try:
+                relative = signature.relative_to(records.root).as_posix()
+            except ValueError as error:
+                raise CheckError(
+                    "Owner approval signature escapes the records snapshot"
+                ) from error
+            signature_bytes = records.files.get(relative)
+            if signature_bytes is None:
+                failures[record.value["record_id"]] = (
+                    "detached signature is missing from the records snapshot"
+                )
+                continue
+            snapshot_signature = temporary_root / f"signature-{index}.sig"
+            snapshot_signature.write_bytes(signature_bytes)
+            try:
+                result = subprocess.run(
+                    [
+                        ssh_keygen,
+                        "-Y",
+                        "verify",
+                        "-f",
+                        str(snapshot_signers),
+                        "-I",
+                        identity,
+                        "-n",
+                        namespace,
+                        "-s",
+                        str(snapshot_signature),
+                    ],
+                    cwd=temporary_root,
+                    input=canonical_bytes(record.value),
+                    capture_output=True,
+                    check=False,
+                    timeout=COMMAND_TIMEOUT_SECONDS,
+                )
+            except subprocess.TimeoutExpired:
+                failures[record.value["record_id"]] = (
+                    "signature verification timed out"
+                )
+                continue
+            if result.returncode:
+                failures[record.value["record_id"]] = (
+                    result.stderr.decode("utf-8", errors="replace").strip()
+                    or result.stdout.decode("utf-8", errors="replace").strip()
+                    or "signature verification failed"
+                )
+            else:
+                verified.add(record.value["record_id"])
     return verified, failures
 
 
@@ -1207,12 +1289,13 @@ def validate_record(
 
 def scan_record_files(
     records_root: Path,
-) -> tuple[list[tuple[Path, bytes]], str]:
+) -> tuple[list[tuple[Path, bytes]], str, dict[str, bytes]]:
     reject_link_ancestors(records_root, "records root")
     if not records_root.is_dir():
         raise CheckError(f"Records root is not a directory: {records_root}")
     json_files: list[tuple[Path, bytes]] = []
     inventory: dict[str, str] = {}
+    files: dict[str, bytes] = {}
     pending = [records_root]
     while pending:
         directory = pending.pop()
@@ -1244,19 +1327,20 @@ def scan_record_files(
                     "record",
                 )
                 raw = read_bytes(path)
-                inventory[path.relative_to(records_root).as_posix()] = (
-                    sha256_bytes(raw)
-                )
+                relative = path.relative_to(records_root).as_posix()
+                inventory[relative] = sha256_bytes(raw)
+                files[relative] = raw
                 if entry.name.endswith(".json"):
                     json_files.append((path, raw))
     return (
         sorted(json_files, key=lambda item: item[0]),
         sha256_bytes(canonical_bytes(inventory)),
+        files,
     )
 
 
 def verify_record_snapshot(records: RecordSet) -> None:
-    _, current = scan_record_files(records.root)
+    _, current, _ = scan_record_files(records.root)
     if current != records.inventory_sha256:
         raise CheckError(
             "Private records changed during verification; the ticket is stale"
@@ -1264,7 +1348,7 @@ def verify_record_snapshot(records: RecordSet) -> None:
 
 
 def load_records(config: Config, records_root: Path) -> RecordSet:
-    json_files, inventory_sha256 = scan_record_files(records_root)
+    json_files, inventory_sha256, files = scan_record_files(records_root)
     loaded: dict[str, list[Record]] = {
         "package_test": [],
         "approval": [],
@@ -1292,6 +1376,7 @@ def load_records(config: Config, records_root: Path) -> RecordSet:
     records = RecordSet(
         root=records_root.resolve(),
         inventory_sha256=inventory_sha256,
+        files=files,
         evidence=loaded["package_test"],
         approvals=loaded["approval"],
         artifacts=loaded["artifact_manifest"],
@@ -1654,35 +1739,30 @@ def read_regular_text_blob(
     if mode not in {"100644", "100755"} or object_type != "blob":
         raise CheckError(f"{label}: {path} is not a regular blob")
     raw = run_git_bytes(checkout, "cat-file", "blob", object_id)
-    binary_signatures = (
-        b"\x7fELF",
-        b"MZ",
-        b"PK\x03\x04",
-        b"\x89PNG",
-        b"%PDF-",
-        b"GIF87a",
-        b"GIF89a",
-    )
+    if not is_text_blob(raw):
+        raise CheckError(f"{label}: {path} is not trusted text")
+    return raw
+
+
+def is_text_blob(raw: bytes) -> bool:
     binary_pnm = (
         len(raw) > 2
         and raw[:2] in {b"P4", b"P5", b"P6"}
         and raw[2:3] in {b" ", b"\t", b"\n", b"\r", b"\v", b"\f"}
     )
-    if binary_pnm or any(
-        raw.startswith(signature) for signature in binary_signatures
-    ):
-        raise CheckError(f"{label}: {path} has a binary file signature")
-    try:
-        raw.decode("utf-8", errors="strict")
-    except UnicodeDecodeError as error:
-        raise CheckError(f"{label}: {path} is not UTF-8 text") from error
+    if binary_pnm or any(raw.startswith(signature) for signature in BINARY_SIGNATURES):
+        return False
     if b"\0" in raw or any(
         (byte < 0x20 and byte not in {0x09, 0x0A, 0x0D})
         or byte == 0x7F
         for byte in raw
     ):
-        raise CheckError(f"{label}: {path} contains binary control bytes")
-    return raw
+        return False
+    try:
+        raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return False
+    return True
 
 
 def verify_artifact_manifest(
@@ -2567,11 +2647,13 @@ def verify_ticket(
         workspace_root,
         "owner allowed-signers file",
     )
+    signer_bytes = read_bytes(allowed_signers)
     verified_approval_ids, signature_failures = verify_approval_signatures(
         records,
         allowed_signers,
         owner_signature_identity,
         owner_signature_namespace,
+        signer_bytes=signer_bytes,
     )
     states = evaluate_records(
         config,
@@ -2834,6 +2916,13 @@ def verify_ticket(
                 f"approval {record.value['record_id']} expired "
                 "before the verifier returned"
             )
+    try:
+        if sha256_file(allowed_signers) != sha256_bytes(signer_bytes):
+            problems.append(
+                "owner allowed-signers file changed during verification"
+            )
+    except CheckError as error:
+        problems.append(f"owner allowed-signers file became invalid: {error}")
     return {
         "runnable": not problems,
         "ticket_id": ticket["ticket_id"],

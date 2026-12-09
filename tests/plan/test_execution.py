@@ -778,6 +778,8 @@ class CheckExecutionTests(unittest.TestCase):
             if now_values is not None
             else patch.object(checker, "utc_now", return_value=NOW)
         )
+        allowed_signers = self.fixture.root / "allowed-signers"
+        allowed_signers.write_bytes(b"fixture allowed signers\n")
         with (
             clock,
             state_evaluation,
@@ -797,7 +799,7 @@ class CheckExecutionTests(unittest.TestCase):
                 ticket,
                 records,
                 self.fixture.workspace,
-                self.fixture.root / "allowed-signers",
+                allowed_signers,
                 "owner",
                 "augur-execution-approval",
             )
@@ -1041,6 +1043,26 @@ class CheckExecutionTests(unittest.TestCase):
                 require_clean=True,
             )
 
+    def test_checkout_does_not_normalize_binary_line_endings(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows-only CRLF normalization regression")
+        checkout = self.fixture.paths["autopilot"]
+        relative = "tests/plan/binary-eol.fixture"
+        target = checkout / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"first\n\x00second")
+        git(checkout, "add", "--", relative)
+        git(checkout, "commit", "-m", "binary line ending fixture")
+        target.write_bytes(b"first\r\n\x00second")
+        with self.assertRaisesRegex(
+            checker.CheckError, "dirty checkout"
+        ):
+            checker.verify_checkouts(
+                self.fixture.config,
+                self.fixture.workspace,
+                require_clean=True,
+            )
+
     def test_checkout_owner_hash_rejects_another_owner(self) -> None:
         checkout = self.fixture.paths["autopilot"]
         git(
@@ -1070,6 +1092,23 @@ class CheckExecutionTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(
             checker.CheckError, "URL rewriting of origin is not allowed"
+        ):
+            checker.verify_checkouts(
+                self.fixture.config,
+                self.fixture.workspace,
+            )
+
+    def test_checkout_rejects_effective_push_url_rewriting(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        git(
+            checkout,
+            "config",
+            "--local",
+            "url.https://push-rewrite.invalid/.pushInsteadOf",
+            "https://github.com/",
+        )
+        with self.assertRaisesRegex(
+            checker.CheckError, "push URL rewriting of origin is not allowed"
         ):
             checker.verify_checkouts(
                 self.fixture.config,
@@ -1375,7 +1414,7 @@ class CheckExecutionTests(unittest.TestCase):
             ],
         }
         with self.assertRaisesRegex(
-            checker.CheckError, "binary file signature"
+            checker.CheckError, "not trusted text"
         ):
             checker.verify_artifact_manifest(
                 checker.Record(
@@ -1642,11 +1681,27 @@ class CheckExecutionTests(unittest.TestCase):
         Path(str(message) + ".sig").replace(
             approval_path.with_name(approval_path.name + ".sig")
         )
+        records = self.fixture.records()
+        signature_path = approval_path.with_name(
+            approval_path.name + ".sig"
+        )
+        valid_signature = signature_path.read_bytes()
         verified, failures = checker.verify_approval_signatures(
             records, allowed_signers, identity, namespace
         )
         self.assertEqual(verified, {json.loads(approval_path.read_text())["record_id"]})
         self.assertFalse(failures)
+        signature_path.write_bytes(b"invalid replacement")
+        verified, failures = checker.verify_approval_signatures(
+            records, allowed_signers, identity, namespace
+        )
+        self.assertTrue(verified)
+        self.assertFalse(failures)
+        with self.assertRaisesRegex(
+            checker.CheckError, "records changed"
+        ):
+            checker.verify_record_snapshot(records)
+        signature_path.write_bytes(valid_signature)
 
     def test_blocked_package_does_not_unblock_later_package(self) -> None:
         self.fixture.pass_g0_and_wp012()
@@ -2190,6 +2245,8 @@ class CheckExecutionTests(unittest.TestCase):
         )
         records = self.fixture.records()
         verified = self.fixture.verified_approval_ids(records)
+        allowed_signers = self.fixture.root / "allowed-signers"
+        allowed_signers.write_bytes(b"fixture allowed signers\n")
         original_verify = checker.verify_checkouts
         calls = 0
 
@@ -2242,7 +2299,7 @@ class CheckExecutionTests(unittest.TestCase):
                 ticket,
                 records,
                 self.fixture.workspace,
-                self.fixture.root / "allowed-signers",
+                allowed_signers,
                 "owner",
                 "augur-execution-approval",
             )
