@@ -9,7 +9,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -63,9 +62,7 @@ def sha256_file(path: Path) -> str:
     return sha256_bytes(read_bytes(path))
 
 
-def load_json(path: Path) -> Any:
-    raw = read_bytes(path)
-
+def load_json_bytes(raw: bytes, path: Path) -> Any:
     def no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in pairs:
@@ -87,6 +84,10 @@ def load_json(path: Path) -> Any:
         raise CheckError(f"{path}: not UTF-8") from error
     except json.JSONDecodeError as error:
         raise CheckError(f"{path}: invalid JSON: {error}") from error
+
+
+def load_json(path: Path) -> Any:
+    return load_json_bytes(read_bytes(path), path)
 
 
 def canonical_bytes(value: Any) -> bytes:
@@ -160,6 +161,16 @@ def checkouts_from_workspace(
     ]
 
 
+def public_checkout_roots(
+    workspace_root: Path, config: "Config"
+) -> list[Path]:
+    roots = checkouts_from_workspace(workspace_root, config)
+    verifier = ROOT.resolve()
+    if verifier not in roots:
+        roots.append(verifier)
+    return roots
+
+
 def require_private_path(
     config: "Config",
     path: Path,
@@ -168,7 +179,7 @@ def require_private_path(
 ) -> Path:
     reject_link_ancestors(path, label)
     resolved = path.resolve()
-    for checkout in checkouts_from_workspace(workspace_root, config):
+    for checkout in public_checkout_roots(workspace_root, config):
         try:
             resolved.relative_to(checkout)
         except ValueError:
@@ -188,7 +199,7 @@ def require_outside_checkouts(
 ) -> Path:
     reject_link_ancestors(path, label)
     resolved = path.resolve()
-    for checkout in checkouts_from_workspace(workspace_root, config):
+    for checkout in public_checkout_roots(workspace_root, config):
         try:
             resolved.relative_to(checkout)
         except ValueError:
@@ -364,12 +375,12 @@ def parse_remote(remote: str) -> tuple[str, str]:
     elif value.startswith("git" + chr(64) + "github.com:"):
         path = value.removeprefix("git" + chr(64) + "github.com:")
     else:
-        raise CheckError(f"Unsupported origin URL: {value!r}")
+        raise CheckError("origin URL is not a supported GitHub URL")
     if path.endswith(".git"):
         path = path[:-4]
     parts = path.split("/")
     if len(parts) != 2 or not all(parts):
-        raise CheckError(f"Invalid GitHub origin URL: {value!r}")
+        raise CheckError("origin URL does not identify one GitHub repository")
     return parts[0], parts[1]
 
 
@@ -385,7 +396,7 @@ class Config:
 
 def verify_relative_file(
     base: Path, item: dict[str, Any], label: str
-) -> tuple[Path, str]:
+) -> tuple[Path, str, Any]:
     if set(item) != {"relative_path", "sha256"}:
         raise CheckError(f"{label}: expected relative_path and sha256 only")
     relative = safe_relative_path(item["relative_path"], label)
@@ -397,14 +408,12 @@ def verify_relative_file(
     if is_link(unresolved):
         raise CheckError(f"{label}: symlinks are not allowed")
     path = contained_path(base, relative, label)
-    actual = (
-        sha256_bytes(canonical_bytes(load_json(path)))
-        if path.suffix == ".json"
-        else sha256_file(path)
-    )
+    raw = read_bytes(path)
+    parsed = load_json_bytes(raw, path) if path.suffix == ".json" else raw
+    actual = sha256_bytes(canonical_bytes(parsed)) if path.suffix == ".json" else sha256_bytes(raw)
     if actual != expected:
         raise CheckError(f"{label}: SHA-256 differs (expected {expected}, got {actual})")
-    return path, actual
+    return path, actual, parsed
 
 
 def load_config(repo_root: Path = ROOT) -> Config:
@@ -449,10 +458,10 @@ def load_config(repo_root: Path = ROOT) -> Config:
     execution = pins.get("execution_files")
     if not isinstance(execution, dict):
         raise CheckError("pins.json: missing execution_files")
-    catalog_path, _ = verify_relative_file(
+    catalog_path, _, catalog = verify_relative_file(
         repo_root, execution["package_catalog"], "package_catalog"
     )
-    checkout_path, _ = verify_relative_file(
+    checkout_path, _, checkouts = verify_relative_file(
         repo_root, execution["checkouts"], "checkouts"
     )
     schema_items = execution.get("schemas")
@@ -460,19 +469,18 @@ def load_config(repo_root: Path = ROOT) -> Config:
         raise CheckError("pins.json: schemas must be an array")
     schemas: dict[str, dict[str, Any]] = {}
     for item in schema_items:
-        path, _ = verify_relative_file(repo_root, item, "schema")
+        path, _, parsed_schema = verify_relative_file(repo_root, item, "schema")
         name = path.name
         if name in schemas:
             raise CheckError(f"Duplicate schema pin: {name}")
-        schemas[name] = load_json(path)
+        schemas[name] = parsed_schema
     expected_schema_names = set(SCHEMA_NAMES.values()) | {"live-ticket.schema.json"}
     if set(schemas) != expected_schema_names:
         raise CheckError(
             f"Expected schemas {sorted(expected_schema_names)!r}, "
             f"got {sorted(schemas)!r}"
         )
-    catalog = load_json(catalog_path)
-    checkouts = load_json(checkout_path)
+    del catalog_path, checkout_path
     validate_catalog(catalog, pins)
     validate_checkouts(checkouts)
     return Config(
@@ -878,11 +886,34 @@ def active_record_versions(
 
 
 def find_ssh_keygen() -> str:
-    discovered = shutil.which("ssh-keygen")
-    if discovered:
-        return discovered
+    candidates = []
+    if os.name == "nt":
+        windows_drive = Path("C:" + chr(92))
+        candidates.extend(
+            (
+                windows_drive
+                / "Windows"
+                / "System32"
+                / "OpenSSH"
+                / "ssh-keygen.exe",
+                windows_drive
+                / "Program Files"
+                / "Git"
+                / "usr"
+                / "bin"
+                / "ssh-keygen.exe",
+            )
+        )
+    else:
+        candidates.extend((Path("/usr/bin/ssh-keygen"), Path("/bin/ssh-keygen")))
+    for candidate in candidates:
+        if candidate.is_file() and not is_link(candidate):
+            reject_link_ancestors(
+                candidate, "trusted OpenSSH executable"
+            )
+            return str(candidate.resolve())
     raise CheckError(
-        "OpenSSH ssh-keygen is required to verify owner approval signatures"
+        "A trusted system OpenSSH ssh-keygen executable is required"
     )
 
 
@@ -970,8 +1001,12 @@ def load_records(config: Config, records_root: Path) -> RecordSet:
     }
     record_ids: set[str] = set()
     record_paths: list[Path] = []
+
+    def walk_error(error: OSError) -> None:
+        raise CheckError(f"Cannot enumerate records directory: {error}") from error
+
     for directory, directory_names, file_names in os.walk(
-        records_root, followlinks=False
+        records_root, followlinks=False, onerror=walk_error
     ):
         base = Path(directory)
         for name in directory_names:
@@ -1019,6 +1054,19 @@ def catalog_nodes(config: Config) -> dict[str, dict[str, Any]]:
         for key in ("packages", "gates")
         for item in config.catalog[key]
     }
+
+
+def execution_inputs(
+    manifest: dict[str, Any], label: str
+) -> dict[str, dict[str, Any]]:
+    by_role: dict[str, dict[str, Any]] = {}
+    for item in manifest.get("execution_inputs", []):
+        role = item["role"]
+        if role in by_role:
+            raise CheckError(f"{label}: duplicate execution input role {role}")
+        safe_relative_path(item["path"], f"{label}.execution_inputs")
+        by_role[role] = item
+    return by_role
 
 
 def validate_operation_binding(
@@ -1070,25 +1118,22 @@ def validate_operation_binding(
                 f"{record.path}: live operation binding needs "
                 "template and parameter digests"
             )
-        parameter_digests = {
-            item["sha256"]
-            for item in bound_manifest.value["files"]
-            if item["operation"] == "write" and item["role"] == "parameter"
-        }
-        template_digests = {
-            item["sha256"]
-            for item in bound_manifest.value["files"]
-            if item["operation"] == "write" and item["role"] == "template"
-        }
-        if parameter_digest not in parameter_digests:
+        if parameter_digest == template_digest:
             raise CheckError(
-                f"{record.path}: parameter digest is absent from "
-                "the bound artifact manifest"
+                f"{record.path}: template and parameter digests must differ"
             )
-        if template_digest not in template_digests:
+        inputs = execution_inputs(bound_manifest.value, str(record.path))
+        if set(inputs) != {"parameter", "template"}:
             raise CheckError(
-                f"{record.path}: template digest is absent from "
-                "the bound artifact manifest"
+                f"{record.path}: live artifact lacks exact execution inputs"
+            )
+        if parameter_digest != inputs["parameter"]["sha256"]:
+            raise CheckError(
+                f"{record.path}: parameter digest differs from artifact input"
+            )
+        if template_digest != inputs["template"]["sha256"]:
+            raise CheckError(
+                f"{record.path}: template digest differs from artifact input"
             )
     elif (
         "parameter_manifest_sha256" in binding
@@ -1096,6 +1141,10 @@ def validate_operation_binding(
     ):
         raise CheckError(
             f"{record.path}: non-live operation binding has live artifact digests"
+        )
+    if scope["mode"] != "live" and "execution_inputs" in bound_manifest.value:
+        raise CheckError(
+            f"{record.path}: non-live artifact cannot define execution inputs"
         )
     return binding
 
@@ -1132,6 +1181,23 @@ def validate_record_semantics(config: Config, records: RecordSet) -> None:
                 raise CheckError(
                     f"{record.path}: delete {item['path']} carries hash or bytes"
                 )
+        inputs = execution_inputs(record.value, str(record.path))
+        if package["mode"] == "live":
+            if set(inputs) != {"parameter", "template"}:
+                raise CheckError(
+                    f"{record.path}: live artifact needs exact execution inputs"
+                )
+            if (
+                inputs["parameter"]["sha256"] == inputs["template"]["sha256"]
+                or inputs["parameter"]["path"] == inputs["template"]["path"]
+            ):
+                raise CheckError(
+                    f"{record.path}: live execution inputs must be distinct"
+                )
+        elif inputs:
+            raise CheckError(
+                f"{record.path}: non-live artifact defines execution inputs"
+            )
 
     for record in records.evidence:
         evidence = record.value
@@ -1217,6 +1283,11 @@ def validate_record_semantics(config: Config, records: RecordSet) -> None:
                 and not approval["evidence_digests"]
             ):
                 raise CheckError(f"{record.path}: gate pass needs evidence digests")
+            scope_references = approval.get("scope_references")
+            if approval["decision"] == "passed" and not scope_references:
+                raise CheckError(
+                    f"{record.path}: passed gate needs admitted scope references"
+                )
         elif approval["kind"] == "operation_approval":
             if approval["subject_id"] != "OWNER":
                 raise CheckError(
@@ -1283,6 +1354,41 @@ def checkout_by_repository(
         path = (workspace_root / row["local_name"]).resolve()
         paths[row["id"]] = path
     return paths
+
+
+def git_tree_records(
+    checkout: Path, commit: str, label: str
+) -> dict[str, tuple[str, str, str]]:
+    records: dict[str, tuple[str, str, str]] = {}
+    raw_tree = run_git_bytes(checkout, "ls-tree", "-r", "-z", commit)
+    for record in raw_tree.split(b"\0"):
+        if not record:
+            continue
+        try:
+            header, raw_path = record.split(b"\t", 1)
+            mode, object_type, object_id = header.decode("ascii").split()
+            path = raw_path.decode("utf-8", errors="strict")
+        except (ValueError, UnicodeDecodeError) as error:
+            raise CheckError(f"{label}: malformed Git tree record") from error
+        if path in records:
+            raise CheckError(f"{label}: duplicate Git tree path {path}")
+        records[path] = mode, object_type, object_id
+    return records
+
+
+def read_regular_text_blob(
+    checkout: Path,
+    tree_record: tuple[str, str, str],
+    label: str,
+    path: str,
+) -> bytes:
+    mode, object_type, object_id = tree_record
+    if mode not in {"100644", "100755"} or object_type != "blob":
+        raise CheckError(f"{label}: {path} is not a regular blob")
+    raw = run_git_bytes(checkout, "cat-file", "blob", object_id)
+    if b"\0" in raw:
+        raise CheckError(f"{label}: {path} is binary")
+    return raw
 
 
 def verify_artifact_manifest(
@@ -1363,20 +1469,14 @@ def verify_artifact_manifest(
             )
         expected_changes[normalized] = item["operation"]
 
-    tree_records: dict[str, tuple[str, str, str]] = {}
-    raw_tree = run_git_bytes(checkout, "ls-tree", "-r", "-z", commit)
-    for record in raw_tree.split(b"\0"):
-        if not record:
-            continue
-        try:
-            header, raw_path = record.split(b"\t", 1)
-            mode, object_type, object_id = header.decode("ascii").split()
-            path = raw_path.decode("utf-8", errors="strict")
-        except (ValueError, UnicodeDecodeError) as error:
-            raise CheckError(
-                f"{manifest_record.path}: malformed Git tree record"
-            ) from error
-        tree_records[path] = mode, object_type, object_id
+    tree_records = git_tree_records(checkout, commit, str(manifest_record.path))
+    base_tree_records = (
+        git_tree_records(
+            checkout, base_commit, str(manifest_record.path)
+        )
+        if base_commit is not None
+        else {}
+    )
 
     if base_commit is None:
         actual_changes = {path: "write" for path in tree_records}
@@ -1429,6 +1529,14 @@ def verify_artifact_manifest(
     for item in manifest["files"]:
         normalized = item["path"]
         tree_record = tree_records.get(normalized)
+        base_record = base_tree_records.get(normalized)
+        if base_record is not None:
+            read_regular_text_blob(
+                checkout,
+                base_record,
+                str(manifest_record.path),
+                normalized,
+            )
         if item["operation"] == "delete":
             if tree_record is not None:
                 raise CheckError(
@@ -1437,14 +1545,12 @@ def verify_artifact_manifest(
             continue
         if tree_record is None:
             raise CheckError(f"{manifest_record.path}: {normalized} is absent in commit")
-        mode, object_type, object_id = tree_record
-        if mode not in {"100644", "100755"} or object_type != "blob":
-            raise CheckError(
-                f"{manifest_record.path}: {normalized} is not a regular blob"
-            )
-        raw = run_git_bytes(checkout, "cat-file", "blob", object_id)
-        if b"\0" in raw:
-            raise CheckError(f"{manifest_record.path}: {normalized} is binary")
+        raw = read_regular_text_blob(
+            checkout,
+            tree_record,
+            str(manifest_record.path),
+            normalized,
+        )
         if len(raw) != item["bytes"]:
             raise CheckError(
                 f"{manifest_record.path}: byte count differs for {normalized}"
@@ -1452,6 +1558,38 @@ def verify_artifact_manifest(
         if sha256_bytes(raw) != item["sha256"]:
             raise CheckError(
                 f"{manifest_record.path}: SHA-256 differs for {normalized}"
+            )
+
+    for item in manifest.get("execution_inputs", []):
+        normalized = safe_relative_path(
+            item["path"], f"{manifest_record.path}.execution_inputs"
+        ).as_posix()
+        if not path_allowed(normalized, package["allowed_paths"]):
+            raise CheckError(
+                f"{manifest_record.path}: execution input {normalized} "
+                "is outside package file boundaries"
+            )
+        tree_record = tree_records.get(normalized)
+        if tree_record is None:
+            raise CheckError(
+                f"{manifest_record.path}: execution input {normalized} "
+                "is absent in commit"
+            )
+        raw = read_regular_text_blob(
+            checkout,
+            tree_record,
+            str(manifest_record.path),
+            normalized,
+        )
+        if len(raw) != item["bytes"]:
+            raise CheckError(
+                f"{manifest_record.path}: byte count differs for "
+                f"execution input {normalized}"
+            )
+        if sha256_bytes(raw) != item["sha256"]:
+            raise CheckError(
+                f"{manifest_record.path}: SHA-256 differs for "
+                f"execution input {normalized}"
             )
 
 
@@ -1735,6 +1873,7 @@ def evaluate_records(
         else:
             required_digests: set[str] = set()
             decision_time = parse_time(decision.value["signed_at"])
+            witnessed_scopes: set[str] = set()
             for dependency in node["requires"]:
                 if dependency.startswith("WP-"):
                     dependency_node = nodes[dependency]
@@ -1755,6 +1894,7 @@ def evaluate_records(
                                 )
                             elif record.value["status"] == "passed":
                                 required_digests.add(record.sha256)
+                                witnessed_scopes.update(record.value["scopes"])
                                 if (
                                     parse_time(record.value["recorded_at"])
                                     > decision_time
@@ -1784,6 +1924,13 @@ def evaluate_records(
                                 f"{dependency}"
                             )
             cited = set(decision.value["evidence_digests"])
+            admitted_scopes = set(decision.value.get("scope_references", []))
+            unsupported_scopes = admitted_scopes - witnessed_scopes
+            if node["requires"] and unsupported_scopes:
+                reasons.append(
+                    f"gate {ident} admitted scopes lack cited evidence: "
+                    f"{', '.join(sorted(unsupported_scopes))}"
+                )
             if cited != required_digests:
                 missing = sorted(required_digests - cited)
                 extra = sorted(cited - required_digests)
@@ -1870,6 +2017,39 @@ def ready_packages(
             continue
         ready.append(ident)
     return sorted(ready)
+
+
+def verify_gate_scope(
+    config: Config,
+    package: dict[str, Any],
+    ticket: dict[str, Any],
+    active_approvals: list[Record],
+    verified_approval_ids: set[str],
+    as_of: datetime,
+) -> list[str]:
+    del config
+    decisions = {
+        record.value["subject_id"]: record
+        for record in active_approvals
+        if record.value["kind"] == "gate_decision"
+        and record.value["record_id"] in verified_approval_ids
+        and valid_at(record, as_of)
+    }
+    problems: list[str] = []
+    for dependency in package["requires"]:
+        if not dependency.startswith("G"):
+            continue
+        decision = decisions.get(dependency)
+        if decision is None:
+            continue
+        if ticket["scope_reference"] not in decision.value.get(
+            "scope_references", []
+        ):
+            problems.append(
+                f"gate {dependency} does not admit ticket scope "
+                f"{ticket['scope_reference']}"
+            )
+    return problems
 
 
 def verify_ticket(
@@ -1969,6 +2149,12 @@ def verify_ticket(
         as_of,
         verified_approval_ids=verified_approval_ids,
     )
+    package_state = states[package["id"]]
+    if package_state.status in {"failed", "blocked", "not_authorized"}:
+        problems.append(
+            f"package {package['id']} is {package_state.status}: "
+            + "; ".join(package_state.reasons)
+        )
     for dependency in package["requires"]:
         if states[dependency].status != "passed":
             problems.append(
@@ -1986,6 +2172,16 @@ def verify_ticket(
         record.value["record_id"]: record for record in records.approvals
     }
     active_ids = {record.value["record_id"] for record in active_approvals}
+    problems.extend(
+        verify_gate_scope(
+            config,
+            package,
+            ticket,
+            active_approvals,
+            verified_approval_ids,
+            as_of,
+        )
+    )
     referenced: set[str] = set(ticket["approval_ids"])
     if referenced - set(approvals):
         problems.append(
@@ -2088,23 +2284,28 @@ def verify_ticket(
         if manifest_created > created or manifest_created > as_of:
             problems.append("artifact manifest is newer than the ticket")
         if azure_changes:
-            parameter_digests = {
-                item["sha256"]
-                for item in manifest.value["files"]
-                if item["operation"] == "write" and item["role"] == "parameter"
-            }
-            template_digests = {
-                item["sha256"]
-                for item in manifest.value["files"]
-                if item["operation"] == "write" and item["role"] == "template"
-            }
-            if ticket.get("parameter_manifest_sha256") not in parameter_digests:
+            inputs = execution_inputs(manifest.value, str(manifest.path))
+            if set(inputs) != {"parameter", "template"}:
                 problems.append(
-                    "parameter manifest digest is not present in the artifact manifest"
+                    "artifact manifest lacks exact template and parameter inputs"
                 )
-            if ticket.get("template_manifest_sha256") not in template_digests:
+            parameter_digest = ticket.get("parameter_manifest_sha256")
+            template_digest = ticket.get("template_manifest_sha256")
+            if parameter_digest == template_digest:
+                problems.append("template and parameter digests must differ")
+            if (
+                "parameter" in inputs
+                and parameter_digest != inputs["parameter"]["sha256"]
+            ):
                 problems.append(
-                    "template manifest digest is not present in the artifact manifest"
+                    "parameter manifest digest differs from artifact input"
+                )
+            if (
+                "template" in inputs
+                and template_digest != inputs["template"]["sha256"]
+            ):
+                problems.append(
+                    "template manifest digest differs from artifact input"
                 )
         checkouts = checkout_by_repository(config, workspace_root)
         try:
@@ -2129,6 +2330,30 @@ def verify_ticket(
             problems.append("checkout snapshot changed during ticket verification")
     except CheckError as error:
         problems.append(f"checkout snapshot changed during verification: {error}")
+    final_as_of = utc_now()
+    if not (created <= final_as_of < expires):
+        problems.append("ticket expired or became invalid during verification")
+    for approval_id in referenced & set(approvals):
+        record = approvals[approval_id]
+        if approval_id in active_ids and not valid_at(record, final_as_of):
+            problems.append(
+                f"approval {approval_id} expired during verification"
+            )
+    direct_gates = {
+        dependency
+        for dependency in package["requires"]
+        if dependency.startswith("G")
+    }
+    for record in active_approvals:
+        if (
+            record.value["kind"] == "gate_decision"
+            and record.value["subject_id"] in direct_gates
+            and record.value["record_id"] in verified_approval_ids
+            and not valid_at(record, final_as_of)
+        ):
+            problems.append(
+                f"gate {record.value['subject_id']} expired during verification"
+            )
     return {
         "runnable": not problems,
         "ticket_id": ticket["ticket_id"],

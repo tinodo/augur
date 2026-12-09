@@ -49,12 +49,16 @@ The owner provisions the external allowed-signers file and detached signatures; 
 - A blocked or failed prerequisite never satisfies a later package or gate.
 - A blocked record remains blocked until a later explicit `supersedes` chain replaces it; ambiguous parallel records are rejected.
 - Every ticket has a signed operation-bound authorization. Packages with listed owner items use their exact signed owner-item approvals; ownerless repository packages use a signed `operation_approval`.
+- Owner approvals are verified with a fixed executable from the local system OpenSSH installation, never a program resolved from a checkout or records directory.
 - A package passed with `read_only`, `repository`, or `live` mode cannot rely on weaker offline evidence.
 - Every required test for one package and repository must use one commit and artifact manifest; multiple required owner approvals for that package/repository must bind the same operation.
-- A gate needs current owner signatures, a current owner decision, approvals for every named owner item, and the exact required witness digests. An unrelated or incomplete witness set cannot pass the gate.
+- A blocked, failed, or unauthorized current package cannot produce a runnable ticket. Any error enumerating the private records directory aborts verification.
+- A gate needs current owner signatures, a current owner decision, approvals for every named owner item, exact witness digests, and signed admitted-scope references supported by cited evidence. A ticket must match a directly required gate's admitted scope.
 - A ticket needs current signed approvals, an operation binding to its exact repository, action, scope reference, commit, artifact digest, distinct template/parameter digests where mutation is allowed, a clean current checkout, and a verified manifest.
+- The verifier rechecks the actual UTC clock and every referenced approval immediately before returning a runnable verdict.
 - Artifact bytes are read from the pinned Git commit and checked by SHA-256 and byte count.
-- An artifact manifest proves the complete base-to-head change set. Unlisted additions, modifications, deletions, renames, symlinks, binaries, and out-of-bound paths are rejected.
+- An artifact manifest proves the complete base-to-head change set. Both base and head objects are checked; unlisted additions, modifications, deletions, renames, symlinks, submodules, binaries, and out-of-bound paths are rejected.
+- A live manifest separately pins exact template and parameter files in `execution_inputs`; they must be distinct and are verified in the commit even when unchanged by the package change set.
 - JSON configuration and record identities use canonical JSON SHA-256, so CRLF and LF line endings do not change a pin.
 - A changed source pin, stale evidence, malformed approval, expired ticket, wrong repository, wrong action mode, missing parameter digest, or dirty checkout produces no runnable ticket.
 

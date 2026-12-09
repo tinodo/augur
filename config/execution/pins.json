@@ -40,11 +40,11 @@
     "schemas": [
       {
         "relative_path": "config/execution/schemas/approval.schema.json",
-        "sha256": "3962e68012911b3c9ea60724f18781e9b79578890c759044d630f5beab28fd34"
+        "sha256": "bdee08c81be991f0070b22f0bbc16e129c7de89db7fe8516b57b37dee14cf4d5"
       },
       {
         "relative_path": "config/execution/schemas/artifact-manifest.schema.json",
-        "sha256": "b8bde20bc8fcc30737aab5a8bcaf22269c493435355948fedf08a57554055b8b"
+        "sha256": "5eac82a7bd829f9600fe44de96c4fad953725c0acab938e5e9b2b78109218eb2"
       },
       {
         "relative_path": "config/execution/schemas/live-ticket.schema.json",

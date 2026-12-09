@@ -75,6 +75,15 @@
         "pattern": "^[0-9a-f]{64}$"
       }
     },
+    "scope_references": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+      }
+    },
     "operation_binding": {
       "type": "object",
       "additionalProperties": false,
