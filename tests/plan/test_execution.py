@@ -750,6 +750,46 @@ class CheckExecutionTests(unittest.TestCase):
             verified_approval_ids=self.fixture.verified_approval_ids(records),
         )
 
+    def test_evaluation_uses_captured_checkout_tips(self) -> None:
+        self.fixture.artifact("WP-001")
+        records = self.fixture.records()
+        trusted_tips = {
+            row["id"]: row["head"]
+            for row in checker.verify_checkouts(
+                self.fixture.config,
+                self.fixture.workspace,
+            )
+        }
+        with (
+            patch.object(
+                checker,
+                "verify_checkouts",
+                side_effect=AssertionError("fresh checkout read"),
+            ),
+            patch.object(
+                checker,
+                "verify_artifact_manifest",
+                wraps=checker.verify_artifact_manifest,
+            ) as verifier,
+        ):
+            checker.evaluate_records(
+                self.fixture.config,
+                records,
+                self.fixture.workspace,
+                NOW,
+                verified_approval_ids=self.fixture.verified_approval_ids(
+                    records
+                ),
+                trusted_checkout_tips=trusted_tips,
+            )
+        self.assertGreater(verifier.call_count, 0)
+        for call in verifier.call_args_list:
+            repository = call.args[0].value["repository"]
+            self.assertEqual(
+                call.kwargs["trusted_tip"],
+                trusted_tips[repository],
+            )
+
     def verify_ticket(
         self,
         ticket: dict[str, Any],
@@ -1112,6 +1152,29 @@ class CheckExecutionTests(unittest.TestCase):
                 self.fixture.workspace,
                 require_clean=True,
             )
+        git(checkout, "update-index", "--no-split-index")
+        git(checkout, "update-index", "--index-version=4")
+        stale_shared_index = next(
+            iter(git_dir.glob("sharedindex.*")), None
+        )
+        if stale_shared_index is None:
+            stale_shared_index = git_dir / "sharedindex.stale"
+            stale_shared_index.write_bytes(b"unused sidecar")
+        self.assertEqual(
+            checker.index_uses_split_link(
+                (git_dir / "index").read_bytes()
+            ),
+            False,
+        )
+        self.assertTrue(
+            all(
+                row["clean"]
+                for row in checker.verify_checkouts(
+                    self.fixture.config,
+                    self.fixture.workspace,
+                )
+            )
+        )
 
     def test_checkout_materialization_ignores_replacement_objects(self) -> None:
         checkout = self.fixture.paths["autopilot"]
@@ -1135,6 +1198,43 @@ class CheckExecutionTests(unittest.TestCase):
                 require_clean=True,
             )
 
+    def test_checkout_materialization_uses_isolated_filter_policy(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        selected = self.fixture.selected_paths[
+            ("WP-001", "autopilot")
+        ][0]
+        original_run_git = checker.run_git_bytes
+        materialization_checkout: Path | None = None
+
+        def inject_live_filter_policy(
+            current: Path, *arguments: str, **kwargs: Any
+        ) -> bytes:
+            nonlocal materialization_checkout
+            if "checkout-index" in arguments:
+                materialization_checkout = current.resolve()
+                git(
+                    checkout,
+                    "config",
+                    "--local",
+                    "filter.inflight.smudge",
+                    "cat",
+                )
+                (checkout / ".gitattributes").write_text(
+                    f"{selected} filter=inflight\n",
+                    encoding="utf-8",
+                )
+            return original_run_git(current, *arguments, **kwargs)
+
+        with patch.object(
+            checker,
+            "run_git_bytes",
+            side_effect=inject_live_filter_policy,
+        ):
+            changes = checker.checkout_changes(checkout)
+        self.assertIsNotNone(materialization_checkout)
+        self.assertNotEqual(materialization_checkout, checkout.resolve())
+        self.assertIn(b".gitattributes", changes)
+
     def test_checkout_cached_diff_does_not_ignore_staged_submodule(self) -> None:
         submodule_source = self.fixture.root / "submodule-source"
         submodule_source.mkdir()
@@ -1151,6 +1251,7 @@ class CheckExecutionTests(unittest.TestCase):
         )
         git(submodule_source, "add", "tracked.txt")
         git(submodule_source, "commit", "-m", "first")
+        first_commit = git(submodule_source, "rev-parse", "HEAD")
 
         checkout = self.fixture.paths["autopilot"]
         submodule_path = "private-submodule-fixture"
@@ -1189,6 +1290,39 @@ class CheckExecutionTests(unittest.TestCase):
         second_commit = git(submodule_source, "rev-parse", "HEAD")
         checked_submodule = checkout / submodule_path
         git(checked_submodule, "fetch")
+        original_run_git = checker.run_git
+        moved_during_scan = False
+
+        def move_submodule_after_head_read(
+            current: Path, *arguments: str, **kwargs: Any
+        ) -> str:
+            nonlocal moved_during_scan
+            result = original_run_git(current, *arguments, **kwargs)
+            if (
+                not moved_during_scan
+                and current.resolve() == checked_submodule.resolve()
+                and arguments == ("rev-parse", "HEAD")
+            ):
+                moved_during_scan = True
+                git(checked_submodule, "checkout", second_commit)
+            return result
+
+        with patch.object(
+            checker,
+            "run_git",
+            side_effect=move_submodule_after_head_read,
+        ):
+            with self.assertRaisesRegex(
+                checker.CheckError,
+                "HEAD changed during verification",
+            ):
+                checker.verify_checkouts(
+                    self.fixture.config,
+                    self.fixture.workspace,
+                    require_clean=True,
+                )
+        self.assertTrue(moved_during_scan)
+        git(checked_submodule, "checkout", first_commit)
         git(checked_submodule, "checkout", second_commit)
         git(checkout, "add", "--", submodule_path)
 
@@ -2827,12 +2961,110 @@ class CheckExecutionTests(unittest.TestCase):
                 "owner",
                 "augur-execution-approval",
             )
-        self.assertEqual(calls, 3)
+        self.assertEqual(calls, 4)
         self.assertFalse(result["runnable"])
         self.assertTrue(
             any(
                 "sealed checkout verification failed" in problem
                 or "checkout changed before ticket verdict" in problem
+                for problem in result["problems"]
+            ),
+            result["problems"],
+        )
+
+    def test_ticket_rechecks_signers_after_checkout_sealing(self) -> None:
+        approval = self.fixture.owner_approval("O02", "WP-007")
+        approval_id = json.loads(approval.read_text())["record_id"]
+        ticket, _ = self.fixture.ticket(
+            "WP-007", approval_ids=[approval_id]
+        )
+        records = self.fixture.records()
+        verified = self.fixture.verified_approval_ids(records)
+        allowed_signers = self.fixture.root / "allowed-signers"
+        allowed_signers.write_bytes(b"fixture allowed signers\n")
+        original_verify = checker.verify_checkouts
+        calls = 0
+
+        def rotate_during_first_seal(
+            *args: Any, **kwargs: Any
+        ) -> Any:
+            nonlocal calls
+            result = original_verify(*args, **kwargs)
+            calls += 1
+            if calls == 3:
+                allowed_signers.write_bytes(b"rotated during sealing\n")
+            return result
+
+        states = {
+            ident: checker.NodeState("passed", [])
+            for ident in checker.catalog_nodes(self.fixture.config)
+        }
+        with (
+            patch.object(checker, "utc_now", return_value=NOW),
+            patch.object(checker, "monotonic_now", return_value=0.0),
+            patch.object(
+                checker,
+                "evaluate_records",
+                return_value=states,
+            ),
+            patch.object(
+                checker,
+                "verify_approval_signatures",
+                return_value=(verified, {}),
+            ),
+            patch.object(
+                checker,
+                "verify_gate_scope",
+                return_value=[],
+            ),
+            patch.object(
+                checker,
+                "verify_checkouts",
+                side_effect=rotate_during_first_seal,
+            ),
+        ):
+            result = checker.verify_ticket(
+                self.fixture.config,
+                ticket,
+                records,
+                self.fixture.workspace,
+                allowed_signers,
+                "owner",
+                "augur-execution-approval",
+            )
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any(
+                "allowed-signers file changed during checkout sealing"
+                in problem
+                for problem in result["problems"]
+            ),
+            result["problems"],
+        )
+
+    def test_ticket_rechecks_clock_after_checkout_sealing(self) -> None:
+        approval = self.fixture.owner_approval("O02", "WP-007")
+        ticket, _ = self.fixture.ticket(
+            "WP-007",
+            approval_ids=[
+                json.loads(approval.read_text())["record_id"]
+            ],
+        )
+        result = self.verify_ticket(
+            ticket,
+            now_values=[
+                NOW,
+                NOW,
+                NOW,
+                NOW,
+                NOW + timedelta(hours=1),
+            ],
+            monotonic_values=[0.0, 0.0, 0.0, 0.0, 3600.0],
+        )
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any(
+                "ticket expired after checkout sealing" in problem
                 for problem in result["problems"]
             ),
             result["problems"],

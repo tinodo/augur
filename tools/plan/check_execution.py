@@ -527,8 +527,110 @@ def raw_commit_parents(checkout: Path, commit: str) -> list[str]:
     return parents
 
 
+def index_uses_split_link(index: bytes) -> bool:
+    hash_size = 20
+    if len(index) < 12 + hash_size or index[:4] != b"DIRC":
+        raise CheckError("Git index header is malformed")
+    version = int.from_bytes(index[4:8], "big")
+    entry_count = int.from_bytes(index[8:12], "big")
+    if version not in {2, 3, 4}:
+        raise CheckError(f"Git index version {version} is not supported")
+    limit = len(index) - hash_size
+    position = 12
+    for _ in range(entry_count):
+        entry_start = position
+        if position + 62 > limit:
+            raise CheckError("Git index entry is truncated")
+        flags = int.from_bytes(index[position + 60 : position + 62], "big")
+        position += 62
+        if version >= 3 and flags & 0x4000:
+            position += 2
+        if version == 4:
+            while position < limit:
+                value = index[position]
+                position += 1
+                if value & 0x80 == 0:
+                    break
+            else:
+                raise CheckError("Git index path prefix is truncated")
+        path_end = index.find(b"\0", position, limit)
+        if path_end < 0:
+            raise CheckError("Git index path is truncated")
+        position = path_end + 1
+        if version < 4:
+            position = entry_start + (
+                (position - entry_start + 7) // 8 * 8
+            )
+        if position > limit:
+            raise CheckError("Git index entry padding is malformed")
+    split = False
+    while position < limit:
+        if position + 8 > limit:
+            raise CheckError("Git index extension header is truncated")
+        signature = index[position : position + 4]
+        extension_size = int.from_bytes(
+            index[position + 4 : position + 8], "big"
+        )
+        position += 8
+        if position + extension_size > limit:
+            raise CheckError("Git index extension is truncated")
+        if signature == b"link":
+            split = True
+        position += extension_size
+    return split
+
+
+def ordinary_materialization_config(checkout: Path) -> list[str]:
+    autocrlf = run_git_ordinary_bytes(
+        checkout, "config", "--get", "core.autocrlf", check=False
+    ).strip()
+    if autocrlf:
+        try:
+            value = autocrlf.decode("ascii")
+        except UnicodeDecodeError as error:
+            raise CheckError(
+                f"{checkout.name}: ordinary core.autocrlf is not ASCII"
+            ) from error
+        if value not in {"true", "false", "input"}:
+            raise CheckError(
+                f"{checkout.name}: ordinary core.autocrlf is unsupported"
+            )
+    else:
+        value = "false"
+    configuration = ["-c", f"core.autocrlf={value}"]
+    core_eol = run_git_ordinary_bytes(
+        checkout, "config", "--get", "core.eol", check=False
+    ).strip()
+    if core_eol:
+        try:
+            eol = core_eol.decode("ascii")
+        except UnicodeDecodeError as error:
+            raise CheckError(
+                f"{checkout.name}: ordinary core.eol is not ASCII"
+            ) from error
+        if eol not in {"lf", "crlf", "native"}:
+            raise CheckError(
+                f"{checkout.name}: ordinary core.eol is unsupported"
+            )
+        configuration.extend(["-c", f"core.eol={eol}"])
+    return configuration
+
+
 def checkout_changes(
     checkout: Path, expected_commit: str | None = None
+) -> list[bytes]:
+    with tempfile.TemporaryDirectory(
+        prefix="augur-checkout-"
+    ) as materialization:
+        return _checkout_changes_materialized(
+            checkout, expected_commit, Path(materialization)
+        )
+
+
+def _checkout_changes_materialized(
+    checkout: Path,
+    expected_commit: str | None,
+    materialization_root: Path,
 ) -> list[bytes]:
     if expected_commit is None:
         expected_commit = run_git(checkout, "rev-parse", "HEAD")
@@ -542,18 +644,10 @@ def checkout_changes(
     if not index_path.is_file() or is_link(index_path):
         raise CheckError(f"{checkout.name}: index is missing or is a link")
     index_before = read_bytes(index_path)
-    git_dir_text = run_git(checkout, "rev-parse", "--git-dir")
-    git_dir = Path(git_dir_text)
-    if not git_dir.is_absolute():
-        git_dir = checkout / git_dir
-    if list(git_dir.glob("sharedindex.*")):
+    if index_uses_split_link(index_before):
         raise CheckError(
             f"{checkout.name}: split indexes are not a self-contained snapshot"
         )
-    materialization = tempfile.TemporaryDirectory(
-        prefix="augur-checkout-"
-    )
-    materialization_root = Path(materialization.name)
     materialized = materialization_root / "files"
     materialized.mkdir()
     pinned_index = materialization_root / "pinned-index"
@@ -630,8 +724,51 @@ def checkout_changes(
         if mode in {"100644", "100755"}
     ]
     if regular_paths:
-        attribute_output = run_git_ordinary_bytes(
+        snapshot = materialization_root / "git-snapshot"
+        template = materialization_root / "empty-template"
+        template.mkdir()
+        run_git_bytes(
             checkout,
+            "init",
+            "--quiet",
+            f"--template={template}",
+            str(snapshot),
+        )
+        object_path_text = run_git(
+            checkout, "rev-parse", "--git-path", "objects"
+        )
+        object_path = Path(object_path_text)
+        if not object_path.is_absolute():
+            object_path = checkout / object_path
+        reject_link_ancestors(object_path, f"{checkout.name} object directory")
+        if not object_path.is_dir() or is_link(object_path):
+            raise CheckError(
+                f"{checkout.name}: Git object directory is missing or is a link"
+            )
+        for raw_path, (mode, object_id) in index_entries.items():
+            if mode not in {"100644", "100755"}:
+                continue
+            try:
+                path = raw_path.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as error:
+                raise CheckError(
+                    f"{checkout.name}: tracked path is not valid UTF-8"
+                ) from error
+            if PurePosixPath(path).name != ".gitattributes":
+                continue
+            target = snapshot / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(
+                run_git_bytes(checkout, "cat-file", "blob", object_id)
+            )
+        materialization_environment = {
+            "GIT_INDEX_FILE": str(pinned_index),
+            "GIT_OBJECT_DIRECTORY": str(object_path),
+        }
+        materialization_config = ordinary_materialization_config(checkout)
+        attribute_output = run_git_bytes(
+            snapshot,
+            *materialization_config,
             "check-attr",
             "-z",
             "--stdin",
@@ -639,6 +776,7 @@ def checkout_changes(
             "ident",
             "working-tree-encoding",
             input_bytes=b"\0".join(regular_paths) + b"\0",
+            env_extra=materialization_environment,
         )
         attribute_fields = list(
             filter(None, attribute_output.split(b"\0"))
@@ -658,15 +796,16 @@ def checkout_changes(
                     f"{path.decode('utf-8', errors='replace')}"
                 )
     if regular_paths:
-        run_git_ordinary_bytes(
-            checkout,
+        run_git_bytes(
+            snapshot,
+            *materialization_config,
             "checkout-index",
             "--force",
             "--stdin",
             "-z",
             f"--prefix={materialized}{os.sep}",
             input_bytes=b"\0".join(regular_paths) + b"\0",
-            env_extra=index_environment,
+            env_extra=materialization_environment,
         )
     changes: list[bytes] = []
     for raw_path, entry in index_entries.items():
@@ -719,7 +858,9 @@ def checkout_changes(
             if (
                 submodule_head != expected
                 or (target / ".git").exists()
-                and checkout_changes(target)
+                and checkout_changes(target, expected)
+                or run_git(target, "rev-parse", "HEAD", check=False)
+                != expected
             ):
                 changes.append(raw_path)
         else:
@@ -760,9 +901,7 @@ def checkout_changes(
         raise CheckError(f"{checkout.name}: Git index changed during verification")
     if run_git(checkout, "rev-parse", "HEAD") != expected_commit:
         raise CheckError(f"{checkout.name}: HEAD changed during verification")
-    result = sorted(set(changes))
-    materialization.cleanup()
-    return result
+    return sorted(set(changes))
 
 
 def parse_remote(remote: str) -> tuple[str, str]:
@@ -1334,7 +1473,71 @@ def verify_checkouts(
                 "origin_snapshot_sha256": origin_snapshot_sha256,
             }
         )
+    results_by_id = {item["id"]: item for item in results}
+    for row in config.checkouts["checkouts"]:
+        checkout = (root / row["local_name"]).resolve()
+        result = results_by_id[row["id"]]
+        confirmed_default_ref = run_git(
+            checkout,
+            "show-ref",
+            "--verify",
+            "--hash",
+            f"refs/remotes/origin/{row['default_branch']}",
+        )
+        confirmed_branch = run_git(checkout, "branch", "--show-current")
+        confirmed_head = run_git(checkout, "rev-parse", "HEAD")
+        if (
+            confirmed_default_ref != result["default_ref"]
+            or confirmed_branch != result["current_branch"]
+            or confirmed_head != result["head"]
+        ):
+            raise CheckError(
+                f"{row['id']}: checkout generation changed during "
+                "workspace verification"
+            )
     return results
+
+
+def verify_checkout_reference_snapshot(
+    config: Config,
+    workspace_root: Path,
+    expected_by_id: dict[str, dict[str, Any]],
+) -> None:
+    reject_link_ancestors(workspace_root, "workspace root")
+    root = workspace_root.resolve()
+    expected_ids = {
+        item["id"] for item in config.checkouts["checkouts"]
+    }
+    if set(expected_by_id) != expected_ids:
+        raise CheckError("checkout reference snapshot has unexpected scope")
+    for row in config.checkouts["checkouts"]:
+        checkout = (root / row["local_name"]).resolve()
+        expected = expected_by_id[row["id"]]
+        try:
+            checkout.relative_to(root)
+        except ValueError as error:
+            raise CheckError(
+                f"{row['id']}: checkout escaped the workspace"
+            ) from error
+        reject_link_ancestors(
+            checkout, f"{row['id']} final checkout"
+        )
+        if (
+            run_git(checkout, "branch", "--show-current")
+            != expected["current_branch"]
+            or run_git(checkout, "rev-parse", "HEAD") != expected["head"]
+            or run_git(
+                checkout,
+                "show-ref",
+                "--verify",
+                "--hash",
+                f"refs/remotes/origin/{row['default_branch']}",
+            )
+            != expected["default_ref"]
+        ):
+            raise CheckError(
+                f"{row['id']}: final checkout references changed"
+            )
 
 
 @dataclass(frozen=True)
@@ -2374,16 +2577,29 @@ def evaluate_records(
     verified_approval_ids: set[str] | None = None,
     *,
     verify_environment: bool = True,
+    trusted_checkout_tips: dict[str, str] | None = None,
 ) -> dict[str, NodeState]:
     nodes = catalog_nodes(config)
     order = visit_nodes(nodes)
     packages = {item["id"]: item for item in config.catalog["packages"]}
 
     if verify_environment:
-        checkout_results = verify_checkouts(config, workspace_root)
-        trusted_tips = {
-            result["id"]: result["default_ref"] for result in checkout_results
+        if trusted_checkout_tips is None:
+            checkout_results = verify_checkouts(config, workspace_root)
+            trusted_checkout_tips = {
+                result["id"]: result["default_ref"]
+                for result in checkout_results
+            }
+        registered_ids = {
+            item["id"] for item in config.checkouts["checkouts"]
         }
+        if set(trusted_checkout_tips) != registered_ids:
+            raise CheckError("trusted checkout tips do not match registration")
+        if any(
+            not COMMIT.fullmatch(value)
+            for value in trusted_checkout_tips.values()
+        ):
+            raise CheckError("trusted checkout tip is not a commit")
         checkouts = checkout_by_repository(config, workspace_root)
         for record in records.artifacts:
             package = packages[record.value["package_id"]]
@@ -2392,7 +2608,9 @@ def evaluate_records(
                 record,
                 package,
                 checkout,
-                trusted_tip=trusted_tips[record.value["repository"]],
+                trusted_tip=trusted_checkout_tips[
+                    record.value["repository"]
+                ],
                 execution_input_paths=authorized_execution_input_paths(
                     config, package, record.value["repository"]
                 ),
@@ -2991,6 +3209,9 @@ def verify_ticket(
         initial_by_id = {
             item["id"]: item for item in initial_checkouts
         }
+        initial_tips = {
+            item["id"]: item["default_ref"] for item in initial_checkouts
+        }
     except CheckError as error:
         return {
             "runnable": False,
@@ -3053,6 +3274,7 @@ def verify_ticket(
         workspace_root,
         as_of,
         verified_approval_ids=verified_approval_ids,
+        trusted_checkout_tips=initial_tips,
     )
     package_state = states[package["id"]]
     if package_state.status in {"failed", "blocked", "not_authorized"}:
@@ -3460,35 +3682,27 @@ def verify_ticket(
             )
     except CheckError as error:
         problems.append(str(error))
-    post_io_as_of = utc_now()
-    post_io_monotonic = monotonic_now()
-    try:
-        verify_clock_pair(
-            as_of,
-            as_of_monotonic,
-            post_io_as_of,
-            post_io_monotonic,
-        )
-    except CheckError as error:
-        problems.append(str(error))
-    if return_as_of is not None:
+
+    def recheck_final_private_generation(message: str) -> None:
         try:
-            if state_clock_crossed(
-                clock_boundaries,
-                created,
-                expires,
-                return_as_of,
-                post_io_as_of,
-            ):
-                problems.append(
-                    "authorization validity changed after final state evaluation"
-                )
+            verify_record_snapshot(records)
         except CheckError as error:
             problems.append(str(error))
-    if not (created <= post_io_as_of < expires):
-        problems.append("ticket expired after the final state evaluation")
+        try:
+            reject_link_ancestors(
+                allowed_signers, "owner allowed-signers file"
+            )
+            if is_link(allowed_signers):
+                raise CheckError(
+                    "owner allowed-signers file became a link"
+                )
+            if sha256_file(allowed_signers) != sha256_bytes(signer_bytes):
+                problems.append(message)
+        except CheckError as error:
+            problems.append(str(error))
+
     sealed_by_id: dict[str, dict[str, Any]] | None = None
-    for _ in range(2):
+    for generation in range(3):
         try:
             sealed_checkouts = verify_checkouts(
                 config,
@@ -3520,6 +3734,48 @@ def verify_ticket(
         except CheckError as error:
             problems.append(f"sealed checkout verification failed: {error}")
             break
+        if generation == 1:
+            recheck_final_private_generation(
+                "owner allowed-signers file changed during checkout sealing"
+            )
+    recheck_final_private_generation(
+        "owner allowed-signers file changed after checkout sealing"
+    )
+    try:
+        verify_checkout_reference_snapshot(
+            config,
+            workspace_root,
+            sealed_by_id or initial_by_id,
+        )
+    except CheckError as error:
+        problems.append(f"final checkout reference verification failed: {error}")
+    post_io_as_of = utc_now()
+    post_io_monotonic = monotonic_now()
+    try:
+        verify_clock_pair(
+            as_of,
+            as_of_monotonic,
+            post_io_as_of,
+            post_io_monotonic,
+        )
+    except CheckError as error:
+        problems.append(str(error))
+    if return_as_of is not None:
+        try:
+            if state_clock_crossed(
+                clock_boundaries,
+                created,
+                expires,
+                return_as_of,
+                post_io_as_of,
+            ):
+                problems.append(
+                    "authorization validity changed after final state evaluation"
+                )
+        except CheckError as error:
+            problems.append(str(error))
+    if not (created <= post_io_as_of < expires):
+        problems.append("ticket expired after checkout sealing")
     return {
         "runnable": not problems,
         "ticket_id": ticket["ticket_id"],
