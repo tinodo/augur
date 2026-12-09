@@ -40,6 +40,7 @@ python tools\plan\check_execution.py ticket \
 `ticket` can only report whether a ticket is runnable. It uses the actual UTC clock; `--as-of` is available only for diagnostic status output, never for a runnable verdict. The command returns no credential and performs no network, Azure, GitHub, release, or deployment action.
 
 The owner provisions the external allowed-signers file and detached signatures; this package does not create, import, rotate, or publish a signing key. A status report without an owner trust anchor can show structure and unsigned readiness gaps, but it cannot pass a signed gate or make a ticket runnable.
+The allowed-signers file uses plain, non-certificate entries without time-limited options. Its bytes are captured with the initial ticket inputs, and OpenSSH verifies captured detached-signature bytes rather than reopening either trust file later in the run.
 
 ## Record invariants
 

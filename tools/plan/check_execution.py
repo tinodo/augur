@@ -424,7 +424,9 @@ def run_git(checkout: Path, *arguments: str, check: bool = True) -> str:
     ).strip()
 
 
-def run_git_ordinary_bytes(checkout: Path, *arguments: str) -> bytes:
+def run_git_ordinary_bytes(
+    checkout: Path, *arguments: str, check: bool = True
+) -> bytes:
     environment = os.environ.copy()
     environment["GIT_TERMINAL_PROMPT"] = "0"
     environment["GIT_NO_LAZY_FETCH"] = "1"
@@ -445,7 +447,7 @@ def run_git_ordinary_bytes(checkout: Path, *arguments: str) -> bytes:
         raise CheckError(
             f"{checkout.name}: ordinary Git lookup timed out"
         ) from error
-    if result.returncode:
+    if check and result.returncode:
         raise CheckError(
             f"{checkout.name}: ordinary Git URL lookup failed"
         )
@@ -524,6 +526,20 @@ def checkout_changes(checkout: Path) -> list[bytes]:
     if info_attributes.exists() and info_attributes.read_bytes().strip():
         raise CheckError(
             f"{checkout.name}: local Git info attributes are not allowed"
+        )
+    ordinary_autocrlf = False
+    if os.name == "nt":
+        ordinary_autocrlf = (
+            run_git_ordinary_bytes(
+                checkout,
+                "config",
+                "--bool",
+                "core.autocrlf",
+                check=False,
+            )
+            .decode("ascii", errors="strict")
+            .strip()
+            == "true"
         )
     indexed = run_git_bytes(checkout, "ls-files", "-v", "-z")
     for record in filter(None, indexed.split(b"\0")):
@@ -629,6 +645,8 @@ def checkout_changes(checkout: Path) -> list[bytes]:
             "-z",
             "--stdin",
             "text",
+            "crlf",
+            "eol",
             "working-tree-encoding",
             input_bytes=(
                 b"\0".join(eol_candidates)
@@ -648,8 +666,11 @@ def checkout_changes(checkout: Path) -> list[bytes]:
             policy = attributes.get(raw_path, {})
             if (
                 policy.get(b"text") == b"unset"
+                or policy.get(b"crlf") == b"unset"
+                or policy.get(b"eol") == b"lf"
                 or policy.get(b"working-tree-encoding")
                 not in {b"unspecified", b"unset"}
+                or not ordinary_autocrlf
                 or not is_text_blob(indexed)
             ):
                 changes.append(raw_path)
@@ -685,7 +706,9 @@ def checkout_changes(checkout: Path) -> list[bytes]:
 
 
 def parse_remote(remote: str) -> tuple[str, str]:
-    value = remote.strip()
+    if remote != remote.strip():
+        raise CheckError("origin URL contains leading or trailing whitespace")
+    value = remote
     if value.startswith("https://github.com/"):
         path = value.removeprefix("https://github.com/")
     elif value.startswith("git" + chr(64) + "github.com:"):
@@ -1294,6 +1317,52 @@ def find_ssh_keygen() -> str:
     )
 
 
+def validate_allowed_signers_bytes(raw: bytes) -> None:
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as error:
+        raise CheckError("Owner allowed-signers file is not UTF-8") from error
+    entries = 0
+    for line_number, raw_line in enumerate(text.splitlines(), 1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if any(
+            token.startswith(("valid-after=", "valid-before=", "cert-authority"))
+            for token in parts
+        ):
+            raise CheckError(
+                f"Owner allowed-signers line {line_number} uses a "
+                "time-limited or unsupported trust entry"
+            )
+        if len(parts) != 3:
+            raise CheckError(
+                f"Owner allowed-signers line {line_number} must contain "
+                "only principal, key type and key"
+            )
+        key_type = parts[1]
+        if (
+            "-cert-" in key_type
+            or not (
+                key_type.startswith("ssh-")
+                or key_type.startswith("ecdsa-")
+                or key_type.startswith("sk-")
+            )
+            or re.fullmatch(
+                r"[A-Za-z0-9+/]+={0,2}", parts[2]
+            )
+            is None
+        ):
+            raise CheckError(
+                f"Owner allowed-signers line {line_number} uses a "
+                "time-limited or unsupported trust entry"
+            )
+        entries += 1
+    if entries == 0:
+        raise CheckError("Owner allowed-signers file has no trust entry")
+
+
 def verify_approval_signatures(
     records: RecordSet,
     allowed_signers: Path,
@@ -1309,6 +1378,7 @@ def verify_approval_signatures(
         raise CheckError("Owner allowed-signers file is missing or is a link")
     if signer_bytes is None:
         signer_bytes = read_bytes(allowed_signers)
+    validate_allowed_signers_bytes(signer_bytes)
     active = active_record_versions(
         records.approvals,
         approval_version_key,
@@ -2092,17 +2162,35 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def state_clock_boundaries(records: RecordSet) -> tuple[datetime, ...]:
+    boundaries = []
+    for record in records.approvals:
+        boundaries.extend(
+            (
+                parse_time(record.value["signed_at"]),
+                parse_time(record.value["valid_until"]),
+            )
+        )
+    for record in records.evidence:
+        boundaries.append(parse_time(record.value["recorded_at"]))
+    return tuple(sorted(set(boundaries)))
+
+
 def state_clock_crossed(
-    records: RecordSet, before: datetime, after: datetime
+    boundaries: tuple[datetime, ...],
+    ticket_created: datetime,
+    ticket_expires: datetime,
+    before: datetime,
+    after: datetime,
 ) -> bool:
     if after < before:
         raise CheckError("UTC clock moved backwards during verification")
-    for record in records.approvals:
-        if valid_at(record, before) != valid_at(record, after):
-            return True
-    for record in records.evidence:
-        recorded_at = parse_time(record.value["recorded_at"])
-        if (recorded_at <= before) != (recorded_at <= after):
+    for boundary in (
+        *boundaries,
+        ticket_created,
+        ticket_expires,
+    ):
+        if before < boundary <= after:
             return True
     return False
 
@@ -3022,6 +3110,13 @@ def verify_ticket(
     except CheckError as error:
         problems.append(str(error))
     try:
+        reject_link_ancestors(
+            allowed_signers, "owner allowed-signers file"
+        )
+        if is_link(allowed_signers):
+            raise CheckError(
+                "owner allowed-signers file became a link"
+            )
         if sha256_file(allowed_signers) != sha256_bytes(signer_bytes):
             problems.append(
                 "owner allowed-signers file changed during verification"
@@ -3031,6 +3126,7 @@ def verify_ticket(
     return_states: dict[str, NodeState] | None = None
     return_as_of: datetime | None = None
     state_stable = False
+    clock_boundaries = state_clock_boundaries(records)
     for _ in range(3):
         evaluation_as_of = utc_now()
         try:
@@ -3046,13 +3142,13 @@ def verify_ticket(
             problems.append(f"return-time state verification failed: {error}")
             break
         confirmed_as_of = utc_now()
-        ticket_validity_changed = (
-            created <= evaluation_as_of < expires
-        ) != (created <= confirmed_as_of < expires)
         if (
-            not ticket_validity_changed
-            and not state_clock_crossed(
-                records, evaluation_as_of, confirmed_as_of
+            not state_clock_crossed(
+                clock_boundaries,
+                created,
+                expires,
+                evaluation_as_of,
+                confirmed_as_of,
             )
         ):
             return_states = candidate_states

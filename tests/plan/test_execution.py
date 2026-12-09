@@ -538,11 +538,15 @@ class Fixture:
             capture_output=True,
             check=True,
         )
-        public_key = Path(str(private_key) + ".pub").read_text(
-            encoding="utf-8"
-        ).strip()
+        public_key_parts = (
+            Path(str(private_key) + ".pub")
+            .read_text(encoding="utf-8")
+            .split()
+        )
         allowed_signers.write_text(
-            f"{identity} {public_key}\n", encoding="utf-8"
+            f"{identity} {public_key_parts[0]} "
+            f"{public_key_parts[1]}\n",
+            encoding="utf-8",
         )
         records = self.records()
         for record in records.approvals:
@@ -1158,6 +1162,24 @@ class CheckExecutionTests(unittest.TestCase):
                     self.fixture.workspace,
                 )
 
+    def test_checkout_rejects_process_autocrlf_override(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows-only CRLF policy regression")
+        environment = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.autocrlf",
+            "GIT_CONFIG_VALUE_0": "false",
+        }
+        with patch.dict(os.environ, environment, clear=False):
+            with self.assertRaisesRegex(
+                checker.CheckError, "dirty checkout"
+            ):
+                checker.verify_checkouts(
+                    self.fixture.config,
+                    self.fixture.workspace,
+                    require_clean=True,
+                )
+
     def test_checkout_compares_effective_url_bytes_exactly(self) -> None:
         original = checker.run_git_ordinary_bytes
 
@@ -1698,12 +1720,25 @@ class CheckExecutionTests(unittest.TestCase):
         private_key = self.fixture.root / "owner-key"
         identity = "owner"
         namespace = "augur-execution-approval"
-        allowed_signers.write_text("", encoding="utf-8")
+        allowed_signers.write_text(
+            "owner ssh-ed25519 AAAA\n", encoding="utf-8"
+        )
         verified, failures = checker.verify_approval_signatures(
             records, allowed_signers, identity, namespace
         )
         self.assertFalse(verified)
         self.assertIn("missing", failures[next(iter(failures))])
+        allowed_signers.write_text(
+            "owner valid-before=2099-01-01T00:00:00Z "
+            "ssh-ed25519 AAAA\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(
+            checker.CheckError, "time-limited or unsupported"
+        ):
+            checker.verify_approval_signatures(
+                records, allowed_signers, identity, namespace
+            )
 
         subprocess.run(
             [
@@ -1719,9 +1754,14 @@ class CheckExecutionTests(unittest.TestCase):
             capture_output=True,
             check=True,
         )
+        public_key_parts = (
+            Path(str(private_key) + ".pub")
+            .read_text(encoding="utf-8")
+            .split()
+        )
         allowed_signers.write_text(
-            f"{identity} "
-            f"{Path(str(private_key) + '.pub').read_text(encoding='utf-8').strip()}\n",
+            f"{identity} {public_key_parts[0]} "
+            f"{public_key_parts[1]}\n",
             encoding="utf-8",
         )
         message = self.fixture.root / "approval-message"
