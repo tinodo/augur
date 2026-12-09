@@ -321,6 +321,15 @@ def validate_json(value: Any, schema: dict[str, Any], path: str = "$") -> None:
 
 def git_environment() -> dict[str, str]:
     environment = os.environ.copy()
+    for name in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+    ):
+        environment.pop(name, None)
     for name in list(environment):
         if name.startswith("GIT_"):
             environment.pop(name)
@@ -413,6 +422,34 @@ def run_git(checkout: Path, *arguments: str, check: bool = True) -> str:
     return run_git_bytes(checkout, *arguments, check=check).decode(
         "utf-8", errors="strict"
     ).strip()
+
+
+def run_git_ordinary(checkout: Path, *arguments: str) -> str:
+    environment = os.environ.copy()
+    environment["GIT_TERMINAL_PROMPT"] = "0"
+    environment["GIT_NO_LAZY_FETCH"] = "1"
+    try:
+        result = subprocess.run(
+            [
+                find_git(),
+                "--literal-pathspecs",
+                *arguments,
+            ],
+            cwd=checkout,
+            capture_output=True,
+            env=environment,
+            check=False,
+            timeout=COMMAND_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise CheckError(
+            f"{checkout.name}: ordinary Git lookup timed out"
+        ) from error
+    if result.returncode:
+        raise CheckError(
+            f"{checkout.name}: ordinary Git URL lookup failed"
+        )
+    return result.stdout.decode("utf-8", errors="strict").strip()
 
 
 def verify_full_git_graph(checkout: Path, label: str) -> None:
@@ -519,10 +556,18 @@ def checkout_changes(checkout: Path) -> list[bytes]:
                 if os.name == "nt"
                 else worktree
             )
+            lone_carriage_return = (
+                os.name == "nt"
+                and b"\r" in worktree.replace(b"\r\n", b"")
+            )
             if os.name != "nt" and executable != expected_executable:
                 changes.append(raw_path)
             elif worktree != indexed:
-                if os.name == "nt" and normalized_worktree == indexed:
+                if (
+                    os.name == "nt"
+                    and not lone_carriage_return
+                    and normalized_worktree == indexed
+                ):
                     eol_candidates[raw_path] = indexed
                 else:
                     changes.append(raw_path)
@@ -1009,6 +1054,24 @@ def verify_checkouts(
         if effective_push_remotes != remotes:
             raise CheckError(
                 f"{row['id']}: Git push URL rewriting of origin is not allowed"
+            )
+        ordinary_fetch_remotes = run_git_ordinary(
+            checkout, "remote", "get-url", "--all", "origin"
+        ).splitlines()
+        ordinary_push_remotes = run_git_ordinary(
+            checkout,
+            "remote",
+            "get-url",
+            "--push",
+            "--all",
+            "origin",
+        ).splitlines()
+        if (
+            ordinary_fetch_remotes != remotes
+            or ordinary_push_remotes != remotes
+        ):
+            raise CheckError(
+                f"{row['id']}: ordinary Git resolves a different origin URL"
             )
         owner, repository = parse_remote(remote)
         if repository != row["repository_name"]:
@@ -2903,7 +2966,41 @@ def verify_ticket(
         verify_record_snapshot(records)
     except CheckError as error:
         problems.append(str(error))
+    try:
+        if sha256_file(allowed_signers) != sha256_bytes(signer_bytes):
+            problems.append(
+                "owner allowed-signers file changed during verification"
+            )
+    except CheckError as error:
+        problems.append(f"owner allowed-signers file became invalid: {error}")
     return_as_of = utc_now()
+    try:
+        return_states = evaluate_records(
+            config,
+            records,
+            workspace_root,
+            return_as_of,
+            verified_approval_ids=verified_approval_ids,
+            verify_environment=False,
+        )
+        return_package_state = return_states[package["id"]]
+        if return_package_state.status in {
+            "failed",
+            "blocked",
+            "not_authorized",
+        }:
+            problems.append(
+                f"package {package['id']} is "
+                f"{return_package_state.status} at return"
+            )
+        for dependency in package["requires"]:
+            if return_states[dependency].status != "passed":
+                problems.append(
+                    f"dependency {dependency} is "
+                    f"{return_states[dependency].status} at return"
+                )
+    except CheckError as error:
+        problems.append(f"return-time state verification failed: {error}")
     if not (created <= return_as_of < expires):
         problems.append("ticket expired before the verifier returned")
     for record in active_approvals:
@@ -2916,13 +3013,6 @@ def verify_ticket(
                 f"approval {record.value['record_id']} expired "
                 "before the verifier returned"
             )
-    try:
-        if sha256_file(allowed_signers) != sha256_bytes(signer_bytes):
-            problems.append(
-                "owner allowed-signers file changed during verification"
-            )
-    except CheckError as error:
-        problems.append(f"owner allowed-signers file became invalid: {error}")
     return {
         "runnable": not problems,
         "ticket_id": ticket["ticket_id"],

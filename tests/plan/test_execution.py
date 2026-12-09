@@ -752,6 +752,7 @@ class CheckExecutionTests(unittest.TestCase):
         *,
         states: dict[str, checker.NodeState] | None = None,
         final_states: dict[str, checker.NodeState] | None = None,
+        return_states: dict[str, checker.NodeState] | None = None,
         now_values: list[datetime] | None = None,
     ) -> dict[str, Any]:
         records = self.fixture.records()
@@ -764,7 +765,11 @@ class CheckExecutionTests(unittest.TestCase):
             patch.object(
                 checker,
                 "evaluate_records",
-                side_effect=[evaluated_states, final_states],
+                side_effect=[
+                    evaluated_states,
+                    final_states,
+                    return_states or final_states,
+                ],
             )
             if final_states is not None
             else patch.object(
@@ -1063,6 +1068,26 @@ class CheckExecutionTests(unittest.TestCase):
                 require_clean=True,
             )
 
+    def test_checkout_does_not_normalize_lone_carriage_returns(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows-only CRLF normalization regression")
+        checkout = self.fixture.paths["autopilot"]
+        relative = "tests/plan/lone-carriage.fixture"
+        target = checkout / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"alpha\rbeta\n")
+        git(checkout, "add", "--", relative)
+        git(checkout, "commit", "-m", "lone carriage fixture")
+        target.write_bytes(b"alpha\rbeta\r\n")
+        with self.assertRaisesRegex(
+            checker.CheckError, "dirty checkout"
+        ):
+            checker.verify_checkouts(
+                self.fixture.config,
+                self.fixture.workspace,
+                require_clean=True,
+            )
+
     def test_checkout_owner_hash_rejects_another_owner(self) -> None:
         checkout = self.fixture.paths["autopilot"]
         git(
@@ -1114,6 +1139,24 @@ class CheckExecutionTests(unittest.TestCase):
                 self.fixture.config,
                 self.fixture.workspace,
             )
+
+    def test_checkout_rejects_process_git_push_override(self) -> None:
+        environment = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": (
+                "url.https://process-rewrite.invalid/.pushInsteadOf"
+            ),
+            "GIT_CONFIG_VALUE_0": "https://github.com/",
+        }
+        with patch.dict(os.environ, environment, clear=False):
+            with self.assertRaisesRegex(
+                checker.CheckError,
+                "ordinary Git resolves a different origin URL",
+            ):
+                checker.verify_checkouts(
+                    self.fixture.config,
+                    self.fixture.workspace,
+                )
 
     def test_unknown_package_is_rejected(self) -> None:
         paths = self.fixture.evidence("WP-001")
@@ -2174,6 +2217,29 @@ class CheckExecutionTests(unittest.TestCase):
         self.assertTrue(
             any(
                 "dependency G1 became blocked" in problem
+                for problem in result["problems"]
+            ),
+            result["problems"],
+        )
+        return_blocked = dict(initial)
+        return_blocked["G1"] = checker.NodeState(
+            "not_authorized", ["late denial became valid"]
+        )
+        result = self.verify_ticket(
+            ticket,
+            states=initial,
+            final_states=initial,
+            return_states=return_blocked,
+            now_values=[
+                NOW,
+                NOW + timedelta(minutes=1),
+                NOW + timedelta(minutes=2),
+            ],
+        )
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any(
+                "G1 is not_authorized at return" in problem
                 for problem in result["problems"]
             ),
             result["problems"],
