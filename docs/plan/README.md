@@ -53,7 +53,9 @@ The owner provisions the external allowed-signers file and detached signatures; 
 - A package passed with `read_only`, `repository`, or `live` mode cannot rely on weaker offline evidence.
 - Every required test for one package and repository must use one commit and artifact manifest; multiple required owner approvals for that package/repository must bind the same operation.
 - A blocked, failed, or unauthorized current package cannot produce a runnable ticket. Any error enumerating the private records directory aborts verification.
+- The verifier launches fixed system copies of Git and OpenSSH. It hashes every indexed worktree entry, rejects index flags and effective filter drivers, checks submodule cleanliness, and refuses effective origin URL rewriting.
 - A gate needs current owner signatures, a current owner decision, approvals for every named owner item, exact witness digests, and signed admitted-scope references supported by cited evidence. A ticket must match a directly required gate's admitted scope.
+- Cloud gate scopes must also match the exact signed read-only/live operation scope, and a package cannot pass under a prerequisite gate that does not admit its approved operation scope.
 - A ticket needs current signed approvals, an operation binding to its exact repository, action, scope reference, commit, artifact digest, distinct template/parameter digests where mutation is allowed, a clean current checkout, and a verified manifest.
 - The verifier rechecks the actual UTC clock and every referenced approval immediately before returning a runnable verdict.
 - Artifact bytes are read from the pinned Git commit and checked by SHA-256 and byte count.

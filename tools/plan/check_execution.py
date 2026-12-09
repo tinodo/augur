@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -326,6 +327,33 @@ def git_environment() -> dict[str, str]:
     return environment
 
 
+def find_git() -> str:
+    candidates = []
+    if os.name == "nt":
+        windows_drive = Path("C:" + chr(92))
+        candidates.extend(
+            (
+                windows_drive
+                / "Program Files"
+                / "Git"
+                / "cmd"
+                / "git.exe",
+                windows_drive
+                / "Program Files"
+                / "Git"
+                / "bin"
+                / "git.exe",
+            )
+        )
+    else:
+        candidates.extend((Path("/usr/bin/git"), Path("/bin/git")))
+    for candidate in candidates:
+        if candidate.is_file() and not is_link(candidate):
+            reject_link_ancestors(candidate, "trusted Git executable")
+            return str(candidate.resolve())
+    raise CheckError("A trusted system Git executable is required")
+
+
 def run_git_bytes(
     checkout: Path, *arguments: str, check: bool = True
 ) -> bytes:
@@ -341,7 +369,12 @@ def run_git_bytes(
         configuration.extend(["-c", "core.autocrlf=true"])
     try:
         result = subprocess.run(
-            ["git", *configuration, "--literal-pathspecs", *arguments],
+            [
+                find_git(),
+                *configuration,
+                "--literal-pathspecs",
+                *arguments,
+            ],
             cwd=checkout,
             capture_output=True,
             env=git_environment(),
@@ -400,7 +433,6 @@ def checkout_changes(checkout: Path) -> list[bytes]:
     filter_config = run_git_bytes(
         checkout,
         "config",
-        "--local",
         "--includes",
         "--get-regexp",
         r"^(filter\..*|core\.attributesfile)$",
@@ -408,7 +440,7 @@ def checkout_changes(checkout: Path) -> list[bytes]:
     )
     if filter_config.strip():
         raise CheckError(
-            f"{checkout.name}: local Git filters or attribute overrides "
+            f"{checkout.name}: effective Git filters or attribute overrides "
             "are not allowed"
         )
     indexed = run_git_bytes(checkout, "ls-files", "-v", "-z")
@@ -433,45 +465,35 @@ def checkout_changes(checkout: Path) -> list[bytes]:
             )
         index_entries[path] = mode, object_id
     changes: list[bytes] = []
-    worktree_candidates = list(
-        filter(
-            None,
-            run_git_bytes(
-                checkout,
-                "diff-files",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--ignore-submodules=none",
-                "--name-only",
-                "-z",
-                "--",
-            ).split(b"\0"),
-        )
-    )
-    for raw_path in worktree_candidates:
-        entry = index_entries.get(raw_path)
+    for raw_path, entry in index_entries.items():
         try:
             path = raw_path.decode("utf-8", errors="strict")
         except UnicodeDecodeError as error:
             raise CheckError(
                 f"{checkout.name}: tracked path is not valid UTF-8"
             ) from error
-        if entry is None:
-            changes.append(raw_path)
-            continue
         mode, expected = entry
         target = checkout / path
         if mode in {"100644", "100755"}:
+            if target.is_symlink() or not target.is_file():
+                changes.append(raw_path)
+                continue
+            reject_link_ancestors(target.parent, f"{checkout.name} tracked path")
             actual = run_git(
-                checkout,
-                "hash-object",
-                f"--path={path}",
-                "--",
-                path,
+                checkout, "hash-object", f"--path={path}", "--", path
             )
-            if actual != expected:
+            executable = bool(target.stat().st_mode & stat.S_IXUSR)
+            expected_executable = mode == "100755"
+            if (
+                actual != expected
+                or (os.name != "nt" and executable != expected_executable)
+            ):
                 changes.append(raw_path)
         elif mode == "120000":
+            reject_link_ancestors(target.parent, f"{checkout.name} symlink path")
+            if not target.is_symlink():
+                changes.append(raw_path)
+                continue
             try:
                 raw_target = os.readlink(target).encode("utf-8")
             except (FileNotFoundError, OSError):
@@ -483,7 +505,8 @@ def checkout_changes(checkout: Path) -> list[bytes]:
             ):
                 changes.append(raw_path)
         elif mode == "160000":
-            if not target.is_dir():
+            reject_link_ancestors(target, f"{checkout.name} submodule path")
+            if not target.is_dir() or target.is_symlink():
                 changes.append(raw_path)
                 continue
             submodule_head = run_git(
@@ -900,6 +923,13 @@ def verify_checkouts(
         if len(remotes) != 1:
             raise CheckError(f"{row['id']}: origin has not exactly one fetch URL")
         remote = remotes[0]
+        effective_remotes = run_git(
+            checkout, "remote", "get-url", "--all", "origin"
+        ).splitlines()
+        if effective_remotes != remotes:
+            raise CheckError(
+                f"{row['id']}: Git URL rewriting of origin is not allowed"
+            )
         owner, repository = parse_remote(remote)
         if repository != row["repository_name"]:
             raise CheckError(
@@ -1175,15 +1205,15 @@ def load_records(config: Config, records_root: Path) -> RecordSet:
                 f"Cannot enumerate records directory: {error}"
             ) from error
         for entry in current:
+            candidate = Path(entry.path)
             try:
-                linked = entry.is_symlink()
+                linked = entry.is_symlink() or is_link(candidate)
                 directory_entry = entry.is_dir(follow_symlinks=False)
                 file_entry = entry.is_file(follow_symlinks=False)
             except OSError as error:
                 raise CheckError(
                     f"Cannot classify records entry {entry.path}: {error}"
                 ) from error
-            candidate = Path(entry.path)
             if linked:
                 raise CheckError(f"{candidate}: record links are not allowed")
             if directory_entry:
@@ -1575,6 +1605,20 @@ def read_regular_text_blob(
     if mode not in {"100644", "100755"} or object_type != "blob":
         raise CheckError(f"{label}: {path} is not a regular blob")
     raw = run_git_bytes(checkout, "cat-file", "blob", object_id)
+    binary_signatures = (
+        b"\x7fELF",
+        b"MZ",
+        b"PK\x03\x04",
+        b"\x89PNG",
+        b"%PDF-",
+        b"GIF87a",
+        b"GIF89a",
+        b"P4\n",
+        b"P5\n",
+        b"P6\n",
+    )
+    if any(raw.startswith(signature) for signature in binary_signatures):
+        raise CheckError(f"{label}: {path} has a binary file signature")
     try:
         raw.decode("utf-8", errors="strict")
     except UnicodeDecodeError as error:
@@ -1818,31 +1862,31 @@ def evaluate_records(
     workspace_root: Path,
     as_of: datetime,
     verified_approval_ids: set[str] | None = None,
+    *,
+    verify_environment: bool = True,
 ) -> dict[str, NodeState]:
-    checkout_results = verify_checkouts(config, workspace_root)
-    trusted_tips = {
-        result["id"]: result["default_ref"] for result in checkout_results
-    }
     nodes = catalog_nodes(config)
-    checkouts = checkout_by_repository(config, workspace_root)
     order = visit_nodes(nodes)
     packages = {item["id"]: item for item in config.catalog["packages"]}
 
-    artifacts: dict[str, Record] = {
-        record.sha256: record for record in records.artifacts
-    }
-    for record in records.artifacts:
-        package = packages[record.value["package_id"]]
-        checkout = checkouts[record.value["repository"]]
-        verify_artifact_manifest(
-            record,
-            package,
-            checkout,
-            trusted_tip=trusted_tips[record.value["repository"]],
-            execution_input_paths=authorized_execution_input_paths(
-                config, package, record.value["repository"]
-            ),
-        )
+    if verify_environment:
+        checkout_results = verify_checkouts(config, workspace_root)
+        trusted_tips = {
+            result["id"]: result["default_ref"] for result in checkout_results
+        }
+        checkouts = checkout_by_repository(config, workspace_root)
+        for record in records.artifacts:
+            package = packages[record.value["package_id"]]
+            checkout = checkouts[record.value["repository"]]
+            verify_artifact_manifest(
+                record,
+                package,
+                checkout,
+                trusted_tip=trusted_tips[record.value["repository"]],
+                execution_input_paths=authorized_execution_input_paths(
+                    config, package, record.value["repository"]
+                ),
+            )
 
     active_evidence = active_record_versions(
         records.evidence,
@@ -2053,6 +2097,23 @@ def evaluate_records(
                             "approved scope is absent from package test evidence"
                         ],
                     )
+                elif any(
+                    binding["scope_reference"]
+                    not in gate_decisions[dependency].value.get(
+                        "scope_references", []
+                    )
+                    for dependency in node["requires"]
+                    if dependency.startswith("G")
+                    for bindings in approval_bindings.values()
+                    for binding in bindings
+                ):
+                    states[ident] = NodeState(
+                        "not_authorized",
+                        [
+                            "approved operation scope is not admitted by "
+                            "a prerequisite gate"
+                        ],
+                    )
                 else:
                     states[ident] = NodeState("passed", [])
             else:
@@ -2127,6 +2188,32 @@ def evaluate_records(
                                         f"gate {ident} predates witness "
                                         f"{record.value['test_id']}/"
                                         f"{repository}"
+                                    )
+                    if dependency_node["mode"] in {"read_only", "live"}:
+                        expected_repositories = (
+                            ["feed", "autopilot"]
+                            if dependency_node["repository"] == "both"
+                            else [dependency_node["repository"]]
+                        )
+                        for repository in expected_repositories:
+                            for owner_item in dependency_node["owner_needs"]:
+                                approval = owner_approvals.get(
+                                    (
+                                        owner_item,
+                                        dependency,
+                                        repository,
+                                    )
+                                )
+                                if (
+                                    approval is not None
+                                    and approval.value["decision"] == "approved"
+                                ):
+                                    privileged_scope_sets.append(
+                                        {
+                                            approval.value[
+                                                "operation_binding"
+                                            ]["scope_reference"]
+                                        }
                                     )
                 elif dependency.startswith("G"):
                     gate_record = gate_decisions.get(dependency)
@@ -2557,6 +2644,8 @@ def verify_ticket(
             require_clean=True,
             require_default_branch=True,
         )
+        if any(not item["clean"] for item in final_checkouts):
+            problems.append("final checkout snapshot is dirty")
         initial_by_id = {item["id"]: item for item in initial_checkouts}
         final_by_id = {item["id"]: item for item in final_checkouts}
         if initial_by_id != final_by_id:
@@ -2579,6 +2668,7 @@ def verify_ticket(
             workspace_root,
             final_as_of,
             verified_approval_ids=verified_approval_ids,
+            verify_environment=False,
         )
         final_package_state = final_states[package["id"]]
         if final_package_state.status in {
@@ -2612,6 +2702,19 @@ def verify_ticket(
         ):
             problems.append(
                 f"gate {record.value['subject_id']} expired during verification"
+            )
+    return_as_of = utc_now()
+    if not (created <= return_as_of < expires):
+        problems.append("ticket expired before the verifier returned")
+    for record in active_approvals:
+        if (
+            record.value["record_id"] in verified_approval_ids
+            and valid_at(record, final_as_of)
+            and not valid_at(record, return_as_of)
+        ):
+            problems.append(
+                f"approval {record.value['record_id']} expired "
+                "before the verifier returned"
             )
     return {
         "runnable": not problems,

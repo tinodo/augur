@@ -961,8 +961,24 @@ class CheckExecutionTests(unittest.TestCase):
                 self.fixture.workspace,
                 require_clean=True,
             )
+
         git(checkout, "update-index", "--no-assume-unchanged", selected)
         git(checkout, "restore", "--worktree", "--", selected)
+        if os.name != "nt":
+            (checkout / selected).chmod(
+                (checkout / selected).stat().st_mode | 0o100
+            )
+            with self.assertRaisesRegex(
+                checker.CheckError, "dirty checkout"
+            ):
+                checker.verify_checkouts(
+                    self.fixture.config,
+                    self.fixture.workspace,
+                    require_clean=True,
+                )
+            (checkout / selected).chmod(
+                (checkout / selected).stat().st_mode & ~0o100
+            )
         git(
             checkout,
             "config",
@@ -971,7 +987,36 @@ class CheckExecutionTests(unittest.TestCase):
             "external-filter",
         )
         with self.assertRaisesRegex(
-            checker.CheckError, "filters or attribute overrides"
+            checker.CheckError, "effective Git filters"
+        ):
+            checker.verify_checkouts(
+                self.fixture.config,
+                self.fixture.workspace,
+                require_clean=True,
+            )
+        git(
+            checkout,
+            "config",
+            "--local",
+            "--remove-section",
+            "filter.private",
+        )
+        git(
+            checkout,
+            "config",
+            "--local",
+            "extensions.worktreeConfig",
+            "true",
+        )
+        git(
+            checkout,
+            "config",
+            "--worktree",
+            "filter.private.clean",
+            "external-worktree-filter",
+        )
+        with self.assertRaisesRegex(
+            checker.CheckError, "effective Git filters"
         ):
             checker.verify_checkouts(
                 self.fixture.config,
@@ -995,6 +1040,23 @@ class CheckExecutionTests(unittest.TestCase):
                 self.fixture.config,
                 self.fixture.workspace,
                 require_clean=True,
+            )
+
+    def test_checkout_rejects_effective_origin_url_rewriting(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        git(
+            checkout,
+            "config",
+            "--local",
+            "url.https://rewrite.invalid/.insteadOf",
+            "https://github.com/",
+        )
+        with self.assertRaisesRegex(
+            checker.CheckError, "URL rewriting of origin is not allowed"
+        ):
+            checker.verify_checkouts(
+                self.fixture.config,
+                self.fixture.workspace,
             )
 
     def test_unknown_package_is_rejected(self) -> None:
@@ -1268,7 +1330,7 @@ class CheckExecutionTests(unittest.TestCase):
     def test_manifest_rejects_binary_base_blob_on_deletion(self) -> None:
         checkout = self.fixture.paths["autopilot"]
         relative = "docs/plan/binary-data.fixture"
-        payload = b"P6\n\xff\xfe\xfd\n1 1\n\x01\x02"
+        payload = b"P6\n1 1\n255\n!!!"
         (checkout / relative).write_bytes(payload)
         git(checkout, "add", "--", relative)
         git(checkout, "commit", "-m", "add binary base fixture")
@@ -1296,7 +1358,7 @@ class CheckExecutionTests(unittest.TestCase):
             ],
         }
         with self.assertRaisesRegex(
-            checker.CheckError, "not UTF-8 text"
+            checker.CheckError, "binary file signature"
         ):
             checker.verify_artifact_manifest(
                 checker.Record(
@@ -1962,7 +2024,11 @@ class CheckExecutionTests(unittest.TestCase):
         )
         result = self.verify_ticket(
             ticket,
-            now_values=[NOW, NOW + timedelta(hours=2)],
+            now_values=[
+                NOW,
+                NOW + timedelta(hours=2),
+                NOW + timedelta(hours=2),
+            ],
         )
         self.assertFalse(result["runnable"])
         self.assertTrue(
@@ -1987,7 +2053,11 @@ class CheckExecutionTests(unittest.TestCase):
             ticket,
             states=initial,
             final_states=final,
-            now_values=[NOW, NOW + timedelta(minutes=1)],
+            now_values=[
+                NOW,
+                NOW + timedelta(minutes=1),
+                NOW + timedelta(minutes=1),
+            ],
         )
         self.assertFalse(result["runnable"])
         self.assertTrue(
@@ -2277,6 +2347,43 @@ class CheckExecutionTests(unittest.TestCase):
                     self.fixture.config, self.fixture.records_root
                 )
 
+        class JunctionEntry(Entry):
+            path = str(self.fixture.records_root / "junction")
+            name = "junction"
+
+            @staticmethod
+            def is_dir(*, follow_symlinks: bool) -> bool:
+                return True
+
+        class JunctionScan:
+            def __enter__(self) -> list[JunctionEntry]:
+                return [JunctionEntry()]
+
+            def __exit__(self, *_: object) -> None:
+                return None
+
+        original_is_link = checker.is_link
+        with (
+            patch.object(
+                checker.os, "scandir", return_value=JunctionScan()
+            ),
+            patch.object(
+                checker,
+                "is_link",
+                side_effect=lambda path: (
+                    True
+                    if Path(path).name == "junction"
+                    else original_is_link(path)
+                ),
+            ),
+        ):
+            with self.assertRaisesRegex(
+                checker.CheckError, "record links are not allowed"
+            ):
+                checker.load_records(
+                    self.fixture.config, self.fixture.records_root
+                )
+
     def test_signature_verification_does_not_resolve_from_checkout(self) -> None:
         executable = checker.find_ssh_keygen()
         self.assertTrue(Path(executable).is_absolute())
@@ -2290,6 +2397,18 @@ class CheckExecutionTests(unittest.TestCase):
         fake.write_text("not an executable\n", encoding="utf-8")
         with patch.object(os, "getcwd", return_value=str(checkout)):
             self.assertEqual(checker.find_ssh_keygen(), executable)
+
+    def test_git_verification_uses_absolute_trusted_binary(self) -> None:
+        executable = checker.find_git()
+        self.assertTrue(Path(executable).is_absolute())
+        self.assertFalse(
+            Path(executable).resolve().is_relative_to(ROOT.resolve())
+        )
+        checkout = self.fixture.paths["autopilot"]
+        fake = checkout / ("git.exe" if os.name == "nt" else "git")
+        fake.write_text("not Git\n", encoding="utf-8")
+        with patch.object(os, "getcwd", return_value=str(checkout)):
+            self.assertEqual(checker.find_git(), executable)
 
     def test_schema_rejects_an_absolute_artifact_path(self) -> None:
         schema = self.fixture.config.schemas["artifact-manifest.schema.json"]
