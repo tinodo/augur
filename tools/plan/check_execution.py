@@ -443,6 +443,17 @@ def checkout_changes(checkout: Path) -> list[bytes]:
             f"{checkout.name}: effective Git filters or attribute overrides "
             "are not allowed"
         )
+    info_attributes_text = run_git(
+        checkout, "rev-parse", "--git-path", "info/attributes"
+    )
+    info_attributes = Path(info_attributes_text)
+    if not info_attributes.is_absolute():
+        info_attributes = checkout / info_attributes
+    reject_link_ancestors(info_attributes, f"{checkout.name} attributes file")
+    if info_attributes.exists() and info_attributes.read_bytes().strip():
+        raise CheckError(
+            f"{checkout.name}: local Git info attributes are not allowed"
+        )
     indexed = run_git_bytes(checkout, "ls-files", "-v", "-z")
     for record in filter(None, indexed.split(b"\0")):
         if len(record) < 3 or record[1:2] != b" " or record[0:1] != b"H":
@@ -450,6 +461,7 @@ def checkout_changes(checkout: Path) -> list[bytes]:
                 f"{checkout.name}: tracked index entry hides worktree changes"
             )
     index_entries: dict[bytes, tuple[str, str]] = {}
+    blob_cache: dict[str, bytes] = {}
     staged = run_git_bytes(checkout, "ls-files", "--stage", "-z")
     for record in filter(None, staged.split(b"\0")):
         try:
@@ -479,13 +491,21 @@ def checkout_changes(checkout: Path) -> list[bytes]:
                 changes.append(raw_path)
                 continue
             reject_link_ancestors(target.parent, f"{checkout.name} tracked path")
-            actual = run_git(
-                checkout, "hash-object", f"--path={path}", "--", path
-            )
+            worktree = target.read_bytes()
+            if expected not in blob_cache:
+                blob_cache[expected] = run_git_bytes(
+                    checkout, "cat-file", "blob", expected
+                )
+            indexed = blob_cache[expected]
             executable = bool(target.stat().st_mode & stat.S_IXUSR)
             expected_executable = mode == "100755"
+            normalized_worktree = (
+                worktree.replace(b"\r\n", b"\n")
+                if os.name == "nt"
+                else worktree
+            )
             if (
-                actual != expected
+                (worktree != indexed and normalized_worktree != indexed)
                 or (os.name != "nt" and executable != expected_executable)
             ):
                 changes.append(raw_path)
@@ -996,6 +1016,8 @@ class Record:
 
 @dataclass(frozen=True)
 class RecordSet:
+    root: Path
+    inventory_sha256: str
     evidence: list[Record]
     approvals: list[Record]
     artifacts: list[Record]
@@ -1183,17 +1205,14 @@ def validate_record(
     return kind, value
 
 
-def load_records(config: Config, records_root: Path) -> RecordSet:
+def scan_record_files(
+    records_root: Path,
+) -> tuple[list[tuple[Path, bytes]], str]:
     reject_link_ancestors(records_root, "records root")
     if not records_root.is_dir():
         raise CheckError(f"Records root is not a directory: {records_root}")
-    loaded: dict[str, list[Record]] = {
-        "package_test": [],
-        "approval": [],
-        "artifact_manifest": [],
-    }
-    record_ids: set[str] = set()
-    record_paths: list[Path] = []
+    json_files: list[tuple[Path, bytes]] = []
+    inventory: dict[str, str] = {}
     pending = [records_root]
     while pending:
         directory = pending.pop()
@@ -1218,14 +1237,42 @@ def load_records(config: Config, records_root: Path) -> RecordSet:
                 raise CheckError(f"{candidate}: record links are not allowed")
             if directory_entry:
                 pending.append(candidate)
-            elif file_entry and entry.name.endswith(".json"):
-                record_paths.append(candidate)
-    for path in sorted(record_paths):
-        reject_link_ancestors(path, "record")
-        if is_link(path):
-            raise CheckError(f"{path}: record symlinks are not allowed")
-        contained_path(records_root, path.relative_to(records_root), "record")
-        value = load_json(path)
+            elif file_entry:
+                path = contained_path(
+                    records_root,
+                    candidate.relative_to(records_root),
+                    "record",
+                )
+                raw = read_bytes(path)
+                inventory[path.relative_to(records_root).as_posix()] = (
+                    sha256_bytes(raw)
+                )
+                if entry.name.endswith(".json"):
+                    json_files.append((path, raw))
+    return (
+        sorted(json_files, key=lambda item: item[0]),
+        sha256_bytes(canonical_bytes(inventory)),
+    )
+
+
+def verify_record_snapshot(records: RecordSet) -> None:
+    _, current = scan_record_files(records.root)
+    if current != records.inventory_sha256:
+        raise CheckError(
+            "Private records changed during verification; the ticket is stale"
+        )
+
+
+def load_records(config: Config, records_root: Path) -> RecordSet:
+    json_files, inventory_sha256 = scan_record_files(records_root)
+    loaded: dict[str, list[Record]] = {
+        "package_test": [],
+        "approval": [],
+        "artifact_manifest": [],
+    }
+    record_ids: set[str] = set()
+    for path, raw in json_files:
+        value = load_json_bytes(raw, path)
         kind, value = validate_record(value, config, path)
         record_id = (
             value.get("record_id")
@@ -1243,6 +1290,8 @@ def load_records(config: Config, records_root: Path) -> RecordSet:
             )
         )
     records = RecordSet(
+        root=records_root.resolve(),
+        inventory_sha256=inventory_sha256,
         evidence=loaded["package_test"],
         approvals=loaded["approval"],
         artifacts=loaded["artifact_manifest"],
@@ -1613,11 +1662,15 @@ def read_regular_text_blob(
         b"%PDF-",
         b"GIF87a",
         b"GIF89a",
-        b"P4\n",
-        b"P5\n",
-        b"P6\n",
     )
-    if any(raw.startswith(signature) for signature in binary_signatures):
+    binary_pnm = (
+        len(raw) > 2
+        and raw[:2] in {b"P4", b"P5", b"P6"}
+        and raw[2:3] in {b" ", b"\t", b"\n", b"\r", b"\v", b"\f"}
+    )
+    if binary_pnm or any(
+        raw.startswith(signature) for signature in binary_signatures
+    ):
         raise CheckError(f"{label}: {path} has a binary file signature")
     try:
         raw.decode("utf-8", errors="strict")
@@ -1915,6 +1968,7 @@ def evaluate_records(
 
     verified_approval_ids = verified_approval_ids or set()
     owner_approvals: dict[tuple[str, str, str | None], Record] = {}
+    operation_approvals: dict[tuple[str, str], Record] = {}
     gate_decisions: dict[str, Record] = {}
     for record in active_approvals:
         if record.value["record_id"] not in verified_approval_ids:
@@ -1936,6 +1990,10 @@ def evaluate_records(
             if gate in gate_decisions:
                 raise CheckError(f"Ambiguous gate decision for {gate}")
             gate_decisions[gate] = record
+        elif value["kind"] == "operation_approval":
+            repository = value["operation_binding"]["repository"]
+            key = value["scope_id"], repository
+            operation_approvals[key] = record
 
     states: dict[str, NodeState] = {}
     for ident in order:
@@ -2033,8 +2091,11 @@ def evaluate_records(
             if all(status == "passed" for status in statuses):
                 missing_owners: list[str] = []
                 approval_bindings: dict[str, list[dict[str, Any]]] = {}
+                approval_records: dict[str, list[Record]] = {}
+                operation_denied = False
                 for repository in expected_repositories:
                     approval_bindings[repository] = []
+                    approval_records[repository] = []
                     for owner in node["owner_needs"]:
                         record = owner_approvals.get(
                             (owner, ident, repository)
@@ -2045,15 +2106,48 @@ def evaluate_records(
                         ):
                             missing_owners.append(f"{owner}/{repository}")
                         else:
+                            approval_records[repository].append(record)
                             approval_bindings[repository].append(
                                 record.value["operation_binding"]
                             )
-                if missing_owners:
+                    if not node["owner_needs"]:
+                        operation = operation_approvals.get(
+                            (ident, repository)
+                        )
+                        if operation is not None:
+                            if operation.value["decision"] == "approved":
+                                approval_records[repository].append(operation)
+                                approval_bindings[repository].append(
+                                    operation.value["operation_binding"]
+                                )
+                            else:
+                                operation_denied = True
+                if operation_denied:
+                    states[ident] = NodeState(
+                        "not_authorized",
+                        ["current operation approval is denied"],
+                    )
+                elif missing_owners:
                     states[ident] = NodeState(
                         "not_authorized",
                         [
                             "owner items are not approved: "
                             + ", ".join(missing_owners)
+                        ],
+                    )
+                elif any(
+                    not valid_at(approval, parse_time(evidence_record.value["recorded_at"]))
+                    for repository, approvals in approval_records.items()
+                    for approval in approvals
+                    if approval.value["kind"] == "owner_item"
+                    for evidence_record in present
+                    if evidence_record.value["repository"] == repository
+                ):
+                    states[ident] = NodeState(
+                        "not_authorized",
+                        [
+                            "owner approval was not valid when package "
+                            "evidence was recorded"
                         ],
                     )
                 elif any(
@@ -2065,16 +2159,19 @@ def evaluate_records(
                         ["required owner approvals disagree on the operation"],
                     )
                 elif any(
-                    bindings
+                    approval.value["kind"] == "owner_item"
                     and any(
                         (
-                            bindings[0]["source_commit"],
-                            bindings[0]["artifact_manifest_sha256"],
+                            approval.value["operation_binding"]["source_commit"],
+                            approval.value["operation_binding"][
+                                "artifact_manifest_sha256"
+                            ],
                         )
                         != identity
                         for identity in evidence_identities.get(repository, set())
                     )
-                    for repository, bindings in approval_bindings.items()
+                    for repository, approvals in approval_records.items()
+                    for approval in approvals
                 ):
                     states[ident] = NodeState(
                         "not_authorized",
@@ -2151,6 +2248,15 @@ def evaluate_records(
         else:
             required_digests: set[str] = set()
             decision_time = parse_time(decision.value["signed_at"])
+            for owner_item in node["owner_needs"]:
+                approval = owner_approvals.get((owner_item, ident, None))
+                if approval is not None and not valid_at(
+                    approval, decision_time
+                ):
+                    reasons.append(
+                        f"owner item {owner_item} was not valid when "
+                        f"gate {ident} was signed"
+                    )
             all_scope_sets: list[set[str]] = []
             privileged_scope_sets: list[set[str]] = []
             for dependency in node["requires"]:
@@ -2208,6 +2314,14 @@ def evaluate_records(
                                     approval is not None
                                     and approval.value["decision"] == "approved"
                                 ):
+                                    if not valid_at(
+                                        approval, decision_time
+                                    ):
+                                        reasons.append(
+                                            f"approval {approval.value['record_id']} "
+                                            f"was not valid when gate {ident} "
+                                            "was signed"
+                                        )
                                     privileged_scope_sets.append(
                                         {
                                             approval.value[
@@ -2703,6 +2817,10 @@ def verify_ticket(
             problems.append(
                 f"gate {record.value['subject_id']} expired during verification"
             )
+    try:
+        verify_record_snapshot(records)
+    except CheckError as error:
+        problems.append(str(error))
     return_as_of = utc_now()
     if not (created <= return_as_of < expires):
         problems.append("ticket expired before the verifier returned")
@@ -2722,6 +2840,7 @@ def verify_ticket(
         "package_id": package["id"],
         "mode": package["mode"],
         "problems": problems,
+        "records_inventory_sha256": records.inventory_sha256,
     }
 
 

@@ -979,6 +979,23 @@ class CheckExecutionTests(unittest.TestCase):
             (checkout / selected).chmod(
                 (checkout / selected).stat().st_mode & ~0o100
             )
+        git_dir = Path(git(checkout, "rev-parse", "--git-dir"))
+        if not git_dir.is_absolute():
+            git_dir = checkout / git_dir
+        info_attributes = git_dir / "info" / "attributes"
+        info_attributes.parent.mkdir(parents=True, exist_ok=True)
+        info_attributes.write_text(
+            f"{selected} ident\n", encoding="utf-8"
+        )
+        with self.assertRaisesRegex(
+            checker.CheckError, "info attributes"
+        ):
+            checker.verify_checkouts(
+                self.fixture.config,
+                self.fixture.workspace,
+                require_clean=True,
+            )
+        info_attributes.unlink()
         git(
             checkout,
             "config",
@@ -1330,7 +1347,7 @@ class CheckExecutionTests(unittest.TestCase):
     def test_manifest_rejects_binary_base_blob_on_deletion(self) -> None:
         checkout = self.fixture.paths["autopilot"]
         relative = "docs/plan/binary-data.fixture"
-        payload = b"P6\n1 1\n255\n!!!"
+        payload = b"P6\r\n1 1\r\n255\r\n!!!"
         (checkout / relative).write_bytes(payload)
         git(checkout, "add", "--", relative)
         git(checkout, "commit", "-m", "add binary base fixture")
@@ -1824,6 +1841,45 @@ class CheckExecutionTests(unittest.TestCase):
             )
         )
 
+    def test_g2_rejects_retroactive_preflight_approval(self) -> None:
+        self.fixture.pass_g1()
+        wp7 = self.fixture.evidence("WP-007")
+        approval_path = self.fixture.owner_approval(
+            "O02", "WP-007", repository="autopilot"
+        )
+        approval = json.loads(approval_path.read_text(encoding="utf-8"))
+        approval["signed_at"] = timestamp(
+            NOW + timedelta(minutes=1)
+        )
+        approval_path.write_text(json.dumps(approval), encoding="utf-8")
+        wp9 = self.fixture.evidence("WP-009")
+        self.fixture.owner_approval("O02", "G2")
+        self.fixture.owner_approval("O11", "G2")
+        self.fixture.gate_decision(
+            "G2",
+            [
+                self.fixture.records_root / "gate-g1-passed.json",
+                *wp7,
+                *wp9,
+            ],
+        )
+        records = self.fixture.records()
+        states = checker.evaluate_records(
+            self.fixture.config,
+            records,
+            self.fixture.workspace,
+            NOW + timedelta(minutes=5),
+            self.fixture.verified_approval_ids(records),
+        )
+        self.assertEqual(states["WP-007"].status, "not_authorized")
+        self.assertTrue(
+            any(
+                "not valid when package evidence" in reason
+                for reason in states["WP-007"].reasons
+            )
+        )
+        self.assertEqual(states["G2"].status, "blocked")
+
     def test_gate_cannot_predate_its_witnesses(self) -> None:
         self.fixture.pass_g1()
         gate_path = self.fixture.records_root / "gate-g1-passed.json"
@@ -2110,7 +2166,6 @@ class CheckExecutionTests(unittest.TestCase):
                 for problem in result["problems"]
             )
         )
-
         ticket["template_manifest_sha256"] = next(
             item["sha256"]
             for item in self.fixture.artifact("WP-010")[0]["execution_inputs"]
@@ -2127,12 +2182,115 @@ class CheckExecutionTests(unittest.TestCase):
         )
         self.assertNotEqual(original_parameter, "b" * 64)
 
+    def test_ticket_rejects_inflight_record_store_change(self) -> None:
+        approval_path = self.fixture.owner_approval("O02", "WP-007")
+        approval_id = json.loads(approval_path.read_text())["record_id"]
+        ticket, _ = self.fixture.ticket(
+            "WP-007", approval_ids=[approval_id]
+        )
+        records = self.fixture.records()
+        verified = self.fixture.verified_approval_ids(records)
+        original_verify = checker.verify_checkouts
+        calls = 0
+
+        def mutate_at_final_checkout(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            result = original_verify(*args, **kwargs)
+            calls += 1
+            if calls == 2:
+                revocation = json.loads(
+                    approval_path.read_text(encoding="utf-8")
+                )
+                revocation["record_id"] = "late-denial"
+                revocation["supersedes"] = approval_id
+                revocation["decision"] = "denied"
+                revocation["signed_at"] = timestamp(NOW)
+                (
+                    self.fixture.records_root / "late-denial.json"
+                ).write_text(json.dumps(revocation), encoding="utf-8")
+            return result
+
+        states = {
+            ident: checker.NodeState("passed", [])
+            for ident in checker.catalog_nodes(self.fixture.config)
+        }
+        with (
+            patch.object(checker, "utc_now", return_value=NOW),
+            patch.object(
+                checker,
+                "evaluate_records",
+                return_value=states,
+            ),
+            patch.object(
+                checker,
+                "verify_approval_signatures",
+                return_value=(verified, {}),
+            ),
+            patch.object(
+                checker,
+                "verify_gate_scope",
+                return_value=[],
+            ),
+            patch.object(
+                checker,
+                "verify_checkouts",
+                side_effect=mutate_at_final_checkout,
+            ),
+        ):
+            result = checker.verify_ticket(
+                self.fixture.config,
+                ticket,
+                records,
+                self.fixture.workspace,
+                self.fixture.root / "allowed-signers",
+                "owner",
+                "augur-execution-approval",
+            )
+        self.assertFalse(result["runnable"])
+        if not any(
+            "records changed" in problem for problem in result["problems"]
+        ):
+            self.fail(repr(result))
+        self.assertEqual(
+            result["records_inventory_sha256"],
+            records.inventory_sha256,
+        )
+
     def test_ownerless_package_needs_signed_operation_approval(self) -> None:
         ticket, _ = self.fixture.ticket("WP-008", approval_ids=[])
         result = self.verify_ticket(ticket)
         self.assertFalse(result["runnable"])
         self.assertTrue(
             any("signed operation approval" in problem for problem in result["problems"])
+        )
+
+    def test_ownerless_operation_scope_must_be_admitted_by_gate(self) -> None:
+        self.fixture.pass_g0_and_wp012()
+        wp12_paths = sorted(
+            self.fixture.records_root.glob("evidence-wp-012-*.json")
+        )
+        for path in wp12_paths:
+            value = json.loads(path.read_text(encoding="utf-8"))
+            value["scopes"] = [
+                AUTHORIZED_SCOPE,
+                "unadmitted-operation-scope",
+            ]
+            path.write_text(json.dumps(value), encoding="utf-8")
+        approval_path = self.fixture.operation_approval(
+            "WP-012", repository="autopilot"
+        )
+        approval = json.loads(approval_path.read_text(encoding="utf-8"))
+        approval["signed_at"] = timestamp(
+            NOW - timedelta(hours=1)
+        )
+        approval["operation_binding"]["scope_reference"] = (
+            "unadmitted-operation-scope"
+        )
+        approval_path.write_text(json.dumps(approval), encoding="utf-8")
+        state = self.evaluate()["WP-012"]
+        self.assertEqual(state.status, "not_authorized")
+        self.assertTrue(
+            any("not admitted" in reason for reason in state.reasons)
         )
 
     def test_repository_ticket_with_real_signatures_and_dependencies(self) -> None:
