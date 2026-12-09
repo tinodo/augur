@@ -1156,7 +1156,7 @@ class CheckExecutionTests(unittest.TestCase):
         target.write_bytes(b"first\nsecond\n")
         attributes = checkout / ".gitattributes"
         attributes.write_text(
-            f"{relative} text crlf=input\n", encoding="utf-8"
+            f"{relative} crlf=input\n", encoding="utf-8"
         )
         git(checkout, "add", "--", relative, ".gitattributes")
         git(checkout, "commit", "-m", "CRLF input attribute")
@@ -2351,6 +2351,18 @@ class CheckExecutionTests(unittest.TestCase):
         result = self.verify_ticket(ticket)
         self.assertFalse(result["runnable"])
         self.assertTrue(any("dirty" in problem for problem in result["problems"]))
+
+    def test_ticket_checkout_heads_must_equal_signed_commit(self) -> None:
+        ticket, _ = self.fixture.ticket("WP-007")
+        ticket["source_commit"] = "f" * 40
+        result = self.verify_ticket(ticket)
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any(
+                "initial ticket checkout HEAD differs" in problem
+                for problem in result["problems"]
+            )
+        )
 
     def test_ticket_rejects_blocked_package_state(self) -> None:
         ticket, _ = self.fixture.ticket("WP-007")

@@ -426,7 +426,10 @@ def run_git(checkout: Path, *arguments: str, check: bool = True) -> str:
 
 
 def run_git_ordinary_bytes(
-    checkout: Path, *arguments: str, check: bool = True
+    checkout: Path,
+    *arguments: str,
+    check: bool = True,
+    input_bytes: bytes | None = None,
 ) -> bytes:
     environment = os.environ.copy()
     environment["GIT_TERMINAL_PROMPT"] = "0"
@@ -440,6 +443,7 @@ def run_git_ordinary_bytes(
             ],
             cwd=checkout,
             capture_output=True,
+            input=input_bytes,
             env=environment,
             check=False,
             timeout=COMMAND_TIMEOUT_SECONDS,
@@ -512,7 +516,15 @@ def checkout_changes(checkout: Path) -> list[bytes]:
         r"^(filter\..*|core\.attributesfile)$",
         check=False,
     )
-    if filter_config.strip():
+    ordinary_filter_config = run_git_ordinary_bytes(
+        checkout,
+        "config",
+        "--includes",
+        "--get-regexp",
+        r"^(filter\..*|core\.attributesfile)$",
+        check=False,
+    )
+    if filter_config.strip() or ordinary_filter_config.strip():
         raise CheckError(
             f"{checkout.name}: effective Git filters or attribute overrides "
             "are not allowed"
@@ -528,33 +540,6 @@ def checkout_changes(checkout: Path) -> list[bytes]:
         raise CheckError(
             f"{checkout.name}: local Git info attributes are not allowed"
         )
-    ordinary_autocrlf = False
-    ordinary_core_eol = ""
-    if os.name == "nt":
-        ordinary_autocrlf = (
-            run_git_ordinary_bytes(
-                checkout,
-                "config",
-                "--bool",
-                "core.autocrlf",
-                check=False,
-            )
-            .decode("ascii", errors="strict")
-            .strip()
-            == "true"
-        )
-        ordinary_core_eol = (
-            run_git_ordinary_bytes(
-                checkout,
-                "config",
-                "--get",
-                "core.eol",
-                check=False,
-            )
-            .decode("ascii", errors="strict")
-            .strip()
-            .lower()
-        )
     indexed = run_git_bytes(checkout, "ls-files", "-v", "-z")
     for record in filter(None, indexed.split(b"\0")):
         if len(record) < 3 or record[1:2] != b" " or record[0:1] != b"H":
@@ -562,7 +547,6 @@ def checkout_changes(checkout: Path) -> list[bytes]:
                 f"{checkout.name}: tracked index entry hides worktree changes"
             )
     index_entries: dict[bytes, tuple[str, str]] = {}
-    blob_cache: dict[str, bytes] = {}
     staged = run_git_bytes(checkout, "ls-files", "--stage", "-z")
     for record in filter(None, staged.split(b"\0")):
         try:
@@ -577,8 +561,54 @@ def checkout_changes(checkout: Path) -> list[bytes]:
                 f"{checkout.name}: unmerged index entry is not trusted"
             )
         index_entries[path] = mode, object_id
+    regular_paths = [
+        path
+        for path, (mode, _) in index_entries.items()
+        if mode in {"100644", "100755"}
+    ]
+    if regular_paths:
+        attribute_output = run_git_ordinary_bytes(
+            checkout,
+            "check-attr",
+            "-z",
+            "--stdin",
+            "filter",
+            "ident",
+            "working-tree-encoding",
+            input_bytes=b"\0".join(regular_paths) + b"\0",
+        )
+        attribute_fields = list(
+            filter(None, attribute_output.split(b"\0"))
+        )
+        if len(attribute_fields) % 3:
+            raise CheckError(
+                f"{checkout.name}: malformed Git attribute output"
+            )
+        for index in range(0, len(attribute_fields), 3):
+            path, attribute, value = (
+                attribute_fields[index : index + 3]
+            )
+            if value not in {b"unspecified", b"unset"}:
+                raise CheckError(
+                    f"{checkout.name}: tracked path uses forbidden "
+                    f"Git attribute {attribute.decode('ascii')}: "
+                    f"{path.decode('utf-8', errors='replace')}"
+                )
+    materialization = tempfile.TemporaryDirectory(
+        prefix="augur-checkout-"
+    )
+    materialized = Path(materialization.name)
+    if regular_paths:
+        run_git_ordinary_bytes(
+            checkout,
+            "checkout-index",
+            "--force",
+            "--stdin",
+            "-z",
+            f"--prefix={materialized}{os.sep}",
+            input_bytes=b"\0".join(regular_paths) + b"\0",
+        )
     changes: list[bytes] = []
-    eol_candidates: dict[bytes, bytes] = {}
     for raw_path, entry in index_entries.items():
         try:
             path = raw_path.decode("utf-8", errors="strict")
@@ -593,34 +623,16 @@ def checkout_changes(checkout: Path) -> list[bytes]:
                 changes.append(raw_path)
                 continue
             reject_link_ancestors(target.parent, f"{checkout.name} tracked path")
-            worktree = target.read_bytes()
-            if expected not in blob_cache:
-                blob_cache[expected] = run_git_bytes(
-                    checkout, "cat-file", "blob", expected
-                )
-            indexed = blob_cache[expected]
+            expected_path = materialized / path
             executable = bool(target.stat().st_mode & stat.S_IXUSR)
             expected_executable = mode == "100755"
-            normalized_worktree = (
-                worktree.replace(b"\r\n", b"\n")
-                if os.name == "nt"
-                else worktree
-            )
-            lone_carriage_return = (
-                os.name == "nt"
-                and b"\r" in worktree.replace(b"\r\n", b"")
-            )
             if os.name != "nt" and executable != expected_executable:
                 changes.append(raw_path)
-            elif worktree != indexed:
-                if (
-                    os.name == "nt"
-                    and not lone_carriage_return
-                    and normalized_worktree == indexed
-                ):
-                    eol_candidates[raw_path] = indexed
-                else:
-                    changes.append(raw_path)
+            elif (
+                not expected_path.is_file()
+                or target.read_bytes() != expected_path.read_bytes()
+            ):
+                changes.append(raw_path)
         elif mode == "120000":
             reject_link_ancestors(target.parent, f"{checkout.name} symlink path")
             if not target.is_symlink():
@@ -652,75 +664,6 @@ def checkout_changes(checkout: Path) -> list[bytes]:
                 changes.append(raw_path)
         else:
             changes.append(raw_path)
-    if eol_candidates:
-        attribute_output = run_git_bytes(
-            checkout,
-            "check-attr",
-            "-z",
-            "--stdin",
-            "text",
-            "crlf",
-            "eol",
-            "working-tree-encoding",
-            input_bytes=(
-                b"\0".join(eol_candidates)
-                + b"\0"
-            ),
-        )
-        fields = list(filter(None, attribute_output.split(b"\0")))
-        if len(fields) % 3:
-            raise CheckError(
-                f"{checkout.name}: malformed Git attribute output"
-            )
-        attributes: dict[bytes, dict[bytes, bytes]] = {}
-        for index in range(0, len(fields), 3):
-            path, attribute, value = fields[index : index + 3]
-            attributes.setdefault(path, {})[attribute] = value
-        for raw_path, indexed in eol_candidates.items():
-            policy = attributes.get(raw_path, {})
-            policy_disallows_crlf = (
-                policy.get(b"text") == b"unset"
-                or policy.get(b"crlf") == b"unset"
-                or policy.get(b"eol") == b"lf"
-                or policy.get(b"crlf") == b"input"
-                or policy.get(b"working-tree-encoding")
-                not in {b"unspecified", b"unset"}
-            )
-            eol_policy = policy.get(b"eol")
-            if eol_policy == b"crlf":
-                crlf_is_permitted = True
-            elif eol_policy == b"lf":
-                crlf_is_permitted = False
-            elif eol_policy == b"native":
-                crlf_is_permitted = (
-                    ordinary_core_eol == "crlf"
-                    or not ordinary_core_eol
-                )
-            else:
-                core_native_crlf = (
-                    policy.get(b"text") == b"set"
-                    and (
-                        ordinary_core_eol == "crlf"
-                        or (
-                            ordinary_core_eol in {"", "native"}
-                            and os.name == "nt"
-                        )
-                    )
-                )
-                crlf_is_permitted = (
-                    policy.get(b"crlf") == b"set"
-                    or (
-                        ordinary_autocrlf
-                        and ordinary_core_eol != "lf"
-                    )
-                    or core_native_crlf
-                )
-            if (
-                policy_disallows_crlf
-                or not crlf_is_permitted
-                or not is_text_blob(indexed)
-            ):
-                changes.append(raw_path)
     changes.extend(
         filter(
             None,
@@ -749,7 +692,9 @@ def checkout_changes(checkout: Path) -> list[bytes]:
             ).split(b"\0"),
         )
     )
-    return sorted(set(changes))
+    result = sorted(set(changes))
+    materialization.cleanup()
+    return result
 
 
 def parse_remote(remote: str) -> tuple[str, str]:
@@ -1220,6 +1165,28 @@ def verify_checkouts(
                 f"{row['id']}: ordinary Git raw origin URLs differ "
                 "from the registered fetch URL"
             )
+        origin_snapshot_sha256 = sha256_bytes(
+            canonical_bytes(
+                {
+                    "configured_fetch": [
+                        item.decode("utf-8", errors="strict")
+                        for item in remotes
+                    ],
+                    "configured_push": [
+                        item.decode("utf-8", errors="strict")
+                        for item in raw_push_remotes
+                    ],
+                    "ordinary_fetch": [
+                        item.decode("utf-8", errors="strict")
+                        for item in ordinary_fetch_remotes
+                    ],
+                    "ordinary_push": [
+                        item.decode("utf-8", errors="strict")
+                        for item in ordinary_push_remotes
+                    ],
+                }
+            )
+        )
         if (
             ordinary_fetch_remotes != remotes
             or ordinary_push_remotes != remotes
@@ -1279,6 +1246,7 @@ def verify_checkouts(
                 "default_ref": default_ref,
                 "head_matches_default_ref": head == default_ref,
                 "clean": not bool(changes),
+                "origin_snapshot_sha256": origin_snapshot_sha256,
             }
         )
     return results
@@ -2895,6 +2863,7 @@ def verify_ticket(
     owner_allowed_signers: Path,
     owner_signature_identity: str,
     owner_signature_namespace: str,
+    signer_bytes: bytes | None = None,
 ) -> dict[str, Any]:
     validate_json(ticket, config.schemas["live-ticket.schema.json"])
     as_of = utc_now()
@@ -2906,7 +2875,8 @@ def verify_ticket(
         workspace_root,
         "owner allowed-signers file",
     )
-    signer_bytes = read_bytes(allowed_signers)
+    if signer_bytes is None:
+        signer_bytes = read_bytes(allowed_signers)
     scope_reference = ticket["scope_reference"]
     scope_windows = PureWindowsPath(scope_reference)
     if (
@@ -2924,6 +2894,15 @@ def verify_ticket(
             require_clean=True,
             require_default_branch=True,
         )
+        initial_ticket_checkout = next(
+            row
+            for row in initial_checkouts
+            if row["id"] == ticket["repository"]
+        )
+        if initial_ticket_checkout["head"] != ticket["source_commit"]:
+            problems.append(
+                "initial ticket checkout HEAD differs from signed commit"
+            )
     except CheckError as error:
         return {
             "runnable": False,
@@ -3165,6 +3144,15 @@ def verify_ticket(
             require_clean=True,
             require_default_branch=True,
         )
+        final_ticket_checkout = next(
+            row
+            for row in final_checkouts
+            if row["id"] == ticket["repository"]
+        )
+        if final_ticket_checkout["head"] != ticket["source_commit"]:
+            problems.append(
+                "final ticket checkout HEAD differs from signed commit"
+            )
         if any(not item["clean"] for item in final_checkouts):
             problems.append("final checkout snapshot is dirty")
         initial_by_id = {item["id"]: item for item in initial_checkouts}
@@ -3359,6 +3347,31 @@ def verify_ticket(
                     f"approval {approval_id} expired before return"
                 )
     try:
+        sealed_checkouts = verify_checkouts(
+            config,
+            workspace_root,
+            require_clean=True,
+            require_default_branch=True,
+        )
+        sealed_ticket_checkout = next(
+            row
+            for row in sealed_checkouts
+            if row["id"] == ticket["repository"]
+        )
+        if sealed_ticket_checkout["head"] != ticket["source_commit"]:
+            problems.append(
+                "sealed ticket checkout HEAD differs from signed commit"
+            )
+        sealed_by_id = {
+            item["id"]: item for item in sealed_checkouts
+        }
+        if sealed_by_id != initial_by_id:
+            problems.append(
+                "checkout changed before ticket verdict"
+            )
+    except CheckError as error:
+        problems.append(f"sealed checkout verification failed: {error}")
+    try:
         verify_record_snapshot(records)
     except CheckError as error:
         problems.append(str(error))
@@ -3375,6 +3388,14 @@ def verify_ticket(
                 "owner allowed-signers file changed during verification"
             )
         verify_record_snapshot(records)
+        if sha256_file(allowed_signers) != sha256_bytes(signer_bytes):
+            problems.append(
+                "owner allowed-signers file changed after final record scan"
+            )
+        if sha256_file(allowed_signers) != sha256_bytes(signer_bytes):
+            problems.append(
+                "owner allowed-signers file changed after final record scan"
+            )
     except CheckError as error:
         problems.append(str(error))
     post_io_as_of = utc_now()
@@ -3411,6 +3432,7 @@ def verify_ticket(
         "mode": package["mode"],
         "problems": problems,
         "records_inventory_sha256": records.inventory_sha256,
+        "owner_allowed_signers_sha256": sha256_bytes(signer_bytes),
     }
 
 
@@ -3503,6 +3525,13 @@ def command_ticket(args: argparse.Namespace) -> int:
     ticket_path = require_private_path(
         config, Path(args.ticket), workspace_root, "ticket"
     )
+    allowed_signers = require_private_path(
+        config,
+        Path(args.owner_allowed_signers),
+        workspace_root,
+        "owner allowed-signers file",
+    )
+    signer_bytes = read_bytes(allowed_signers)
     records = load_records(config, records_dir)
     ticket = load_json(ticket_path)
     result = verify_ticket(
@@ -3510,9 +3539,10 @@ def command_ticket(args: argparse.Namespace) -> int:
         ticket,
         records,
         workspace_root,
-        Path(args.owner_allowed_signers),
+        allowed_signers,
         args.owner_signature_identity,
         args.owner_signature_namespace,
+        signer_bytes=signer_bytes,
     )
     emit(result)
     return 0 if result["runnable"] else 1
