@@ -1092,6 +1092,44 @@ class CheckExecutionTests(unittest.TestCase):
                 require_clean=True,
             )
 
+    def test_checkout_honors_explicit_crlf_attributes(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows-only CRLF normalization regression")
+        checkout = self.fixture.paths["autopilot"]
+        relative = "tests/plan/eol-crlf.fixture"
+        target = checkout / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"first\nsecond\n")
+        attributes = checkout / ".gitattributes"
+        attributes.write_text(
+            f"{relative} text eol=crlf\n", encoding="utf-8"
+        )
+        git(checkout, "add", "--", relative, ".gitattributes")
+        git(checkout, "commit", "-m", "explicit CRLF attribute")
+        tracked = git(
+            checkout, "ls-files", "-z", binary=True
+        ).split(b"\0")
+        for encoded in filter(None, tracked):
+            path = encoded.decode("utf-8")
+            blob = git(
+                checkout, "show", f":{path}", binary=True
+            )
+            if not isinstance(blob, bytes):
+                raise AssertionError("git show returned text")
+            destination = checkout / path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(blob)
+        target.write_bytes(b"first\r\nsecond\r\n")
+        environment = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.autocrlf",
+            "GIT_CONFIG_VALUE_0": "false",
+        }
+        with patch.dict(os.environ, environment, clear=False):
+            self.assertEqual(
+                checker.checkout_changes(checkout), []
+            )
+
     def test_checkout_owner_hash_rejects_another_owner(self) -> None:
         checkout = self.fixture.paths["autopilot"]
         git(
@@ -1138,6 +1176,34 @@ class CheckExecutionTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(
             checker.CheckError, "push URL rewriting of origin is not allowed"
+        ):
+            checker.verify_checkouts(
+                self.fixture.config,
+                self.fixture.workspace,
+            )
+
+    def test_checkout_rejects_distinct_raw_push_url(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        raw_push = (
+            "https://raw-push.invalid/" + "ti" + "nodo/augur.git"
+        )
+        git(
+            checkout,
+            "config",
+            "--local",
+            "remote.origin.pushurl",
+            raw_push,
+        )
+        git(
+            checkout,
+            "config",
+            "--local",
+            "url.https://github.com/.insteadOf",
+            "https://raw-push.invalid/",
+        )
+        with self.assertRaisesRegex(
+            checker.CheckError,
+            "configured origin push URL differs",
         ):
             checker.verify_checkouts(
                 self.fixture.config,
@@ -2246,6 +2312,7 @@ class CheckExecutionTests(unittest.TestCase):
                 NOW + timedelta(hours=2),
                 NOW + timedelta(hours=2),
                 NOW + timedelta(hours=2),
+                NOW + timedelta(hours=2),
             ],
         )
         self.assertFalse(result["runnable"])
@@ -2276,6 +2343,7 @@ class CheckExecutionTests(unittest.TestCase):
                 NOW + timedelta(minutes=1),
                 NOW + timedelta(minutes=1),
                 NOW + timedelta(minutes=1),
+                NOW + timedelta(minutes=1),
             ],
         )
         self.assertFalse(result["runnable"])
@@ -2298,6 +2366,7 @@ class CheckExecutionTests(unittest.TestCase):
             now_values=[
                 NOW,
                 NOW + timedelta(minutes=1),
+                NOW + timedelta(minutes=2),
                 NOW + timedelta(minutes=2),
                 NOW + timedelta(minutes=2),
             ],
@@ -2443,6 +2512,75 @@ class CheckExecutionTests(unittest.TestCase):
         self.assertEqual(
             result["records_inventory_sha256"],
             records.inventory_sha256,
+        )
+
+    def test_ticket_rejects_record_change_during_final_evaluation(self) -> None:
+        approval_path = self.fixture.owner_approval("O02", "WP-007")
+        approval_id = json.loads(approval_path.read_text())["record_id"]
+        ticket, _ = self.fixture.ticket(
+            "WP-007", approval_ids=[approval_id]
+        )
+        records = self.fixture.records()
+        verified = self.fixture.verified_approval_ids(records)
+        allowed_signers = self.fixture.root / "allowed-signers"
+        allowed_signers.write_bytes(b"fixture allowed signers\n")
+        states = {
+            ident: checker.NodeState("passed", [])
+            for ident in checker.catalog_nodes(self.fixture.config)
+        }
+        evaluation_calls = 0
+
+        def mutate_during_evaluation(*_: Any, **__: Any) -> Any:
+            nonlocal evaluation_calls
+            evaluation_calls += 1
+            if evaluation_calls == 3:
+                revocation = json.loads(
+                    approval_path.read_text(encoding="utf-8")
+                )
+                revocation["record_id"] = "late-evaluation-denial"
+                revocation["supersedes"] = approval_id
+                revocation["decision"] = "denied"
+                revocation["signed_at"] = timestamp(NOW)
+                (
+                    self.fixture.records_root
+                    / "late-evaluation-denial.json"
+                ).write_text(json.dumps(revocation), encoding="utf-8")
+            return states
+
+        with (
+            patch.object(checker, "utc_now", return_value=NOW),
+            patch.object(
+                checker,
+                "evaluate_records",
+                side_effect=mutate_during_evaluation,
+            ),
+            patch.object(
+                checker,
+                "verify_approval_signatures",
+                return_value=(verified, {}),
+            ),
+            patch.object(
+                checker,
+                "verify_gate_scope",
+                return_value=[],
+            ),
+        ):
+            result = checker.verify_ticket(
+                self.fixture.config,
+                ticket,
+                records,
+                self.fixture.workspace,
+                allowed_signers,
+                "owner",
+                "augur-execution-approval",
+            )
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any(
+                "records changed" in problem
+                for problem in result["problems"]
+            ),
+            result["problems"],
         )
 
     def test_ticket_rejects_signer_rotation_during_first_checkout(self) -> None:

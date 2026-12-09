@@ -664,13 +664,20 @@ def checkout_changes(checkout: Path) -> list[bytes]:
             attributes.setdefault(path, {})[attribute] = value
         for raw_path, indexed in eol_candidates.items():
             policy = attributes.get(raw_path, {})
-            if (
+            policy_disallows_crlf = (
                 policy.get(b"text") == b"unset"
                 or policy.get(b"crlf") == b"unset"
                 or policy.get(b"eol") == b"lf"
                 or policy.get(b"working-tree-encoding")
                 not in {b"unspecified", b"unset"}
-                or not ordinary_autocrlf
+            )
+            crlf_is_permitted = (
+                policy.get(b"eol") == b"crlf"
+                or ordinary_autocrlf
+            )
+            if (
+                policy_disallows_crlf
+                or not crlf_is_permitted
                 or not is_text_blob(indexed)
             ):
                 changes.append(raw_path)
@@ -1085,6 +1092,22 @@ def verify_checkouts(
         if len(remotes) != 1:
             raise CheckError(f"{row['id']}: origin has not exactly one fetch URL")
         remote_bytes = remotes[0]
+        configured_push_remotes = nul_delimited_lines(
+            run_git_bytes(
+                checkout,
+                "config",
+                "-z",
+                "--get-all",
+                "remote.origin.pushurl",
+                check=False,
+            )
+        )
+        raw_push_remotes = configured_push_remotes or remotes
+        if raw_push_remotes != remotes:
+            raise CheckError(
+                f"{row['id']}: configured origin push URL differs "
+                "from the fetch URL"
+            )
         try:
             remote = remote_bytes.decode("utf-8", errors="strict")
         except UnicodeDecodeError as error:
@@ -3187,6 +3210,41 @@ def verify_ticket(
                 problems.append(
                     f"approval {approval_id} expired before return"
                 )
+    try:
+        verify_record_snapshot(records)
+    except CheckError as error:
+        problems.append(str(error))
+    try:
+        reject_link_ancestors(
+            allowed_signers, "owner allowed-signers file"
+        )
+        if is_link(allowed_signers):
+            raise CheckError(
+                "owner allowed-signers file became a link"
+            )
+        if sha256_file(allowed_signers) != sha256_bytes(signer_bytes):
+            problems.append(
+                "owner allowed-signers file changed during verification"
+            )
+    except CheckError as error:
+        problems.append(f"owner allowed-signers file became invalid: {error}")
+    post_io_as_of = utc_now()
+    if return_as_of is not None:
+        try:
+            if state_clock_crossed(
+                clock_boundaries,
+                created,
+                expires,
+                return_as_of,
+                post_io_as_of,
+            ):
+                problems.append(
+                    "authorization validity changed after final state evaluation"
+                )
+        except CheckError as error:
+            problems.append(str(error))
+    if not (created <= post_io_as_of < expires):
+        problems.append("ticket expired after the final state evaluation")
     return {
         "runnable": not problems,
         "ticket_id": ticket["ticket_id"],
