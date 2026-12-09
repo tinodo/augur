@@ -938,6 +938,34 @@ class CheckExecutionTests(unittest.TestCase):
             execution.isdisjoint({path.resolve() for path in reopened})
         )
 
+    def test_ordinary_git_disables_host_hooks_and_replacements(self) -> None:
+        completed = subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout=b"",
+            stderr=b"",
+        )
+        with (
+            patch.object(
+                checker, "find_git", return_value=str(Path(sys.executable))
+            ),
+            patch.object(
+                checker.subprocess, "run", return_value=completed
+            ) as invocation,
+        ):
+            checker.run_git_ordinary_bytes(
+                self.fixture.paths["autopilot"], "checkout-index"
+            )
+        command = invocation.call_args.args[0]
+        environment = invocation.call_args.kwargs["env"]
+        self.assertIn("core.fsmonitor=false", command)
+        self.assertIn("core.untrackedCache=false", command)
+        self.assertEqual(
+            environment["GIT_NO_REPLACE_OBJECTS"],
+            "1",
+        )
+        self.assertEqual(environment["GIT_OPTIONAL_LOCKS"], "0")
+
     def test_checkout_registration_rejects_dirty_work_and_wrong_repo(self) -> None:
         owner = "ti" + "nodo"
         for row in self.fixture.config.checkouts["checkouts"]:
@@ -988,7 +1016,6 @@ class CheckExecutionTests(unittest.TestCase):
                 self.fixture.workspace,
                 require_clean=True,
             )
-
         git(checkout, "update-index", "--no-assume-unchanged", selected)
         git(checkout, "restore", "--worktree", "--", selected)
         if os.name != "nt":
@@ -1062,6 +1089,110 @@ class CheckExecutionTests(unittest.TestCase):
         with self.assertRaisesRegex(
             checker.CheckError, "effective Git filters"
         ):
+            checker.verify_checkouts(
+                self.fixture.config,
+                self.fixture.workspace,
+                require_clean=True,
+            )
+
+    def test_checkout_rejects_split_index_snapshot(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        git(checkout, "config", "core.splitIndex", "true")
+        git(checkout, "update-index", "--split-index")
+        git_dir = Path(git(checkout, "rev-parse", "--git-dir"))
+        if not git_dir.is_absolute():
+            git_dir = checkout / git_dir
+        self.assertTrue(list(git_dir.glob("sharedindex.*")))
+        with self.assertRaisesRegex(
+            checker.CheckError,
+            "split indexes are not a self-contained snapshot",
+        ):
+            checker.verify_checkouts(
+                self.fixture.config,
+                self.fixture.workspace,
+                require_clean=True,
+            )
+
+    def test_checkout_materialization_ignores_replacement_objects(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        selected = self.fixture.selected_paths[
+            ("WP-001", "autopilot")
+        ][0]
+        original = git(checkout, "rev-parse", f"HEAD:{selected}")
+        replacement_path = self.fixture.root / "replacement-blob"
+        replacement = b"replacement object contents\n"
+        replacement_path.write_bytes(replacement)
+        replacement_id = git(
+            checkout, "hash-object", "-w", str(replacement_path)
+        )
+        git(checkout, "config", "core.autocrlf", "false")
+        git(checkout, "replace", original, replacement_id)
+        (checkout / selected).write_bytes(replacement)
+        with self.assertRaisesRegex(checker.CheckError, "dirty checkout"):
+            checker.verify_checkouts(
+                self.fixture.config,
+                self.fixture.workspace,
+                require_clean=True,
+            )
+
+    def test_checkout_cached_diff_does_not_ignore_staged_submodule(self) -> None:
+        submodule_source = self.fixture.root / "submodule-source"
+        submodule_source.mkdir()
+        git(submodule_source, "init", "-b", "main")
+        git(submodule_source, "config", "user.name", "Fixture")
+        git(
+            submodule_source,
+            "config",
+            "user.email",
+            "fixture" + chr(64) + "example.invalid",
+        )
+        (submodule_source / "tracked.txt").write_text(
+            "first\n", encoding="utf-8"
+        )
+        git(submodule_source, "add", "tracked.txt")
+        git(submodule_source, "commit", "-m", "first")
+
+        checkout = self.fixture.paths["autopilot"]
+        submodule_path = "private-submodule-fixture"
+        git(
+            checkout,
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            str(submodule_source),
+            submodule_path,
+        )
+        git(
+            checkout,
+            "config",
+            "-f",
+            ".gitmodules",
+            f"submodule.{submodule_path}.ignore",
+            "all",
+        )
+        git(checkout, "add", ".gitmodules", submodule_path)
+        git(checkout, "commit", "-m", "add ignored submodule")
+        git(
+            checkout,
+            "config",
+            f"submodule.{submodule_path}.ignore",
+            "all",
+        )
+        git(checkout, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+        (submodule_source / "tracked.txt").write_text(
+            "second\n", encoding="utf-8"
+        )
+        git(submodule_source, "add", "tracked.txt")
+        git(submodule_source, "commit", "-m", "second")
+        second_commit = git(submodule_source, "rev-parse", "HEAD")
+        checked_submodule = checkout / submodule_path
+        git(checked_submodule, "fetch")
+        git(checked_submodule, "checkout", second_commit)
+        git(checkout, "add", "--", submodule_path)
+
+        with self.assertRaisesRegex(checker.CheckError, "dirty checkout"):
             checker.verify_checkouts(
                 self.fixture.config,
                 self.fixture.workspace,
@@ -2562,6 +2693,150 @@ class CheckExecutionTests(unittest.TestCase):
             )
         )
         self.assertNotEqual(original_parameter, "b" * 64)
+
+    def test_ticket_reports_recovered_checkout_failure(self) -> None:
+        approval = self.fixture.owner_approval("O02", "WP-007")
+        approval_id = json.loads(approval.read_text())["record_id"]
+        ticket, _ = self.fixture.ticket(
+            "WP-007", approval_ids=[approval_id]
+        )
+        records = self.fixture.records()
+        verified = self.fixture.verified_approval_ids(records)
+        allowed_signers = self.fixture.root / "allowed-signers"
+        allowed_signers.write_bytes(b"fixture allowed signers\n")
+        original_verify = checker.verify_checkouts
+        calls = 0
+
+        def fail_during_final_checkout(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            result = original_verify(*args, **kwargs)
+            calls += 1
+            if calls == 2:
+                raise checker.CheckError("fixture final checkout failure")
+            return result
+
+        states = {
+            ident: checker.NodeState("passed", [])
+            for ident in checker.catalog_nodes(self.fixture.config)
+        }
+        with (
+            patch.object(checker, "utc_now", return_value=NOW),
+            patch.object(checker, "monotonic_now", return_value=0.0),
+            patch.object(
+                checker,
+                "evaluate_records",
+                return_value=states,
+            ),
+            patch.object(
+                checker,
+                "verify_approval_signatures",
+                return_value=(verified, {}),
+            ),
+            patch.object(
+                checker,
+                "verify_gate_scope",
+                return_value=[],
+            ),
+            patch.object(
+                checker,
+                "verify_checkouts",
+                side_effect=fail_during_final_checkout,
+            ),
+        ):
+            result = checker.verify_ticket(
+                self.fixture.config,
+                ticket,
+                records,
+                self.fixture.workspace,
+                allowed_signers,
+                "owner",
+                "augur-execution-approval",
+            )
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any(
+                "fixture final checkout failure" in problem
+                for problem in result["problems"]
+            ),
+            result["problems"],
+        )
+
+    def test_ticket_rechecks_checkout_after_final_private_reads(self) -> None:
+        approval = self.fixture.owner_approval("O02", "WP-007")
+        approval_id = json.loads(approval.read_text())["record_id"]
+        ticket, _ = self.fixture.ticket(
+            "WP-007", approval_ids=[approval_id]
+        )
+        records = self.fixture.records()
+        verified = self.fixture.verified_approval_ids(records)
+        allowed_signers = self.fixture.root / "allowed-signers"
+        allowed_signers.write_bytes(b"fixture allowed signers\n")
+        checkout = self.fixture.paths["autopilot"]
+        previous_commit = git(checkout, "rev-parse", "HEAD^")
+        original_snapshot = checker.verify_record_snapshot
+        calls = 0
+
+        def advance_default_ref_after_private_read(
+            record_set: checker.RecordSet,
+        ) -> None:
+            nonlocal calls
+            original_snapshot(record_set)
+            calls += 1
+            if calls == 3:
+                git(
+                    checkout,
+                    "update-ref",
+                    "refs/remotes/origin/main",
+                    previous_commit,
+                )
+
+        states = {
+            ident: checker.NodeState("passed", [])
+            for ident in checker.catalog_nodes(self.fixture.config)
+        }
+        with (
+            patch.object(checker, "utc_now", return_value=NOW),
+            patch.object(checker, "monotonic_now", return_value=0.0),
+            patch.object(
+                checker,
+                "evaluate_records",
+                return_value=states,
+            ),
+            patch.object(
+                checker,
+                "verify_approval_signatures",
+                return_value=(verified, {}),
+            ),
+            patch.object(
+                checker,
+                "verify_gate_scope",
+                return_value=[],
+            ),
+            patch.object(
+                checker,
+                "verify_record_snapshot",
+                side_effect=advance_default_ref_after_private_read,
+            ),
+        ):
+            result = checker.verify_ticket(
+                self.fixture.config,
+                ticket,
+                records,
+                self.fixture.workspace,
+                allowed_signers,
+                "owner",
+                "augur-execution-approval",
+            )
+        self.assertEqual(calls, 3)
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any(
+                "sealed checkout verification failed" in problem
+                or "checkout changed before ticket verdict" in problem
+                for problem in result["problems"]
+            ),
+            result["problems"],
+        )
 
     def test_ticket_rejects_inflight_record_store_change(self) -> None:
         approval_path = self.fixture.owner_approval("O02", "WP-007")

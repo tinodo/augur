@@ -446,12 +446,18 @@ def run_git_ordinary_bytes(
     environment = os.environ.copy()
     environment["GIT_TERMINAL_PROMPT"] = "0"
     environment["GIT_NO_LAZY_FETCH"] = "1"
+    environment["GIT_NO_REPLACE_OBJECTS"] = "1"
+    environment["GIT_OPTIONAL_LOCKS"] = "0"
     if env_extra:
         environment.update(env_extra)
     try:
         result = subprocess.run(
             [
                 find_git(),
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.untrackedCache=false",
                 "--literal-pathspecs",
                 *arguments,
             ],
@@ -536,6 +542,14 @@ def checkout_changes(
     if not index_path.is_file() or is_link(index_path):
         raise CheckError(f"{checkout.name}: index is missing or is a link")
     index_before = read_bytes(index_path)
+    git_dir_text = run_git(checkout, "rev-parse", "--git-dir")
+    git_dir = Path(git_dir_text)
+    if not git_dir.is_absolute():
+        git_dir = checkout / git_dir
+    if list(git_dir.glob("sharedindex.*")):
+        raise CheckError(
+            f"{checkout.name}: split indexes are not a self-contained snapshot"
+        )
     materialization = tempfile.TemporaryDirectory(
         prefix="augur-checkout-"
     )
@@ -719,6 +733,7 @@ def checkout_changes(
                 "--cached",
                 "--no-ext-diff",
                 "--no-textconv",
+                "--ignore-submodules=none",
                 "--name-only",
                 "-z",
                 expected_commit,
@@ -1277,6 +1292,23 @@ def verify_checkouts(
         if not COMMIT.fullmatch(head):
             raise CheckError(f"{row['id']}: invalid HEAD {head!r}")
         changes = checkout_changes(checkout, head)
+        confirmed_default_ref = run_git(
+            checkout,
+            "show-ref",
+            "--verify",
+            "--hash",
+            f"refs/remotes/origin/{row['default_branch']}",
+        )
+        confirmed_branch = run_git(checkout, "branch", "--show-current")
+        confirmed_head = run_git(checkout, "rev-parse", "HEAD")
+        if (
+            confirmed_default_ref != default_ref
+            or confirmed_branch != branch
+            or confirmed_head != head
+        ):
+            raise CheckError(
+                f"{row['id']}: checkout references changed during verification"
+            )
         if require_clean and changes:
             raise CheckError(f"{row['id']}: dirty checkout")
         if require_default_branch and branch != row["default_branch"]:
@@ -2956,6 +2988,9 @@ def verify_ticket(
             problems.append(
                 "initial ticket checkout HEAD differs from signed commit"
             )
+        initial_by_id = {
+            item["id"]: item for item in initial_checkouts
+        }
     except CheckError as error:
         return {
             "runnable": False,
@@ -3208,7 +3243,6 @@ def verify_ticket(
             )
         if any(not item["clean"] for item in final_checkouts):
             problems.append("final checkout snapshot is dirty")
-        initial_by_id = {item["id"]: item for item in initial_checkouts}
         final_by_id = {item["id"]: item for item in final_checkouts}
         if initial_by_id != final_by_id:
             problems.append("checkout snapshot changed during ticket verification")
@@ -3400,31 +3434,6 @@ def verify_ticket(
                     f"approval {approval_id} expired before return"
                 )
     try:
-        sealed_checkouts = verify_checkouts(
-            config,
-            workspace_root,
-            require_clean=True,
-            require_default_branch=True,
-        )
-        sealed_ticket_checkout = next(
-            row
-            for row in sealed_checkouts
-            if row["id"] == ticket["repository"]
-        )
-        if sealed_ticket_checkout["head"] != ticket["source_commit"]:
-            problems.append(
-                "sealed ticket checkout HEAD differs from signed commit"
-            )
-        sealed_by_id = {
-            item["id"]: item for item in sealed_checkouts
-        }
-        if sealed_by_id != initial_by_id:
-            problems.append(
-                "checkout changed before ticket verdict"
-            )
-    except CheckError as error:
-        problems.append(f"sealed checkout verification failed: {error}")
-    try:
         verify_record_snapshot(records)
     except CheckError as error:
         problems.append(str(error))
@@ -3478,6 +3487,39 @@ def verify_ticket(
             problems.append(str(error))
     if not (created <= post_io_as_of < expires):
         problems.append("ticket expired after the final state evaluation")
+    sealed_by_id: dict[str, dict[str, Any]] | None = None
+    for _ in range(2):
+        try:
+            sealed_checkouts = verify_checkouts(
+                config,
+                workspace_root,
+                require_clean=True,
+                require_default_branch=True,
+            )
+            sealed_ticket_checkout = next(
+                row
+                for row in sealed_checkouts
+                if row["id"] == ticket["repository"]
+            )
+            if sealed_ticket_checkout["head"] != ticket["source_commit"]:
+                problems.append(
+                    "sealed ticket checkout HEAD differs from signed commit"
+                )
+            current_by_id = {
+                item["id"]: item for item in sealed_checkouts
+            }
+            if current_by_id != initial_by_id:
+                problems.append(
+                    "checkout changed before ticket verdict"
+                )
+            if sealed_by_id is not None and current_by_id != sealed_by_id:
+                problems.append(
+                    "checkout generation changed while sealing ticket verdict"
+                )
+            sealed_by_id = current_by_id
+        except CheckError as error:
+            problems.append(f"sealed checkout verification failed: {error}")
+            break
     return {
         "runnable": not problems,
         "ticket_id": ticket["ticket_id"],
