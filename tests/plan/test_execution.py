@@ -2320,6 +2320,31 @@ class CheckExecutionTests(unittest.TestCase):
             any("expired" in problem for problem in result["problems"])
         )
 
+    def test_ticket_rejects_clock_rollback_between_attempts(self) -> None:
+        approval = self.fixture.owner_approval("O02", "WP-007")
+        ticket, _ = self.fixture.ticket(
+            "WP-007",
+            approval_ids=[json.loads(approval.read_text())["record_id"]],
+        )
+        result = self.verify_ticket(
+            ticket,
+            now_values=[
+                NOW,
+                NOW,
+                NOW + timedelta(seconds=1),
+                NOW + timedelta(seconds=60),
+                NOW + timedelta(seconds=2),
+            ],
+        )
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any(
+                "clock moved backwards" in problem
+                for problem in result["problems"]
+            ),
+            result["problems"],
+        )
+
     def test_ticket_rechecks_prerequisite_owner_approvals(self) -> None:
         approval = self.fixture.owner_approval("O02", "WP-007")
         ticket, _ = self.fixture.ticket(

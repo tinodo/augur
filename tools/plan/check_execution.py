@@ -3078,6 +3078,8 @@ def verify_ticket(
     except CheckError as error:
         problems.append(f"checkout snapshot changed during verification: {error}")
     final_as_of = utc_now()
+    if final_as_of < as_of:
+        problems.append("UTC clock moved backwards during verification")
     if not (created <= final_as_of < expires):
         problems.append("ticket expired or became invalid during verification")
     for approval_id in referenced & set(approvals):
@@ -3145,13 +3147,20 @@ def verify_ticket(
                 "owner allowed-signers file changed during verification"
             )
     except CheckError as error:
-        problems.append(f"owner allowed-signers file became invalid: {error}")
+        problems.append(str(error))
     return_states: dict[str, NodeState] | None = None
     return_as_of: datetime | None = None
     state_stable = False
     clock_boundaries = state_clock_boundaries(records)
+    last_clock = final_as_of
     for _ in range(3):
         evaluation_as_of = utc_now()
+        if evaluation_as_of < last_clock:
+            problems.append(
+                "UTC clock moved backwards during final state evaluation"
+            )
+            break
+        last_clock = evaluation_as_of
         try:
             candidate_states = evaluate_records(
                 config,
@@ -3165,15 +3174,24 @@ def verify_ticket(
             problems.append(f"return-time state verification failed: {error}")
             break
         confirmed_as_of = utc_now()
-        if (
-            not state_clock_crossed(
+        if confirmed_as_of < last_clock:
+            problems.append(
+                "UTC clock moved backwards during final state confirmation"
+            )
+            break
+        last_clock = confirmed_as_of
+        try:
+            crossed = state_clock_crossed(
                 clock_boundaries,
                 created,
                 expires,
                 evaluation_as_of,
                 confirmed_as_of,
             )
-        ):
+        except CheckError as error:
+            problems.append(str(error))
+            break
+        if not crossed:
             return_states = candidate_states
             return_as_of = confirmed_as_of
             state_stable = True
@@ -3226,8 +3244,9 @@ def verify_ticket(
             problems.append(
                 "owner allowed-signers file changed during verification"
             )
+        verify_record_snapshot(records)
     except CheckError as error:
-        problems.append(f"owner allowed-signers file became invalid: {error}")
+        problems.append(str(error))
     post_io_as_of = utc_now()
     if return_as_of is not None:
         try:
