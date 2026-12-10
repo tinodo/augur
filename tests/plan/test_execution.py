@@ -1006,6 +1006,23 @@ class CheckExecutionTests(unittest.TestCase):
         )
         self.assertEqual(environment["GIT_OPTIONAL_LOCKS"], "0")
 
+    def test_ordinary_git_rejects_policy_redirection(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"GIT_CONFIG": str(self.fixture.root / "redirected-config")},
+            clear=False,
+        ):
+            with self.assertRaisesRegex(
+                checker.CheckError, "GIT_CONFIG"
+            ):
+                checker.run_git_ordinary_bytes(
+                    self.fixture.paths["autopilot"],
+                    "config",
+                    "--get",
+                    "core.autocrlf",
+                    check=False,
+                )
+
     def test_checkout_registration_rejects_dirty_work_and_wrong_repo(self) -> None:
         owner = "ti" + "nodo"
         for row in self.fixture.config.checkouts["checkouts"]:
@@ -1036,6 +1053,22 @@ class CheckExecutionTests(unittest.TestCase):
                 self.fixture.config,
                 self.fixture.workspace,
                 expected_owner=owner,
+                require_clean=True,
+            )
+
+    def test_checkout_compares_index_entries_to_pinned_tree(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        selected = self.fixture.selected_paths[
+            ("WP-001", "autopilot")
+        ][0]
+        (checkout / selected).write_text(
+            "staged but not committed\n", encoding="utf-8"
+        )
+        git(checkout, "add", "--", selected)
+        with self.assertRaisesRegex(checker.CheckError, "dirty checkout"):
+            checker.verify_checkouts(
+                self.fixture.config,
+                self.fixture.workspace,
                 require_clean=True,
             )
 
@@ -1235,6 +1268,34 @@ class CheckExecutionTests(unittest.TestCase):
         self.assertNotEqual(materialization_checkout, checkout.resolve())
         self.assertIn(b".gitattributes", changes)
 
+    def test_checkout_rejects_escaping_index_path_before_snapshot(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        selected = self.fixture.selected_paths[
+            ("WP-001", "autopilot")
+        ][0]
+        object_id = git(checkout, "rev-parse", f"HEAD:{selected}")
+        original_run_git = checker.run_git_bytes
+
+        def inject_escaping_stage(
+            current: Path, *arguments: str, **kwargs: Any
+        ) -> bytes:
+            if arguments[:2] == ("ls-files", "--stage"):
+                return (
+                    f"100644 {object_id} 0\t../outside.gitattributes\0"
+                ).encode("ascii")
+            return original_run_git(current, *arguments, **kwargs)
+
+        with patch.object(
+            checker,
+            "run_git_bytes",
+            side_effect=inject_escaping_stage,
+        ):
+            with self.assertRaisesRegex(
+                checker.CheckError,
+                "path must be relative and contained",
+            ):
+                checker.checkout_changes(checkout)
+
     def test_checkout_cached_diff_does_not_ignore_staged_submodule(self) -> None:
         submodule_source = self.fixture.root / "submodule-source"
         submodule_source.mkdir()
@@ -1326,6 +1387,28 @@ class CheckExecutionTests(unittest.TestCase):
         git(checked_submodule, "checkout", second_commit)
         git(checkout, "add", "--", submodule_path)
 
+        with self.assertRaisesRegex(checker.CheckError, "dirty checkout"):
+            checker.verify_checkouts(
+                self.fixture.config,
+                self.fixture.workspace,
+                require_clean=True,
+            )
+
+    def test_checkout_rejects_gitlink_without_submodule_root(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        submodule_path = "private-gitlink-fixture"
+        git(
+            checkout,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            f"160000,{git(checkout, 'rev-parse', 'HEAD')},{submodule_path}",
+        )
+        git(checkout, "commit", "-m", "add fixture gitlink")
+        git(checkout, "update-ref", "refs/remotes/origin/main", "HEAD")
+        nested = checkout / submodule_path
+        nested.mkdir()
+        (nested / "tracked.txt").write_text("orphan\n", encoding="utf-8")
         with self.assertRaisesRegex(checker.CheckError, "dirty checkout"):
             checker.verify_checkouts(
                 self.fixture.config,
@@ -1759,6 +1842,69 @@ class CheckExecutionTests(unittest.TestCase):
                 self.fixture.packages["WP-001"],
                 checkout,
             )
+
+    def test_artifact_ancestry_uses_raw_commit_parents(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        artifact, digest = self.fixture.artifact("WP-001", "autopilot")
+        tree = git(checkout, "rev-parse", f"{artifact['commit']}^{{tree}}")
+        created = subprocess.run(
+            ["git", "commit-tree", tree],
+            cwd=checkout,
+            input=b"orphan fixture commit\n",
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(
+            created.returncode,
+            0,
+            created.stderr.decode("utf-8", errors="replace"),
+        )
+        orphan = created.stdout.decode("ascii").strip()
+        value = copy.deepcopy(artifact)
+        value["record_id"] = "artifact-grafted-ancestry"
+        value["commit"] = orphan
+        value["base_commit"] = None
+        trusted_tip = git(checkout, "rev-parse", "HEAD")
+        git_dir = Path(git(checkout, "rev-parse", "--git-dir"))
+        if not git_dir.is_absolute():
+            git_dir = checkout / git_dir
+        grafts = git_dir / "info" / "grafts"
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        original_graph_check = checker.verify_full_git_graph
+        injected = False
+
+        def inject_graft_after_precheck(
+            current: Path, label: str
+        ) -> None:
+            nonlocal injected
+            original_graph_check(current, label)
+            if not injected:
+                injected = True
+                grafts.write_text(
+                    f"{trusted_tip} {orphan}\n", encoding="ascii"
+                )
+
+        with patch.object(
+            checker,
+            "verify_full_git_graph",
+            side_effect=inject_graft_after_precheck,
+        ):
+            with self.assertRaisesRegex(
+                checker.CheckError,
+                "not reachable from the trusted tip",
+            ):
+                checker.verify_artifact_manifest(
+                    checker.Record(
+                        self.fixture.root / "grafted-artifact.json",
+                        canonical_digest(value),
+                        value,
+                    ),
+                    self.fixture.packages["WP-001"],
+                    checkout,
+                    trusted_tip=trusted_tip,
+                )
+        self.assertTrue(injected)
+        self.assertEqual(digest, canonical_digest(artifact))
 
     def test_submodule_change_cannot_be_hidden_by_ignore_setting(self) -> None:
         checkout = self.fixture.paths["autopilot"]
@@ -2972,6 +3118,82 @@ class CheckExecutionTests(unittest.TestCase):
             result["problems"],
         )
 
+    def test_ticket_rechecks_worktree_after_final_private_read(self) -> None:
+        approval = self.fixture.owner_approval("O02", "WP-007")
+        approval_id = json.loads(approval.read_text())["record_id"]
+        ticket, _ = self.fixture.ticket(
+            "WP-007", approval_ids=[approval_id]
+        )
+        records = self.fixture.records()
+        verified = self.fixture.verified_approval_ids(records)
+        allowed_signers = self.fixture.root / "allowed-signers"
+        allowed_signers.write_bytes(b"fixture allowed signers\n")
+        checkout = self.fixture.paths["autopilot"]
+        selected = self.fixture.selected_paths[
+            ("WP-001", "autopilot")
+        ][0]
+        original_snapshot = checker.verify_record_snapshot
+        calls = 0
+
+        def dirty_worktree_after_last_private_read(
+            record_set: checker.RecordSet,
+        ) -> None:
+            nonlocal calls
+            original_snapshot(record_set)
+            calls += 1
+            if calls == 5:
+                (checkout / selected).write_text(
+                    "changed during private sealing\n",
+                    encoding="utf-8",
+                )
+
+        states = {
+            ident: checker.NodeState("passed", [])
+            for ident in checker.catalog_nodes(self.fixture.config)
+        }
+        with (
+            patch.object(checker, "utc_now", return_value=NOW),
+            patch.object(checker, "monotonic_now", return_value=0.0),
+            patch.object(
+                checker,
+                "evaluate_records",
+                return_value=states,
+            ),
+            patch.object(
+                checker,
+                "verify_approval_signatures",
+                return_value=(verified, {}),
+            ),
+            patch.object(
+                checker,
+                "verify_gate_scope",
+                return_value=[],
+            ),
+            patch.object(
+                checker,
+                "verify_record_snapshot",
+                side_effect=dirty_worktree_after_last_private_read,
+            ),
+        ):
+            result = checker.verify_ticket(
+                self.fixture.config,
+                ticket,
+                records,
+                self.fixture.workspace,
+                allowed_signers,
+                "owner",
+                "augur-execution-approval",
+            )
+        self.assertEqual(calls, 5)
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any(
+                "sealed checkout verification failed" in problem
+                for problem in result["problems"]
+            ),
+            result["problems"],
+        )
+
     def test_ticket_rechecks_signers_after_checkout_sealing(self) -> None:
         approval = self.fixture.owner_approval("O02", "WP-007")
         approval_id = json.loads(approval.read_text())["record_id"]
@@ -3489,6 +3711,34 @@ class CheckExecutionTests(unittest.TestCase):
             checker.load_json(path)
         with self.assertRaises(checker.CheckError):
             checker.canonical_bytes({"value": float("inf")})
+
+    def test_record_snapshot_reenumerates_after_an_initial_scan(self) -> None:
+        records = self.fixture.records()
+        original_scan = checker.scan_record_files
+        calls = 0
+
+        def add_after_first_scan(
+            records_root: Path,
+        ) -> tuple[list[tuple[Path, bytes]], str, dict[str, bytes]]:
+            nonlocal calls
+            result = original_scan(records_root)
+            calls += 1
+            if calls == 1:
+                (records_root / "late-record.json").write_text(
+                    '{"late":true}\n', encoding="utf-8"
+                )
+            return result
+
+        with patch.object(
+            checker,
+            "scan_record_files",
+            side_effect=add_after_first_scan,
+        ):
+            with self.assertRaisesRegex(
+                checker.CheckError, "Private records changed"
+            ):
+                checker.verify_record_snapshot(records)
+        self.assertEqual(calls, 2)
 
     def test_records_walk_error_is_not_silently_ignored(self) -> None:
         with patch.object(
