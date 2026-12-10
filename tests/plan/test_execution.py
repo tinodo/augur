@@ -952,6 +952,55 @@ class CheckExecutionTests(unittest.TestCase):
             )
         self.assertNotIn(secret, str(captured.exception))
 
+    def test_raw_commit_parents_reject_nonstructural_parent_headers(self) -> None:
+        raw = (
+            b"tree " + b"2" * 40 + b"\n"
+            b"author Fixture <fixture" + bytes([64])
+            + b"example.invalid> 0 +0000\n"
+            b"committer Fixture <fixture" + bytes([64])
+            + b"example.invalid> 0 +0000\n"
+            b"parent " + b"1" * 40 + b"\n\n"
+            b"fixture commit\n"
+        )
+        with (
+            patch.object(
+                checker, "run_git_bytes", return_value=raw
+            ),
+            self.assertRaisesRegex(
+                checker.CheckError,
+                "outside the structural parent block",
+            ),
+        ):
+            checker.raw_commit_parents(
+                self.fixture.paths["autopilot"], "3" * 40
+            )
+
+    @unittest.skipUnless(os.name == "nt", "Windows junction regression")
+    def test_link_detection_does_not_require_path_is_junction(self) -> None:
+        target = self.fixture.root / "junction-target"
+        target.mkdir()
+        junction = self.fixture.root / "junction"
+        completed = subprocess.run(
+            [
+                "cmd.exe",
+                "/d",
+                "/c",
+                "mklink",
+                "/J",
+                str(junction),
+                str(target),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            completed.stderr.decode("utf-8", errors="replace"),
+        )
+        with patch.object(Path, "is_junction", return_value=False):
+            self.assertTrue(checker.is_link(junction))
+
     def test_policy_files_are_parsed_from_the_hashed_bytes(self) -> None:
         with patch.object(
             checker, "load_json", wraps=checker.load_json
@@ -3107,7 +3156,7 @@ class CheckExecutionTests(unittest.TestCase):
                 "owner",
                 "augur-execution-approval",
             )
-        self.assertEqual(calls, 4)
+        self.assertEqual(calls, 5)
         self.assertFalse(result["runnable"])
         self.assertTrue(
             any(
@@ -3184,11 +3233,92 @@ class CheckExecutionTests(unittest.TestCase):
                 "owner",
                 "augur-execution-approval",
             )
-        self.assertEqual(calls, 5)
+        self.assertEqual(calls, 6)
         self.assertFalse(result["runnable"])
         self.assertTrue(
             any(
                 "sealed checkout verification failed" in problem
+                for problem in result["problems"]
+            ),
+            result["problems"],
+        )
+
+    def test_ticket_rechecks_records_after_final_checkout_scan(self) -> None:
+        approval_path = self.fixture.owner_approval("O02", "WP-007")
+        approval_id = json.loads(approval_path.read_text())["record_id"]
+        ticket, _ = self.fixture.ticket(
+            "WP-007", approval_ids=[approval_id]
+        )
+        records = self.fixture.records()
+        verified = self.fixture.verified_approval_ids(records)
+        allowed_signers = self.fixture.root / "allowed-signers"
+        allowed_signers.write_bytes(b"fixture allowed signers\n")
+        original_verify = checker.verify_checkouts
+        calls = 0
+
+        def add_denial_after_final_checkout(
+            *args: Any, **kwargs: Any
+        ) -> Any:
+            nonlocal calls
+            result = original_verify(*args, **kwargs)
+            calls += 1
+            if calls == 5:
+                denial = json.loads(
+                    approval_path.read_text(encoding="utf-8")
+                )
+                denial["record_id"] = "late-final-denial"
+                denial["supersedes"] = approval_id
+                denial["decision"] = "denied"
+                (
+                    self.fixture.records_root
+                    / "late-final-denial.json"
+                ).write_text(
+                    json.dumps(denial), encoding="utf-8"
+                )
+            return result
+
+        states = {
+            ident: checker.NodeState("passed", [])
+            for ident in checker.catalog_nodes(self.fixture.config)
+        }
+        with (
+            patch.object(checker, "utc_now", return_value=NOW),
+            patch.object(checker, "monotonic_now", return_value=0.0),
+            patch.object(
+                checker,
+                "evaluate_records",
+                return_value=states,
+            ),
+            patch.object(
+                checker,
+                "verify_approval_signatures",
+                return_value=(verified, {}),
+            ),
+            patch.object(
+                checker,
+                "verify_gate_scope",
+                return_value=[],
+            ),
+            patch.object(
+                checker,
+                "verify_checkouts",
+                side_effect=add_denial_after_final_checkout,
+            ),
+        ):
+            result = checker.verify_ticket(
+                self.fixture.config,
+                ticket,
+                records,
+                self.fixture.workspace,
+                allowed_signers,
+                "owner",
+                "augur-execution-approval",
+            )
+        self.assertEqual(calls, 5)
+        self.assertFalse(result["runnable"])
+        self.assertTrue(
+            any(
+                "records changed" in problem
                 for problem in result["problems"]
             ),
             result["problems"],

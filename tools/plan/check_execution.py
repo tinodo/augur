@@ -150,8 +150,20 @@ def contained_path(base: Path, relative: Path, label: str) -> Path:
 
 
 def is_link(path: Path) -> bool:
-    return path.is_symlink() or bool(
-        getattr(path, "is_junction", lambda: False)()
+    if path.is_symlink():
+        return True
+    native_detector = getattr(path, "is_junction", None)
+    if native_detector is not None and native_detector():
+        return True
+    if os.name != "nt":
+        return False
+    try:
+        attributes = os.lstat(path).st_file_attributes
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return bool(
+        attributes
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     )
 
 
@@ -526,15 +538,31 @@ def verify_full_git_graph(checkout: Path, label: str) -> None:
 
 def raw_commit_parents(checkout: Path, commit: str) -> list[str]:
     raw = run_git_bytes(checkout, "cat-file", "commit", commit)
-    headers = raw.partition(b"\n\n")[0].splitlines()
+    headers, separator, _ = raw.partition(b"\n\n")
+    if not separator or b"\r" in headers:
+        raise CheckError(f"commit {commit}: malformed commit headers")
+    lines = headers.split(b"\n")
+    if not lines or not lines[0].startswith(b"tree "):
+        raise CheckError(f"commit {commit}: malformed tree header")
+    if not COMMIT.fullmatch(lines[0][5:].decode("ascii", errors="ignore")):
+        raise CheckError(f"commit {commit}: malformed tree object")
     parents = []
-    for line in headers:
+    index = 1
+    while index < len(lines) and lines[index].startswith(b"parent "):
+        line = lines[index]
         if not line.startswith(b"parent "):
-            continue
+            break
         parent = line[7:].decode("ascii")
         if not COMMIT.fullmatch(parent):
             raise CheckError(f"commit {commit}: malformed parent object")
         parents.append(parent)
+        index += 1
+    for line in lines[index:]:
+        if line.startswith(b"parent "):
+            raise CheckError(
+                f"commit {commit}: parent header is outside the "
+                "structural parent block"
+            )
     return parents
 
 
@@ -3825,6 +3853,9 @@ def verify_ticket(
         "owner allowed-signers file changed after checkout sealing"
     )
     seal_checkout_generation()
+    recheck_final_private_generation(
+        "owner allowed-signers file changed after final checkout sealing"
+    )
     post_io_as_of = utc_now()
     post_io_monotonic = monotonic_now()
     try:
