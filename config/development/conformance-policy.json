@@ -141,7 +141,6 @@
         "ServiceBusQueue",
         "ServiceBusTopic",
         "EventHub",
-        "AzureFunction",
         "WebHook"
       ]
     },
@@ -157,7 +156,6 @@
         "ServiceBusQueue",
         "ServiceBusTopic",
         "EventHub",
-        "AzureFunction",
         "WebHook"
       ]
     },

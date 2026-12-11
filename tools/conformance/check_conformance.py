@@ -1436,7 +1436,10 @@ def check_event_delivery_identity(
             dead_rule = dict(rule)
             dead_rule["delivery_endpoint_types"] = ["StorageBlob"]
             managed_dead = dict(dead_delivery)
-            if "destination" in managed_dead:
+            if any(
+                str(key).casefold() == "destination"
+                for key in managed_dead
+            ):
                 findings.append(
                     Finding(
                         "event_delivery",
@@ -1446,9 +1449,10 @@ def check_event_delivery_identity(
                         "deadLetterDestination",
                     )
                 )
-            managed_dead["destination"] = managed_dead.get(
-                "deadLetterDestination"
+            _, managed_destination = property_at_path(
+                managed_dead, ("deadLetterDestination",)
             )
+            managed_dead["destination"] = managed_destination
             dead_raw = {
                 **raw,
                 "properties": {
@@ -1477,7 +1481,9 @@ def check_event_delivery_identity(
                             dead_properties.get("blobContainerName"),
                             str,
                         )
-                        or not dead_properties["blobContainerName"]
+                        or not valid_blob_container_name(
+                            dead_properties["blobContainerName"]
+                        )
                     )
                 ):
                     findings.append(
@@ -2556,8 +2562,11 @@ def check_resources(
                     if (
                         deployment_auth.get("type")
                         != "SystemAssignedIdentity"
-                        or "userAssignedIdentityResourceId"
-                        in deployment_auth
+                        or any(
+                            str(key).casefold()
+                            == "userassignedidentityresourceid"
+                            for key in deployment_auth
+                        )
                     ):
                         findings.append(
                             Finding(

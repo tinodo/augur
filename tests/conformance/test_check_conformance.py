@@ -574,6 +574,16 @@ class ConformanceTests(unittest.TestCase):
             "destination": dead_delivery["deadLetterDestination"],
         }
         self.assert_fails(decoy_dead, "event_delivery")
+        case_variant_dead = copy.deepcopy(decoy_dead)
+        case_managed_dead = case_variant_dead["resources"][-1][
+            "properties"
+        ]["deadLetterWithResourceIdentity"]
+        case_managed_dead["Destination"] = case_managed_dead.pop(
+            "destination"
+        )
+        self.assert_fails(
+            case_variant_dead, "event_delivery"
+        )
         direct_dead = copy.deepcopy(inventory)
         direct_dead["resources"][-1]["properties"][
             "deadLetterDestination"
@@ -638,6 +648,24 @@ class ConformanceTests(unittest.TestCase):
         )
         self.assert_fails(
             wrong_destination_type, "event_delivery_destination"
+        )
+        key_function_destination = copy.deepcopy(inventory)
+        key_function_destination["resources"][-1]["properties"][
+            "deliveryWithResourceIdentity"
+        ]["destination"] = {
+            "endpointType": "AzureFunction",
+            "properties": {
+                "resourceId": (
+                    f"/subscriptions/{subscription_id}/"
+                    "resourceGroups/fixture/providers/"
+                    "Microsoft.Web/sites/augur-brain/"
+                    "functions/handler"
+                )
+            },
+        }
+        self.assert_fails(
+            key_function_destination,
+            "event_delivery_destination",
         )
         unattached_identity = copy.deepcopy(inventory)
         unattached_identity["resources"][
@@ -1340,6 +1368,13 @@ class ConformanceTests(unittest.TestCase):
         ]
         system_deployment["type"] = "SystemAssignedIdentity"
         system_deployment.pop("userAssignedIdentityResourceId")
+        system_deployment["UserAssignedIdentityResourceId"] = (
+            "identity-other"
+        )
+        self.assert_fails(
+            system_telemetry, "deployment_storage"
+        )
+        system_deployment.pop("UserAssignedIdentityResourceId")
         self.assertEqual(self.findings(system_telemetry), [])
         empty_client = copy.deepcopy(aad_telemetry)
         app_setting(
