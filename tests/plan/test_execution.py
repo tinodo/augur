@@ -2985,6 +2985,65 @@ class CheckExecutionTests(unittest.TestCase):
         )
         self.assertNotIn("WP-007", ready)
 
+    def test_ready_ticketed_package_requires_clean_workspace(self) -> None:
+        self.fixture.pass_g1()
+        approval_path = self.fixture.owner_approval(
+            "O02", "WP-007", repository="autopilot"
+        )
+        approval = json.loads(
+            approval_path.read_text(encoding="utf-8")
+        )
+        commit = approval["operation_binding"]["source_commit"]
+        checkout_snapshot = [
+            {
+                "id": "feed",
+                "clean": False,
+                "current_branch": "main",
+                "default_branch": "main",
+                "head": "a" * 40,
+                "default_ref": "a" * 40,
+            },
+            {
+                "id": "autopilot",
+                "clean": True,
+                "current_branch": "main",
+                "default_branch": "main",
+                "head": commit,
+                "default_ref": commit,
+            },
+        ]
+        records = self.fixture.records()
+        states = {
+            ident: checker.NodeState("passed", [])
+            for ident in checker.catalog_nodes(self.fixture.config)
+        }
+        states["WP-007"] = checker.NodeState(
+            "not_started", ["ready for scoped approval"]
+        )
+        self.assertNotIn(
+            "WP-007",
+            checker.ready_packages(
+                self.fixture.config,
+                records,
+                states,
+                NOW,
+                self.fixture.verified_approval_ids(records),
+                checkout_snapshot,
+            ),
+        )
+        checkout_snapshot[0]["clean"] = True
+        self.assertIn(
+            "WP-007",
+            checker.ready_packages(
+                self.fixture.config,
+                records,
+                states,
+                NOW,
+                self.fixture.verified_approval_ids(records),
+                checkout_snapshot,
+            ),
+        )
+
     def test_ownerless_ready_package_needs_admitted_operation_approvals(
         self,
     ) -> None:

@@ -3387,6 +3387,9 @@ def ready_packages(
         if checkout_snapshot is not None
         else None
     )
+    registered_checkout_ids = {
+        row["id"] for row in config.checkouts["checkouts"]
+    }
     ready = []
     for package in config.catalog["packages"]:
         ident = package["id"]
@@ -3398,6 +3401,21 @@ def ready_packages(
         }:
             continue
         if any(states[name].status != "passed" for name in package["requires"]):
+            continue
+        if (
+            checkouts_by_id is not None
+            and package["mode"] in ACTION_FOR_MODE
+            and (
+                set(checkouts_by_id) != registered_checkout_ids
+                or any(
+                    row["clean"] is not True
+                    or row["current_branch"]
+                    != row["default_branch"]
+                    or row["head"] != row["default_ref"]
+                    for row in checkouts_by_id.values()
+                )
+            )
+        ):
             continue
         expected_repositories = (
             ["feed", "autopilot"]
