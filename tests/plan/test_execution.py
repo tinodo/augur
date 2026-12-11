@@ -1115,6 +1115,31 @@ class CheckExecutionTests(unittest.TestCase):
             checker.ordinary_materialization_config(checkout),
         )
 
+    def test_materialization_uses_winning_autocrlf_value(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        git(
+            checkout,
+            "config",
+            "--add",
+            "core.autocrlf",
+            "input",
+        )
+        git(
+            checkout,
+            "config",
+            "--add",
+            "core.autocrlf",
+            "yes",
+        )
+        self.assertEqual(
+            git(checkout, "config", "--get", "core.autocrlf"),
+            "yes",
+        )
+        self.assertIn(
+            "core.autocrlf=true",
+            checker.ordinary_materialization_config(checkout),
+        )
+
     def test_checkout_registration_rejects_dirty_work_and_wrong_repo(self) -> None:
         owner = "ti" + "nodo"
         for row in self.fixture.config.checkouts["checkouts"]:

@@ -774,19 +774,23 @@ def ordinary_materialization_config(checkout: Path) -> list[str]:
         if configured.casefold() == "input":
             value = "input"
         else:
-            normalized = run_git_ordinary_bytes(
-                checkout,
-                "config",
-                "--bool",
-                "--get",
-                "core.autocrlf",
-                check=False,
-            ).strip()
-            if normalized not in {b"true", b"false"}:
+            normalized_values = {
+                "": "true",
+                "1": "true",
+                "yes": "true",
+                "on": "true",
+                "true": "true",
+                "0": "false",
+                "no": "false",
+                "off": "false",
+                "false": "false",
+            }
+            try:
+                value = normalized_values[configured.casefold()]
+            except KeyError as error:
                 raise CheckError(
                     f"{checkout.name}: ordinary core.autocrlf is unsupported"
-                )
-            value = normalized.decode("ascii")
+                ) from error
     else:
         value = "false"
     configuration = ["-c", f"core.autocrlf={value}"]
