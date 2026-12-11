@@ -1,0 +1,1093 @@
+{
+  "schema_version": 1,
+  "plan_version": "1.4",
+  "plan_sha256": "d802d05000a5553127937e4c84d1f88284a68a4b9dcaa3a1d716f6508a0b61fa",
+  "work_packages_sha256": "bbe699b933f93f5efeee7c8625388df0dec59cda118c2b3a18381166a8e7954c",
+  "packages": [
+    {
+      "id": "WP-012",
+      "title": "Create the two public repositories and apply the owner's guard baseline",
+      "repository": "both",
+      "mode": "repository",
+      "requires": [
+        "G0"
+      ],
+      "owner_needs": [],
+      "azure_changes": false,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "LICENSE",
+        "README.md",
+        "SECURITY.md",
+        "AGENTS.md",
+        ".gitignore",
+        ".gitattributes",
+        "tools/github",
+        "docs/proof-summary"
+      ],
+      "expected_test_ids": [
+        "WP-012.T01",
+        "WP-012.T02",
+        "WP-012.T03",
+        "WP-012.T04",
+        "WP-012.T05"
+      ]
+    },
+    {
+      "id": "WP-001",
+      "title": "Adopt approved workspaces, pinned sources and execution records",
+      "repository": "autopilot",
+      "mode": "offline",
+      "requires": [
+        "G0",
+        "WP-012"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "docs/plan",
+        "config/execution",
+        "tools/plan",
+        "tests/plan"
+      ],
+      "expected_test_ids": [
+        "WP-001.T01",
+        "WP-001.T02"
+      ]
+    },
+    {
+      "id": "WP-002",
+      "title": "Threat model and mechanical development conformance",
+      "repository": "autopilot",
+      "mode": "offline",
+      "requires": [
+        "WP-001"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "docs/threat-model",
+        "tools/conformance",
+        "config/development",
+        "tests/conformance"
+      ],
+      "expected_test_ids": [
+        "WP-002.T01",
+        "WP-002.T02",
+        "WP-002.T03"
+      ]
+    },
+    {
+      "id": "WP-003",
+      "title": "Publish feed v2 and registry contract",
+      "repository": "feed",
+      "mode": "offline",
+      "requires": [
+        "WP-001"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "contracts/feed",
+        "registry/schema",
+        "tools/contract",
+        "tests/contract",
+        "docs/contracts"
+      ],
+      "expected_test_ids": [
+        "WP-003.T01",
+        "WP-003.T02"
+      ]
+    },
+    {
+      "id": "WP-004",
+      "title": "Define typed autopilot boundaries and generic primitives",
+      "repository": "autopilot",
+      "mode": "offline",
+      "requires": [
+        "WP-001",
+        "WP-003"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "contracts",
+        "src/Core",
+        "config/schemas",
+        "tools/contract",
+        "tests/contract"
+      ],
+      "expected_test_ids": [
+        "WP-004.T01",
+        "WP-004.T02"
+      ]
+    },
+    {
+      "id": "WP-005",
+      "title": "Scaffold the Herald build and protected release workflows",
+      "repository": "feed",
+      "mode": "offline",
+      "requires": [
+        "WP-002",
+        "WP-003"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "src/FeedController",
+        "src/Sanitizer",
+        "src/Archive",
+        ".github/workflows",
+        "iac/proof",
+        "tools/ci",
+        "tests/build",
+        "global.json",
+        "Directory.Build.props",
+        "Directory.Packages.props",
+        "packages.lock.json",
+        "*.sln",
+        "*.slnx"
+      ],
+      "expected_test_ids": [
+        "WP-005.T01",
+        "WP-005.T02"
+      ]
+    },
+    {
+      "id": "WP-006",
+      "title": "Scaffold the Augur build and protected release workflows",
+      "repository": "autopilot",
+      "mode": "offline",
+      "requires": [
+        "WP-002",
+        "WP-004"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "src/Brain",
+        "src/Hands",
+        "src/ScopeController",
+        "src/Librarian",
+        "src/Registrar",
+        ".github/workflows",
+        "iac/proof",
+        "tools/ci",
+        "tests/build",
+        "global.json",
+        "Directory.Build.props",
+        "Directory.Packages.props",
+        "packages.lock.json",
+        "*.sln",
+        "*.slnx"
+      ],
+      "expected_test_ids": [
+        "WP-006.T01",
+        "WP-006.T02",
+        "WP-006.T03"
+      ]
+    },
+    {
+      "id": "WP-008",
+      "title": "Add the guard files, hygiene scanner and settings verifier to both repositories",
+      "repository": "both",
+      "mode": "repository",
+      "requires": [
+        "WP-005",
+        "WP-006",
+        "WP-012"
+      ],
+      "owner_needs": [],
+      "azure_changes": false,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        ".github/CODEOWNERS",
+        ".github/dependabot.yml",
+        ".github/ISSUE_TEMPLATE",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        "tools/hygiene",
+        "tools/github",
+        "docs/security",
+        "CONTRIBUTING.md",
+        "tests/hygiene",
+        "tests/workflows",
+        "tests/github"
+      ],
+      "expected_test_ids": [
+        "WP-008.T01",
+        "WP-008.T02",
+        "WP-008.T03",
+        "WP-008.T04",
+        "WP-008.T05"
+      ]
+    },
+    {
+      "id": "WP-009",
+      "title": "Prove the public guard model on the live repositories with one account",
+      "repository": "both",
+      "mode": "repository",
+      "requires": [
+        "WP-008",
+        "WP-012"
+      ],
+      "owner_needs": [],
+      "azure_changes": false,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "tests/guard-proof",
+        "docs/proof-summary"
+      ],
+      "expected_test_ids": [
+        "WP-009.T01",
+        "WP-009.T02",
+        "WP-009.T03",
+        "WP-009.T04"
+      ]
+    },
+    {
+      "id": "WP-013",
+      "title": "Build the public documentation site for both products",
+      "repository": "both",
+      "mode": "offline",
+      "requires": [
+        "WP-005",
+        "WP-006",
+        "WP-008"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "docs/site",
+        "tools/docs",
+        ".config/dotnet-tools.json",
+        ".github/workflows/docs.yml",
+        "tests/docs"
+      ],
+      "expected_test_ids": [
+        "WP-013.T01",
+        "WP-013.T02",
+        "WP-013.T03",
+        "WP-013.T04"
+      ]
+    },
+    {
+      "id": "WP-007",
+      "title": "Preflight actual target and cost without changing anything",
+      "repository": "autopilot",
+      "mode": "read_only",
+      "requires": [
+        "G1"
+      ],
+      "owner_needs": [
+        "O02"
+      ],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "tools/verify-environment",
+        "config/rate-cards",
+        "docs/preflight-templates",
+        "tests/preflight"
+      ],
+      "expected_test_ids": [
+        "WP-007.T01",
+        "WP-007.T02"
+      ]
+    },
+    {
+      "id": "WP-010",
+      "title": "Prove keyless Flex deployment from both GitHub workflows",
+      "repository": "both",
+      "mode": "live",
+      "requires": [
+        "G2",
+        "WP-005",
+        "WP-006"
+      ],
+      "owner_needs": [
+        "O03",
+        "O04",
+        "O12"
+      ],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "iac/proof/flex",
+        ".github/workflows",
+        "tools/proof/flex",
+        "tests/proof/flex",
+        "docs/proof-summary"
+      ],
+      "expected_test_ids": [
+        "WP-010.T01",
+        "WP-010.T02",
+        "WP-010.T03",
+        "WP-010.T04"
+      ]
+    },
+    {
+      "id": "WP-011",
+      "title": "Prove the authorized Event Grid Basic transport",
+      "repository": "feed",
+      "mode": "live",
+      "requires": [
+        "G2",
+        "WP-003",
+        "WP-005"
+      ],
+      "owner_needs": [
+        "O04",
+        "O12"
+      ],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "iac/proof/feed",
+        ".github/workflows",
+        "tools/proof/feed",
+        "tests/proof/feed",
+        "docs/proof-summary"
+      ],
+      "expected_test_ids": [
+        "WP-011.T01",
+        "WP-011.T02",
+        "WP-011.T03"
+      ]
+    },
+    {
+      "id": "WP-020",
+      "title": "Build the zero-fixed-infrastructure collector templates",
+      "repository": "feed",
+      "mode": "offline",
+      "requires": [
+        "G1",
+        "WP-005"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "iac/feed",
+        "config/feed",
+        ".github/workflows",
+        "tests/iac",
+        "docs/runbooks"
+      ],
+      "expected_test_ids": [
+        "WP-020.T01"
+      ]
+    },
+    {
+      "id": "WP-021",
+      "title": "Reconcile admitted feed connections and send grants",
+      "repository": "feed",
+      "mode": "offline",
+      "requires": [
+        "WP-020",
+        "WP-003"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "src/FeedController",
+        "config/enrollment",
+        "tests/enrollment",
+        "docs/runbooks"
+      ],
+      "expected_test_ids": [
+        "WP-021.T01",
+        "WP-021.T02"
+      ]
+    },
+    {
+      "id": "WP-022",
+      "title": "Sanitize raw ingress and publish two v2 event shapes",
+      "repository": "feed",
+      "mode": "offline",
+      "requires": [
+        "WP-003",
+        "WP-020",
+        "WP-021"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "src/Sanitizer",
+        "config/sanitizer",
+        "tests/sanitizer",
+        "docs/runbooks"
+      ],
+      "expected_test_ids": [
+        "WP-022.T01",
+        "WP-022.T02"
+      ]
+    },
+    {
+      "id": "WP-023",
+      "title": "Isolate subscriber delivery and authorized sanitized replay",
+      "repository": "feed",
+      "mode": "offline",
+      "requires": [
+        "WP-003",
+        "WP-020",
+        "WP-022"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "registry",
+        "src/Archive",
+        "iac/subscribers",
+        ".github/workflows",
+        "tests/replay",
+        "docs/runbooks"
+      ],
+      "expected_test_ids": [
+        "WP-023.T01",
+        "WP-023.T02"
+      ]
+    },
+    {
+      "id": "WP-024",
+      "title": "Run a bounded independent live collector trial",
+      "repository": "feed",
+      "mode": "live",
+      "requires": [
+        "G3",
+        "WP-020",
+        "WP-021",
+        "WP-022",
+        "WP-023"
+      ],
+      "owner_needs": [
+        "O04",
+        "O05",
+        "O06"
+      ],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        ".github/workflows",
+        "tests/integration/feed",
+        "tools/measurement",
+        "docs/proof-summary",
+        "docs/runbooks"
+      ],
+      "expected_test_ids": [
+        "WP-024.T01",
+        "WP-024.T02"
+      ]
+    },
+    {
+      "id": "WP-030",
+      "title": "Build autopilot templates and separate data-write boundaries",
+      "repository": "autopilot",
+      "mode": "offline",
+      "requires": [
+        "G1",
+        "WP-006"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "iac/autopilot",
+        "iac/knowledge",
+        "config/autopilot",
+        ".github/workflows",
+        "tests/iac",
+        "docs/runbooks"
+      ],
+      "expected_test_ids": [
+        "WP-030.T01",
+        "WP-030.T02"
+      ]
+    },
+    {
+      "id": "WP-031",
+      "title": "Resolve Policy intent, exact role projection and one rules group",
+      "repository": "autopilot",
+      "mode": "offline",
+      "requires": [
+        "WP-004",
+        "WP-030"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "src/ScopeController",
+        "iac/scoped-roles",
+        "policy",
+        "config/scope",
+        "tests/scope",
+        "docs/runbooks"
+      ],
+      "expected_test_ids": [
+        "WP-031.T01",
+        "WP-031.T02"
+      ]
+    },
+    {
+      "id": "WP-032",
+      "title": "Bind operator approvals and safety switches without runtime self-approval",
+      "repository": "autopilot",
+      "mode": "offline",
+      "requires": [
+        "WP-004",
+        "WP-030",
+        "WP-031"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "src/Approvals",
+        "tools/operator",
+        "config/commands",
+        ".github/workflows",
+        "tests/approvals",
+        "docs/runbooks"
+      ],
+      "expected_test_ids": [
+        "WP-032.T01",
+        "WP-032.T02"
+      ]
+    },
+    {
+      "id": "WP-033",
+      "title": "Read current facts and reconcile resource generations",
+      "repository": "autopilot",
+      "mode": "offline",
+      "requires": [
+        "WP-003",
+        "WP-004",
+        "WP-030",
+        "WP-031"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "src/Brain/Intake",
+        "src/Facts",
+        "src/Reconciliation",
+        "config/facts",
+        "tests/facts",
+        "tests/replay"
+      ],
+      "expected_test_ids": [
+        "WP-033.T01",
+        "WP-033.T02"
+      ]
+    },
+    {
+      "id": "WP-034",
+      "title": "Validate rules, ownership, coexistence and approved routes",
+      "repository": "autopilot",
+      "mode": "offline",
+      "requires": [
+        "WP-004",
+        "WP-032",
+        "WP-033"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "src/Validation",
+        "src/Coverage",
+        "src/Routing",
+        "src/RuleModel",
+        "tests/validation",
+        "tests/coexistence"
+      ],
+      "expected_test_ids": [
+        "WP-034.T01",
+        "WP-034.T02"
+      ]
+    },
+    {
+      "id": "WP-035",
+      "title": "Implement Hands-only rule admission and cost recovery",
+      "repository": "autopilot",
+      "mode": "offline",
+      "requires": [
+        "WP-004",
+        "WP-030",
+        "WP-034"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "src/Hands/Admission",
+        "src/Pricing",
+        "config/rate-cards",
+        "tests/rule-admission"
+      ],
+      "expected_test_ids": [
+        "WP-035.T01",
+        "WP-035.T02"
+      ]
+    },
+    {
+      "id": "WP-036",
+      "title": "Implement Hands with separate apply and cleanup intents",
+      "repository": "autopilot",
+      "mode": "offline",
+      "requires": [
+        "WP-032",
+        "WP-033",
+        "WP-034",
+        "WP-035"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "src/Hands",
+        "src/RuleProvider",
+        "tests/hands",
+        "docs/runbooks"
+      ],
+      "expected_test_ids": [
+        "WP-036.T01",
+        "WP-036.T02"
+      ]
+    },
+    {
+      "id": "WP-037",
+      "title": "Report outcomes, durable safety audit and operating state",
+      "repository": "autopilot",
+      "mode": "offline",
+      "requires": [
+        "WP-032",
+        "WP-033",
+        "WP-034",
+        "WP-036"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "src/Reporting",
+        "src/Audit",
+        "tools/operator",
+        "config/retention",
+        "tests/reporting",
+        "docs/runbooks"
+      ],
+      "expected_test_ids": [
+        "WP-037.T01",
+        "WP-037.T02"
+      ]
+    },
+    {
+      "id": "WP-040",
+      "title": "Fetch and pin bounded public evidence independently",
+      "repository": "autopilot",
+      "mode": "offline",
+      "requires": [
+        "WP-004",
+        "WP-030"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "src/Librarian",
+        "config/evidence-sources",
+        "tests/evidence",
+        "docs/runbooks"
+      ],
+      "expected_test_ids": [
+        "WP-040.T01",
+        "WP-040.T02"
+      ]
+    },
+    {
+      "id": "WP-041",
+      "title": "Interpret and independently promote immutable AI knowledge",
+      "repository": "autopilot",
+      "mode": "offline",
+      "requires": [
+        "WP-004",
+        "WP-032",
+        "WP-033",
+        "WP-034",
+        "WP-040"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "src/Cards",
+        "src/Registrar",
+        "config/card-limits",
+        "tests/cards",
+        "docs/runbooks"
+      ],
+      "expected_test_ids": [
+        "WP-041.T01",
+        "WP-041.T02"
+      ]
+    },
+    {
+      "id": "WP-042",
+      "title": "Bound and admit actual model calls from Brain only",
+      "repository": "autopilot",
+      "mode": "offline",
+      "requires": [
+        "WP-004",
+        "WP-030",
+        "WP-033",
+        "WP-040"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "src/Brain/Model",
+        "src/Brain/Admission",
+        "iac/model",
+        "config/model",
+        "tests/model-admission"
+      ],
+      "expected_test_ids": [
+        "WP-042.T01",
+        "WP-042.T02"
+      ]
+    },
+    {
+      "id": "WP-043",
+      "title": "Learn once per new scenario and evaluate with a protected holdout",
+      "repository": "autopilot",
+      "mode": "offline",
+      "requires": [
+        "WP-033",
+        "WP-037",
+        "WP-041",
+        "WP-042"
+      ],
+      "owner_needs": [],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "src/Brain/Learning",
+        "src/Brain/Planning",
+        "tests/learning",
+        "tests/evaluation",
+        "tools/evaluation",
+        "docs/evaluation"
+      ],
+      "expected_test_ids": [
+        "WP-043.T01",
+        "WP-043.T02"
+      ]
+    },
+    {
+      "id": "WP-050",
+      "title": "Verify live autopilot foundation, enroll and observe without model spend",
+      "repository": "autopilot",
+      "mode": "live",
+      "requires": [
+        "G3",
+        "WP-024",
+        "WP-030",
+        "WP-031",
+        "WP-032",
+        "WP-033",
+        "WP-034",
+        "WP-035",
+        "WP-036",
+        "WP-037",
+        "WP-040",
+        "WP-041",
+        "WP-042"
+      ],
+      "owner_needs": [
+        "O04",
+        "O05",
+        "O06"
+      ],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        ".github/workflows",
+        "tests/integration/scope",
+        "tests/integration/observe",
+        "tests/integration/ledger",
+        "docs/proof-summary"
+      ],
+      "expected_test_ids": [
+        "WP-050.T01",
+        "WP-050.T02",
+        "WP-050.T03"
+      ]
+    },
+    {
+      "id": "WP-051",
+      "title": "Run the bounded real AI-authored observe trial",
+      "repository": "autopilot",
+      "mode": "live",
+      "requires": [
+        "G4",
+        "WP-043",
+        "WP-050"
+      ],
+      "owner_needs": [
+        "O04",
+        "O06",
+        "O07"
+      ],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        ".github/workflows",
+        "tests/integration/learning",
+        "tools/measurement",
+        "docs/proof-summary",
+        "docs/runbooks"
+      ],
+      "expected_test_ids": [
+        "WP-051.T01",
+        "WP-051.T02",
+        "WP-051.T03"
+      ]
+    },
+    {
+      "id": "WP-014",
+      "title": "Bring the documentation in line with proven behaviour and run the stranger test",
+      "repository": "both",
+      "mode": "repository",
+      "requires": [
+        "WP-013",
+        "WP-024",
+        "WP-051"
+      ],
+      "owner_needs": [],
+      "azure_changes": false,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "docs/site",
+        "tests/docs"
+      ],
+      "expected_test_ids": [
+        "WP-014.T01",
+        "WP-014.T02",
+        "WP-014.T03"
+      ]
+    },
+    {
+      "id": "WP-060",
+      "title": "If funded, prove independent platform watchers and stop/route controls",
+      "repository": "autopilot",
+      "mode": "live",
+      "requires": [
+        "G5"
+      ],
+      "owner_needs": [
+        "O04",
+        "O08"
+      ],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        "iac/safety",
+        ".github/workflows",
+        "config/watchers",
+        "tests/integration/safety",
+        "docs/runbooks",
+        "docs/proof-summary"
+      ],
+      "expected_test_ids": [
+        "WP-060.T01",
+        "WP-060.T02"
+      ]
+    },
+    {
+      "id": "WP-061",
+      "title": "Prove enforcement of one controlled sandbox write window",
+      "repository": "autopilot",
+      "mode": "live",
+      "requires": [
+        "G5",
+        "WP-036",
+        "WP-050"
+      ],
+      "owner_needs": [
+        "O04",
+        "O09"
+      ],
+      "azure_changes": null,
+      "workload_alert_mutations": false,
+      "allowed_paths": [
+        ".github/workflows",
+        "config/apply-scope",
+        "tests/integration/coordination",
+        "docs/proof-summary",
+        "docs/runbooks"
+      ],
+      "expected_test_ids": [
+        "WP-061.T01",
+        "WP-061.T02"
+      ]
+    },
+    {
+      "id": "WP-062",
+      "title": "If independently authorized, run and close one sandbox apply trial",
+      "repository": "autopilot",
+      "mode": "live",
+      "requires": [
+        "G6",
+        "WP-036",
+        "WP-060",
+        "WP-061"
+      ],
+      "owner_needs": [
+        "O04",
+        "O10"
+      ],
+      "azure_changes": null,
+      "workload_alert_mutations": true,
+      "allowed_paths": [
+        ".github/workflows",
+        "tests/integration/apply",
+        "tools/measurement",
+        "docs/proof-summary",
+        "docs/runbooks"
+      ],
+      "expected_test_ids": [
+        "WP-062.T01",
+        "WP-062.T02"
+      ]
+    }
+  ],
+  "gates": [
+    {
+      "id": "G0",
+      "name": "Authorize local implementation only",
+      "requires": [],
+      "owner_needs": [
+        "O01",
+        "O11"
+      ]
+    },
+    {
+      "id": "G1",
+      "name": "Controls, contracts and repositories",
+      "requires": [
+        "WP-001",
+        "WP-002",
+        "WP-003",
+        "WP-004",
+        "WP-005",
+        "WP-006",
+        "WP-008",
+        "WP-013"
+      ],
+      "owner_needs": [
+        "O11",
+        "O03"
+      ]
+    },
+    {
+      "id": "G2",
+      "name": "Admit scoped public capability proof",
+      "requires": [
+        "G1",
+        "WP-007",
+        "WP-009"
+      ],
+      "owner_needs": [
+        "O02",
+        "O11"
+      ]
+    },
+    {
+      "id": "G3",
+      "name": "Prove keyless hosting and Basic Event Grid",
+      "requires": [
+        "WP-010",
+        "WP-011"
+      ],
+      "owner_needs": [
+        "O11"
+      ]
+    },
+    {
+      "id": "G4",
+      "name": "Prove independent feed and observe substrate",
+      "requires": [
+        "G3",
+        "WP-024",
+        "WP-050"
+      ],
+      "owner_needs": [
+        "O11"
+      ]
+    },
+    {
+      "id": "G5",
+      "name": "Finish bounded AI-authored observe",
+      "requires": [
+        "G4",
+        "WP-051",
+        "WP-014"
+      ],
+      "owner_needs": [
+        "O11"
+      ]
+    },
+    {
+      "id": "G6",
+      "name": "Authorize optional sandbox apply only",
+      "requires": [
+        "G5",
+        "WP-060",
+        "WP-061"
+      ],
+      "owner_needs": [
+        "O08",
+        "O09",
+        "O10",
+        "O11"
+      ]
+    },
+    {
+      "id": "G7",
+      "name": "Close the optional controlled trial",
+      "requires": [
+        "WP-062"
+      ],
+      "owner_needs": [
+        "O11"
+      ]
+    }
+  ],
+  "owner_items": [
+    "O01",
+    "O02",
+    "O03",
+    "O04",
+    "O05",
+    "O06",
+    "O07",
+    "O08",
+    "O09",
+    "O10",
+    "O11",
+    "O12"
+  ]
+}

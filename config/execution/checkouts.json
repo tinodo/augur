@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "workspace_layout": "The two checkout folders are direct children of the authorized workspace root.",
+  "checkouts": [
+    {
+      "id": "feed",
+      "local_name": "herald",
+      "owner_sha256": "abfee8fbff1a11fac659be7db1def4f23e8b7d357c9d063189bcb2e4c5fe43d5",
+      "repository_name": "herald",
+      "default_branch": "main"
+    },
+    {
+      "id": "autopilot",
+      "local_name": "augur",
+      "owner_sha256": "abfee8fbff1a11fac659be7db1def4f23e8b7d357c9d063189bcb2e4c5fe43d5",
+      "repository_name": "augur",
+      "default_branch": "main"
+    }
+  ]
+}

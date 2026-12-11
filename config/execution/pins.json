@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "plan_version": "1.4",
+  "source_documents": [
+    {
+      "role": "IDEA",
+      "relative_path": "idea/idea-v1.4.yaml",
+      "sha256": "fa859c6ad2a69addf31bab3c8d97cc722effb76ca519a0d651063d84ff9de02d"
+    },
+    {
+      "role": "DESIGN",
+      "relative_path": "design/design-v1.4.yaml",
+      "sha256": "c6d32adb0577121a6bed7f69cf320f098d721bd4cb2840b315cb243b7a1f8ded"
+    },
+    {
+      "role": "PLAN",
+      "relative_path": "plan/plan-v1.4.yaml",
+      "sha256": "d802d05000a5553127937e4c84d1f88284a68a4b9dcaa3a1d716f6508a0b61fa"
+    },
+    {
+      "role": "WORK_PACKAGES",
+      "relative_path": "plan/work-packages-v1.4.yaml",
+      "sha256": "bbe699b933f93f5efeee7c8625388df0dec59cda118c2b3a18381166a8e7954c"
+    },
+    {
+      "role": "WP-001_PACKET",
+      "relative_path": "plan/wp-v1.4/WP-001.md",
+      "sha256": "52944e540eef9310189b81f329e36dfd04ebd1053270ab7f73beb2f7af95d6bc"
+    }
+  ],
+  "execution_files": {
+    "package_catalog": {
+      "relative_path": "config/execution/package-catalog.json",
+      "sha256": "f9fff9ca363b04caf7e822383ce1571f4f843ec7f07de40cc8ccc9480ad4060e"
+    },
+    "checkouts": {
+      "relative_path": "config/execution/checkouts.json",
+      "sha256": "473df720885e278d477f03c1efd32be5b501ad03e0afdb92d30c05d741c92f0e"
+    },
+    "schemas": [
+      {
+        "relative_path": "config/execution/schemas/approval.schema.json",
+        "sha256": "bdee08c81be991f0070b22f0bbc16e129c7de89db7fe8516b57b37dee14cf4d5"
+      },
+      {
+        "relative_path": "config/execution/schemas/artifact-manifest.schema.json",
+        "sha256": "5eac82a7bd829f9600fe44de96c4fad953725c0acab938e5e9b2b78109218eb2"
+      },
+      {
+        "relative_path": "config/execution/schemas/live-ticket.schema.json",
+        "sha256": "d04ce2e98ec40d3580b557877114eaf5e4f14bc8467cd358af4a8a8da0a25aef"
+      },
+      {
+        "relative_path": "config/execution/schemas/package-evidence.schema.json",
+        "sha256": "b8095653640c145aa95f540389a50f709d617403ebda3bdede615d66dab9d0f2"
+      }
+    ]
+  },
+  "runtime_defaults": {
+    "environment_class": "development",
+    "network_profile": "development_public",
+    "workload_rule_usd_per_month": 0,
+    "live_target_references": [],
+    "signed_gate_decisions": []
+  }
+}
