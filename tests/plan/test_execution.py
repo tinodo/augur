@@ -1083,6 +1083,7 @@ class CheckExecutionTests(unittest.TestCase):
             ("0", "false"),
             ("2", "true"),
             ("-2", "true"),
+            ("1k", "true"),
             ("", "false"),
             ("input", "input"),
         ):
@@ -1097,6 +1098,15 @@ class CheckExecutionTests(unittest.TestCase):
             "core.eol=crlf",
             checker.ordinary_materialization_config(checkout),
         )
+
+    def test_materialization_rejects_invalid_git_boolean(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        git(checkout, "config", "core.autocrlf", "09")
+        with self.assertRaisesRegex(
+            checker.CheckError,
+            "ordinary core.autocrlf is unsupported",
+        ):
+            checker.ordinary_materialization_config(checkout)
 
     @unittest.skipUnless(os.name == "nt", "Windows attributes regression")
     def test_checkout_materializes_case_alias_gitattributes(self) -> None:
@@ -1115,6 +1125,27 @@ class CheckExecutionTests(unittest.TestCase):
             "tracked path uses forbidden Git attribute ident",
         ):
             checker.checkout_changes(checkout)
+
+    def test_checkout_rejects_ignored_untracked_gitattributes(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        selected = self.fixture.selected_paths[
+            ("WP-001", "autopilot")
+        ][0]
+        git_dir = Path(git(checkout, "rev-parse", "--git-dir"))
+        if not git_dir.is_absolute():
+            git_dir = checkout / git_dir
+        exclude = git_dir / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        with exclude.open("ab") as entries:
+            entries.write(b"\n.gitattributes\n")
+        (checkout / ".gitattributes").write_text(
+            f"{selected} text eol=lf\n",
+            encoding="utf-8",
+        )
+        self.assertIn(
+            b".gitattributes",
+            checker.checkout_changes(checkout),
+        )
 
     def test_materialization_treats_bare_autocrlf_as_true(self) -> None:
         checkout = self.fixture.paths["autopilot"]

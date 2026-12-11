@@ -601,6 +601,13 @@ def decode_index_path(checkout: Path, raw_path: bytes) -> tuple[str, Path]:
     return path, relative
 
 
+def is_git_attributes_path(path: str) -> bool:
+    name = PurePosixPath(path).name
+    if os.name == "nt":
+        name = name.casefold()
+    return name == ".gitattributes"
+
+
 def validate_index_path_namespace(
     checkout: Path,
     index_entries: dict[bytes, tuple[str, str]],
@@ -785,26 +792,29 @@ def ordinary_materialization_config(checkout: Path) -> list[str]:
         elif configured.casefold() == "input":
             value = "input"
         else:
-            folded = configured.casefold()
-            normalized_values = {
-                "": "false",
-                "yes": "true",
-                "on": "true",
-                "true": "true",
-                "no": "false",
-                "off": "false",
-                "false": "false",
-            }
-            value = normalized_values.get(folded)
-            if (
-                value is None
-                and re.fullmatch(r"[+-]?[0-9]+", configured)
-            ):
-                value = "false" if int(configured, 10) == 0 else "true"
-            if value is None:
+            with tempfile.TemporaryDirectory(
+                prefix="augur-git-bool-"
+            ) as parser_root:
+                try:
+                    normalized = run_git_bytes(
+                        Path(parser_root),
+                        "-c",
+                        f"core.autocrlf={configured}",
+                        "config",
+                        "--bool",
+                        "--get",
+                        "core.autocrlf",
+                    ).strip()
+                except CheckError as error:
+                    raise CheckError(
+                        f"{checkout.name}: ordinary core.autocrlf "
+                        "is unsupported"
+                    ) from error
+            if normalized not in {b"true", b"false"}:
                 raise CheckError(
                     f"{checkout.name}: ordinary core.autocrlf is unsupported"
                 )
+            value = normalized.decode("ascii")
     else:
         value = "false"
     configuration = ["-c", f"core.autocrlf={value}"]
@@ -939,6 +949,23 @@ def _checkout_changes_materialized(
             )
         index_entries[path] = mode, object_id
     validate_index_path_namespace(checkout, index_entries)
+    ignored_attribute_paths: set[bytes] = set()
+    ignored = run_git_bytes(
+        checkout,
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "-z",
+        env_extra=index_environment,
+    )
+    for raw_path in filter(None, ignored.split(b"\0")):
+        path, _ = decode_index_path(checkout, raw_path)
+        if (
+            raw_path not in index_entries
+            and is_git_attributes_path(path)
+        ):
+            ignored_attribute_paths.add(raw_path)
     head_entries = pinned_tree_entries(checkout, expected_commit)
     index_differences = sorted(
         path
@@ -976,10 +1003,7 @@ def _checkout_changes_materialized(
             if mode not in {"100644", "100755"}:
                 continue
             path, relative = decode_index_path(checkout, raw_path)
-            name = PurePosixPath(path).name
-            if os.name == "nt":
-                name = name.casefold()
-            if name != ".gitattributes":
+            if not is_git_attributes_path(path):
                 continue
             target = contained_path(
                 snapshot,
@@ -1036,7 +1060,10 @@ def _checkout_changes_materialized(
             input_bytes=b"\0".join(regular_paths) + b"\0",
             env_extra=materialization_environment,
         )
-    changes: list[bytes] = list(index_differences)
+    changes: list[bytes] = [
+        *index_differences,
+        *ignored_attribute_paths,
+    ]
     for raw_path, entry in index_entries.items():
         path, relative = decode_index_path(checkout, raw_path)
         mode, expected = entry
