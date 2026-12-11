@@ -1073,6 +1073,8 @@ class ConformanceTests(unittest.TestCase):
             "api://augur/..;/admin",
             'api://augur/path<script>"|',
             "api://augur/sig=raw",
+            "api://augur/app[0]",
+            "api://augur/sv=2024",
         ):
             invalid_webhook = copy.deepcopy(valid_webhook)
             invalid_webhook["resources"][-1]["properties"][
@@ -1527,7 +1529,12 @@ class ConformanceTests(unittest.TestCase):
             "https://service.example/ApiKey=raw",
             "https://service.example/token=raw/sig=raw",
             "https://service.example/api_key=raw",
+            "https://service.example/sv=2024",
+            "https://service.example/se=2026",
+            "https://service.example/sp=rw",
             "https://service.example/..%3B/a%40b%3Ac%3Dd",
+            "https://service.example/path[0]",
+            "https://service.example/path]",
             "ftp:attacker.example",
             "https://service.example?",
             "https://service.example#",
@@ -1643,6 +1650,18 @@ class ConformanceTests(unittest.TestCase):
             ),
             [finding.as_dict() for finding in findings],
         )
+
+    def test_scalar_property_lists_are_valid_json_arrays(
+        self,
+    ) -> None:
+        inventory = self.inventory()
+        inventory["resources"][1]["properties"]["siteConfig"][
+            "allowedOrigins"
+        ] = [
+            "https://service.example",
+            "https://another.example",
+        ]
+        self.assertEqual(self.findings(inventory), [])
 
     def test_new_unapproved_principal_and_broad_scope_fail(self) -> None:
         unapproved = self.inventory()
@@ -1862,6 +1881,16 @@ class ConformanceTests(unittest.TestCase):
             invalid_provider_namespace,
             "principal_scope_reference",
         )
+        valid_nested_provider = self.inventory()
+        valid_nested_provider["principals"][0]["scope_class"] = "resource"
+        valid_nested_provider["principals"][0]["scope_reference"] = (
+            f"/subscriptions/{subscription_id}/resourceGroups/rg/"
+            "providers/Microsoft.Storage/storageAccounts/augur-state/"
+            "providers/Microsoft.Authorization/locks/augur-lock"
+        )
+        self.assertEqual(
+            self.findings(valid_nested_provider), []
+        )
         for invalid_resource_id in (
             (
                 f"/subscriptions/{subscription_id}/resourceGroups/rg/"
@@ -2000,6 +2029,9 @@ class ConformanceTests(unittest.TestCase):
             "APPLICATIONINSIGHTS_AUTHENTICATION_%53TRING",
             "ApplicationInsights__InstrumentationKey",
             "ApplicationInsights:InstrumentationKey",
+            "Logging:ApplicationInsights:InstrumentationKey",
+            "AzureFunctionsJobHost__logging__applicationInsights__"
+            "instrumentationKey",
         ):
             with self.subTest(setting_name=setting_name):
                 unexpected_host_selector = self.inventory()
@@ -2043,6 +2075,35 @@ class ConformanceTests(unittest.TestCase):
         )
         self.assert_fails(
             inline_instrumentation_key, "stored_secret"
+        )
+        spaced_instrumentation_key = self.inventory()
+        spaced_instrumentation_key["resources"][1]["properties"][
+            "siteConfig"
+        ]["appSettings"].append(
+            {
+                "name": "TELEMETRY_CONFIG",
+                "value": "InstrumentationKey = synthetic",
+            }
+        )
+        self.assert_fails(
+            spaced_instrumentation_key, "stored_secret"
+        )
+        separated_instrumentation_key = self.inventory()
+        separated_instrumentation_key["resources"][0]["properties"][
+            "customSetting"
+        ] = "Instrumentation_Key=synthetic"
+        self.assert_fails(
+            separated_instrumentation_key, "stored_secret"
+        )
+        direct_instrumentation_key = self.inventory()
+        direct_instrumentation_key["resources"][1]["properties"][
+            "instrumentationKey"
+        ] = synthetic_uuid(104)
+        direct_instrumentation_key["resources"][0]["tags"][
+            "instrumentationKey"
+        ] = synthetic_uuid(105)
+        self.assert_fails(
+            direct_instrumentation_key, "stored_secret"
         )
         conflicting_host_selector = self.inventory()
         conflicting_host_selector["resources"][1]["properties"][

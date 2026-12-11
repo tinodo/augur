@@ -186,12 +186,14 @@ def normalized_app_setting_name(value: str) -> str:
     return value.casefold().replace(":", "__")
 
 
-def walk(value: Any, path: str = "$") -> Iterable[tuple[str, str, Any]]:
+def walk(
+    value: Any, path: str = "$"
+) -> Iterable[tuple[str, str, Any, bool]]:
     if isinstance(value, dict):
         for key, child in value.items():
             key_text = str(key)
             child_path = f"{path}.{key_text}"
-            yield child_path, key_text, child
+            yield child_path, key_text, child, False
             yield from walk(child, child_path)
     elif isinstance(value, list):
         for index, child in enumerate(value):
@@ -199,7 +201,7 @@ def walk(value: Any, path: str = "$") -> Iterable[tuple[str, str, Any]]:
             if isinstance(child, (dict, list)):
                 yield from walk(child, child_path)
             else:
-                yield child_path, f"[{index}]", child
+                yield child_path, f"[{index}]", child, True
 
 
 def is_active(value: Any) -> bool:
@@ -612,6 +614,7 @@ def url_has_forbidden_credential(value: str) -> bool:
                 "sharedaccesssignature=",
                 "client" + "secret=",
                 "secret=",
+                "instrumentationkey=",
                 "password=",
                 "access_token=",
                 "bearer ",
@@ -646,11 +649,15 @@ def url_has_forbidden_credential(value: str) -> bool:
             "accountkey",
             "clientsecret",
             "connectionstring",
+            "instrumentationkey",
             "password",
             "sas",
+            "se",
             "secret",
+            "sp",
             "sharedkey",
             "sig",
+            "sv",
             "token",
         }
         if any(
@@ -668,7 +675,9 @@ def url_has_forbidden_credential(value: str) -> bool:
                 "apikey",
                 "clientsecret",
                 "connectionstring",
+                "instrumentationkey",
                 "password",
+                "sastoken",
                 "sharedkey",
             }
             for segment in parsed.path.split("/")
@@ -727,7 +736,7 @@ def valid_connection_target(value: Any) -> bool:
         or "%" in value
         or ";" in value
         or any(
-            character in '<>"|`{}^'
+            character in '[]<>"|`{}^'
             for character in value
         )
         or any(
@@ -822,7 +831,7 @@ def valid_entra_identifier(value: Any) -> bool:
         or "%" in value
         or ";" in value
         or any(
-            character in '<>"|`{}^'
+            character in '[]<>"|`{}^'
             for character in value
         )
         or any(
@@ -2856,9 +2865,14 @@ def check_resources(
                     telemetry_locator_value_paths.add(
                         f"{setting_base}.value".casefold()
                     )
-        for child_path, key, value in walk(properties, f"{path}.properties"):
+        for child_path, key, value, is_list_item in walk(
+            properties, f"{path}.properties"
+        ):
             normalized = normalized_identifier(key)
-            if re.fullmatch(r"[A-Za-z0-9_]+", key) is None:
+            if (
+                not is_list_item
+                and re.fullmatch(r"[A-Za-z0-9_]+", key) is None
+            ):
                 findings.append(
                     Finding(
                         "resource_property_key",
@@ -2868,11 +2882,20 @@ def check_resources(
                     )
                 )
             allow_shared_key_control = (
-                resource_type.casefold()
+                not is_list_item
+                and resource_type.casefold()
                 == "microsoft.storage/storageaccounts"
                 and key.casefold() == "allowsharedkeyaccess"
                 and child_path.casefold()
                 == f"{path}.properties.allowsharedkeyaccess".casefold()
+            )
+            instrumentation_key_reference = (
+                not is_list_item
+                and resource_type.casefold()
+                == "microsoft.insights/components"
+                and key.casefold() == "instrumentation_key_ref"
+                and child_path.casefold()
+                == f"{path}.properties.instrumentation_key_ref".casefold()
             )
             if (
                 normalized in forbidden_properties
@@ -2886,8 +2909,12 @@ def check_resources(
                     )
                 )
             if (
-                contains_inline_credential(key, policy)
-                and not allow_shared_key_control
+                not is_list_item
+                and contains_inline_credential(key, policy)
+                and not (
+                    allow_shared_key_control
+                    or instrumentation_key_reference
+                )
             ):
                 findings.append(
                     Finding(
@@ -2913,8 +2940,11 @@ def check_resources(
                     )
                 )
             if (
-                has_forbidden_product_marker(
-                    key, product_rule, products
+                (
+                    not is_list_item
+                    and has_forbidden_product_marker(
+                        key, product_rule, products
+                    )
                 )
                 or has_forbidden_product_marker(
                     value, product_rule, products
@@ -4781,15 +4811,20 @@ def check_knowledge_and_steps(
                             "mutates must be a boolean",
                         )
                     )
-            for child_path, key, value in walk(record, path):
+            for child_path, key, value, is_list_item in walk(
+                record, path
+            ):
                 normalized_keys = [
                     normalized_identifier(form)
                     for form in decoded_text_forms(str(key))
                 ]
-                if any(
-                    marker in normalized
-                    for normalized in normalized_keys
-                    for marker in forbidden
+                if (
+                    not is_list_item
+                    and any(
+                        marker in normalized
+                        for normalized in normalized_keys
+                        for marker in forbidden
+                    )
                 ):
                     findings.append(
                         Finding(
@@ -4798,7 +4833,10 @@ def check_knowledge_and_steps(
                             f"{key} is forbidden in runtime development input",
                         )
                     )
-                if contains_inline_credential(key, policy):
+                if (
+                    not is_list_item
+                    and contains_inline_credential(key, policy)
+                ):
                     findings.append(
                         Finding(
                             "stored_secret",
@@ -4808,8 +4846,11 @@ def check_knowledge_and_steps(
                         )
                     )
                 if (
-                    has_forbidden_product_marker(
-                        key, product_rule, products
+                    (
+                        not is_list_item
+                        and has_forbidden_product_marker(
+                            key, product_rule, products
+                        )
                     )
                     or has_forbidden_product_marker(
                         value, product_rule, products

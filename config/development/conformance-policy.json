@@ -342,6 +342,7 @@
     "connectionstring",
     "apikey",
     "accesskey",
+    "instrumentationkey",
     "clientsecret",
     "sharedkey",
     "accountkey",
