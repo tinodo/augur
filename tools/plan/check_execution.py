@@ -759,65 +759,93 @@ def pinned_tree_entries(
     return entries
 
 
-def ordinary_materialization_config(checkout: Path) -> list[str]:
-    raw_autocrlf = run_git_ordinary_bytes(
+def ordinary_winning_config(
+    checkout: Path, key: str
+) -> tuple[bool, str | None]:
+    raw = run_git_ordinary_bytes(
         checkout,
         "config",
         "--null",
         "--get-regexp",
-        r"^core\.autocrlf$",
+        f"^{re.escape(key)}$",
         check=False,
     )
-    autocrlf_records = [
-        record for record in raw_autocrlf.split(b"\0") if record
+    records = [
+        record for record in raw.split(b"\0") if record
     ]
-    if autocrlf_records:
-        winning = autocrlf_records[-1]
-        key, separator, raw_value = winning.partition(b"\n")
-        if key.lower() != b"core.autocrlf":
+    if not records:
+        return False, None
+    winning = records[-1]
+    raw_key, separator, raw_value = winning.partition(b"\n")
+    if raw_key.lower() != key.encode("ascii").lower():
+        raise CheckError(
+            f"{checkout.name}: ordinary {key} key is malformed"
+        )
+    if not separator:
+        return True, None
+    try:
+        return True, raw_value.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise CheckError(
+            f"{checkout.name}: ordinary {key} is not ASCII"
+        ) from error
+
+
+def ordinary_git_boolean(
+    checkout: Path, key: str, configured: str | None
+) -> str:
+    if configured is None:
+        return "true"
+    with tempfile.TemporaryDirectory(
+        prefix="augur-git-bool-"
+    ) as parser_root:
+        try:
+            normalized = run_git_bytes(
+                Path(parser_root),
+                "-c",
+                f"{key}={configured}",
+                "config",
+                "--bool",
+                "--get",
+                key,
+            ).strip()
+        except CheckError as error:
             raise CheckError(
-                f"{checkout.name}: ordinary core.autocrlf key is malformed"
-            )
-        if not separator:
-            configured = None
-        else:
-            try:
-                configured = raw_value.decode("ascii")
-            except UnicodeDecodeError as error:
-                raise CheckError(
-                    f"{checkout.name}: ordinary core.autocrlf is not ASCII"
-                ) from error
-        if configured is None:
-            value = "true"
-        elif configured.casefold() == "input":
-            value = "input"
-        else:
-            with tempfile.TemporaryDirectory(
-                prefix="augur-git-bool-"
-            ) as parser_root:
-                try:
-                    normalized = run_git_bytes(
-                        Path(parser_root),
-                        "-c",
-                        f"core.autocrlf={configured}",
-                        "config",
-                        "--bool",
-                        "--get",
-                        "core.autocrlf",
-                    ).strip()
-                except CheckError as error:
-                    raise CheckError(
-                        f"{checkout.name}: ordinary core.autocrlf "
-                        "is unsupported"
-                    ) from error
-            if normalized not in {b"true", b"false"}:
-                raise CheckError(
-                    f"{checkout.name}: ordinary core.autocrlf is unsupported"
-                )
-            value = normalized.decode("ascii")
-    else:
+                f"{checkout.name}: ordinary {key} is unsupported"
+            ) from error
+    if normalized not in {b"true", b"false"}:
+        raise CheckError(
+            f"{checkout.name}: ordinary {key} is unsupported"
+        )
+    return normalized.decode("ascii")
+
+
+def ordinary_materialization_config(checkout: Path) -> list[str]:
+    autocrlf_present, configured = ordinary_winning_config(
+        checkout, "core.autocrlf"
+    )
+    if not autocrlf_present:
         value = "false"
+    elif configured is not None and configured.casefold() == "input":
+        value = "input"
+    else:
+        value = ordinary_git_boolean(
+            checkout, "core.autocrlf", configured
+        )
     configuration = ["-c", f"core.autocrlf={value}"]
+    ignorecase_present, configured = ordinary_winning_config(
+        checkout, "core.ignorecase"
+    )
+    if ignorecase_present:
+        configuration.extend(
+            [
+                "-c",
+                "core.ignorecase="
+                + ordinary_git_boolean(
+                    checkout, "core.ignorecase", configured
+                ),
+            ]
+        )
     core_eol = run_git_ordinary_bytes(
         checkout, "config", "--get", "core.eol", check=False
     ).strip()

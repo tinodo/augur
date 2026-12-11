@@ -1126,6 +1126,31 @@ class CheckExecutionTests(unittest.TestCase):
         ):
             checker.checkout_changes(checkout)
 
+    def test_checkout_preserves_effective_ignorecase_policy(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        target = checkout / "sample-ignorecase.txt"
+        target.write_text("sample\n", encoding="utf-8")
+        attributes = checkout / ".gitattributes"
+        attributes.write_text(
+            "SAMPLE-IGNORECASE.TXT ident\n", encoding="utf-8"
+        )
+        git(
+            checkout,
+            "add",
+            "--",
+            "sample-ignorecase.txt",
+            ".gitattributes",
+        )
+        git(checkout, "commit", "-m", "case-sensitive attributes")
+        git(checkout, "config", "core.ignorecase", "true")
+        with self.assertRaisesRegex(
+            checker.CheckError,
+            "tracked path uses forbidden Git attribute ident",
+        ):
+            checker.checkout_changes(checkout)
+        git(checkout, "config", "core.ignorecase", "false")
+        self.assertEqual(checker.checkout_changes(checkout), [])
+
     def test_checkout_rejects_ignored_untracked_gitattributes(self) -> None:
         checkout = self.fixture.paths["autopilot"]
         selected = self.fixture.selected_paths[
