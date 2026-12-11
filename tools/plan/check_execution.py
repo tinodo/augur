@@ -1569,7 +1569,6 @@ def verify_checkouts(
         remotes = nul_delimited_lines(
             run_git_bytes(
                 checkout,
-                *materialization_config,
                 "config",
                 "-z",
                 "--get-all",
