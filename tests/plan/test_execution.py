@@ -1072,6 +1072,29 @@ class CheckExecutionTests(unittest.TestCase):
                     check=False,
                 )
 
+    def test_materialization_normalizes_git_boolean_autocrlf(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        for configured, expected in (
+            ("yes", "true"),
+            ("on", "true"),
+            ("1", "true"),
+            ("no", "false"),
+            ("off", "false"),
+            ("0", "false"),
+            ("input", "input"),
+        ):
+            with self.subTest(configured=configured):
+                git(checkout, "config", "core.autocrlf", configured)
+                self.assertIn(
+                    f"core.autocrlf={expected}",
+                    checker.ordinary_materialization_config(checkout),
+                )
+        git(checkout, "config", "core.eol", "CRLF")
+        self.assertIn(
+            "core.eol=crlf",
+            checker.ordinary_materialization_config(checkout),
+        )
+
     def test_checkout_registration_rejects_dirty_work_and_wrong_repo(self) -> None:
         owner = "ti" + "nodo"
         for row in self.fixture.config.checkouts["checkouts"]:
@@ -1342,6 +1365,36 @@ class CheckExecutionTests(unittest.TestCase):
             with self.assertRaisesRegex(
                 checker.CheckError,
                 "path must be relative and contained",
+            ):
+                checker.checkout_changes(checkout)
+
+    @unittest.skipUnless(os.name == "nt", "Windows namespace regression")
+    def test_checkout_rejects_windows_case_path_collisions(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        selected = self.fixture.selected_paths[
+            ("WP-001", "autopilot")
+        ][0]
+        object_id = git(checkout, "rev-parse", f"HEAD:{selected}")
+        original_run_git = checker.run_git_bytes
+
+        def inject_case_collision(
+            current: Path, *arguments: str, **kwargs: Any
+        ) -> bytes:
+            if arguments[:2] == ("ls-files", "--stage"):
+                return (
+                    f"100644 {object_id} 0\tReport.txt\0"
+                    f"100644 {object_id} 0\treport.txt\0"
+                ).encode("ascii")
+            return original_run_git(current, *arguments, **kwargs)
+
+        with patch.object(
+            checker,
+            "run_git_bytes",
+            side_effect=inject_case_collision,
+        ):
+            with self.assertRaisesRegex(
+                checker.CheckError,
+                "tracked paths collide on the Windows filesystem",
             ):
                 checker.checkout_changes(checkout)
 

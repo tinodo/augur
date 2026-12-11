@@ -601,6 +601,63 @@ def decode_index_path(checkout: Path, raw_path: bytes) -> tuple[str, Path]:
     return path, relative
 
 
+def validate_index_path_namespace(
+    checkout: Path,
+    index_entries: dict[bytes, tuple[str, str]],
+) -> None:
+    if os.name != "nt":
+        return
+    invalid_characters = frozenset('<>:"|?*')
+    reserved = {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{number}" for number in range(1, 10)),
+        *(f"lpt{number}" for number in range(1, 10)),
+    }
+    namespace: dict[tuple[str, ...], tuple[str, str]] = {}
+    for raw_path, (mode, _) in index_entries.items():
+        path, _ = decode_index_path(checkout, raw_path)
+        components = PurePosixPath(path).parts
+        normalized: list[str] = []
+        for offset, component in enumerate(components):
+            if (
+                component != component.rstrip(" .")
+                or any(
+                    ord(character) < 32
+                    or character in invalid_characters
+                    for character in component
+                )
+            ):
+                raise CheckError(
+                    f"{checkout.name}: tracked path is not representable "
+                    f"on Windows: {path}"
+                )
+            if component.split(".", 1)[0].casefold() in reserved:
+                raise CheckError(
+                    f"{checkout.name}: tracked path uses a reserved "
+                    f"Windows component: {path}"
+                )
+            normalized.append(component.casefold())
+            key = tuple(normalized)
+            spelling = "/".join(components[: offset + 1])
+            kind = (
+                "directory"
+                if offset + 1 < len(components) or mode == "160000"
+                else "entry"
+            )
+            current = spelling, kind
+            previous = namespace.get(key)
+            if previous is not None and previous != current:
+                raise CheckError(
+                    f"{checkout.name}: tracked paths collide on the "
+                    f"Windows filesystem: {previous[0]!r} and "
+                    f"{spelling!r}"
+                )
+            namespace[key] = current
+
+
 def index_uses_split_link(index: bytes) -> bool:
     hash_size = 20
     if len(index) < 12 + hash_size or index[:4] != b"DIRC":
@@ -701,15 +758,27 @@ def ordinary_materialization_config(checkout: Path) -> list[str]:
     ).strip()
     if autocrlf:
         try:
-            value = autocrlf.decode("ascii")
+            configured = autocrlf.decode("ascii")
         except UnicodeDecodeError as error:
             raise CheckError(
                 f"{checkout.name}: ordinary core.autocrlf is not ASCII"
             ) from error
-        if value not in {"true", "false", "input"}:
-            raise CheckError(
-                f"{checkout.name}: ordinary core.autocrlf is unsupported"
-            )
+        if configured.casefold() == "input":
+            value = "input"
+        else:
+            normalized = run_git_ordinary_bytes(
+                checkout,
+                "config",
+                "--bool",
+                "--get",
+                "core.autocrlf",
+                check=False,
+            ).strip()
+            if normalized not in {b"true", b"false"}:
+                raise CheckError(
+                    f"{checkout.name}: ordinary core.autocrlf is unsupported"
+                )
+            value = normalized.decode("ascii")
     else:
         value = "false"
     configuration = ["-c", f"core.autocrlf={value}"]
@@ -723,6 +792,7 @@ def ordinary_materialization_config(checkout: Path) -> list[str]:
             raise CheckError(
                 f"{checkout.name}: ordinary core.eol is not ASCII"
             ) from error
+        eol = eol.casefold()
         if eol not in {"lf", "crlf", "native"}:
             raise CheckError(
                 f"{checkout.name}: ordinary core.eol is unsupported"
@@ -842,6 +912,7 @@ def _checkout_changes_materialized(
                 f"{checkout.name}: invalid stage-zero index record"
             )
         index_entries[path] = mode, object_id
+    validate_index_path_namespace(checkout, index_entries)
     head_entries = pinned_tree_entries(checkout, expected_commit)
     index_differences = sorted(
         path
