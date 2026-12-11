@@ -1081,6 +1081,7 @@ class CheckExecutionTests(unittest.TestCase):
             ("no", "false"),
             ("off", "false"),
             ("0", "false"),
+            ("", "false"),
             ("input", "input"),
         ):
             with self.subTest(configured=configured):

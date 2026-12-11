@@ -753,29 +753,40 @@ def pinned_tree_entries(
 
 
 def ordinary_materialization_config(checkout: Path) -> list[str]:
-    autocrlf = run_git_ordinary_bytes(
-        checkout, "config", "--get", "core.autocrlf", check=False
-    ).strip()
-    autocrlf_keys = run_git_ordinary_bytes(
+    raw_autocrlf = run_git_ordinary_bytes(
         checkout,
         "config",
-        "--name-only",
+        "--null",
         "--get-regexp",
         r"^core\.autocrlf$",
         check=False,
-    ).strip().splitlines()
-    if autocrlf_keys:
-        try:
-            configured = autocrlf.decode("ascii")
-        except UnicodeDecodeError as error:
+    )
+    autocrlf_records = [
+        record for record in raw_autocrlf.split(b"\0") if record
+    ]
+    if autocrlf_records:
+        winning = autocrlf_records[-1]
+        key, separator, raw_value = winning.partition(b"\n")
+        if key.lower() != b"core.autocrlf":
             raise CheckError(
-                f"{checkout.name}: ordinary core.autocrlf is not ASCII"
-            ) from error
-        if configured.casefold() == "input":
+                f"{checkout.name}: ordinary core.autocrlf key is malformed"
+            )
+        if not separator:
+            configured = None
+        else:
+            try:
+                configured = raw_value.decode("ascii")
+            except UnicodeDecodeError as error:
+                raise CheckError(
+                    f"{checkout.name}: ordinary core.autocrlf is not ASCII"
+                ) from error
+        if configured is None:
+            value = "true"
+        elif configured.casefold() == "input":
             value = "input"
         else:
             normalized_values = {
-                "": "true",
+                "": "false",
                 "1": "true",
                 "yes": "true",
                 "on": "true",
