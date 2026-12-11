@@ -523,7 +523,7 @@ class ConformanceTests(unittest.TestCase):
                 "type": "UserAssigned",
                 "userAssignedIdentity": "identity-brain",
             },
-            "destination": {
+            "deadLetterDestination": {
                 "endpointType": "StorageBlob",
                 "properties": {
                     "resourceId": (
@@ -538,10 +538,42 @@ class ConformanceTests(unittest.TestCase):
         self.assertEqual(self.findings(dead_letter), [])
         dead_letter["resources"][-1]["properties"][
             "deadLetterWithResourceIdentity"
-        ]["destination"]["properties"].pop("blobContainerName")
+        ]["deadLetterDestination"]["properties"].pop("blobContainerName")
         self.assert_fails(
             dead_letter, "event_delivery_destination"
         )
+        decoy_dead = copy.deepcopy(inventory)
+        dead_delivery = copy.deepcopy(
+            decoy_dead["resources"][-1]["properties"][
+                "deadLetterWithResourceIdentity"
+            ]
+        ) if (
+            "deadLetterWithResourceIdentity"
+            in decoy_dead["resources"][-1]["properties"]
+        ) else {
+            "identity": {
+                "type": "UserAssigned",
+                "userAssignedIdentity": "identity-brain",
+            },
+            "deadLetterDestination": {
+                "endpointType": "StorageBlob",
+                "properties": {
+                    "resourceId": (
+                        f"/subscriptions/{subscription_id}/"
+                        "resourceGroups/fixture/providers/"
+                        "Microsoft.Storage/storageAccounts/fixture"
+                    ),
+                    "blobContainerName": "event-dead-letter",
+                },
+            },
+        }
+        decoy_dead["resources"][-1]["properties"][
+            "deadLetterWithResourceIdentity"
+        ] = {
+            **dead_delivery,
+            "destination": dead_delivery["deadLetterDestination"],
+        }
+        self.assert_fails(decoy_dead, "event_delivery")
         direct_dead = copy.deepcopy(inventory)
         direct_dead["resources"][-1]["properties"][
             "deadLetterDestination"
@@ -662,6 +694,22 @@ class ConformanceTests(unittest.TestCase):
         self.assertEqual(
             self.findings(valid_webhook), []
         )
+        for invalid_app_id in (
+            "plain-application",
+            "api://",
+            "api://app?",
+            "api://app with spaces",
+        ):
+            invalid_webhook = copy.deepcopy(valid_webhook)
+            invalid_webhook["resources"][-1]["properties"][
+                "deliveryWithResourceIdentity"
+            ]["destination"]["properties"][
+                "azureActiveDirectoryApplicationIdOrUri"
+            ] = invalid_app_id
+            self.assert_fails(
+                invalid_webhook,
+                "event_delivery_destination",
+            )
 
     def test_basic_publishing_policies_are_complete_and_disabled(
         self,
@@ -714,6 +762,15 @@ class ConformanceTests(unittest.TestCase):
         inventory["resources"][1]["properties"][
             "serverFarmId"
         ] = "missing-plan"
+        self.assert_fails(inventory, "server_farm")
+        subscription_id = synthetic_uuid(91)
+        inventory = self.inventory()
+        inventory["resources"][1]["properties"][
+            "serverFarmId"
+        ] = (
+            f"/subscriptions/{subscription_id}/resourceGroups/rg/"
+            "providers/Microsoft.Storage/storageAccounts/augur-flex"
+        )
         self.assert_fails(inventory, "server_farm")
 
     def test_existing_dependency_requires_explicit_approval(self) -> None:
@@ -825,6 +882,22 @@ class ConformanceTests(unittest.TestCase):
         self.assert_fails(
             inventory, "connection_public_exposure"
         )
+        wrong_provider = self.inventory()
+        subscription_id = synthetic_uuid(92)
+        wrong_provider["connections"][0]["target"] = (
+            f"/subscriptions/{subscription_id}/resourceGroups/rg/"
+            "providers/Microsoft.Network/privateEndpoints/augur-state"
+        )
+        self.assert_fails(
+            wrong_provider, "connection_target"
+        )
+        valid_arm = self.inventory()
+        subscription_id = synthetic_uuid(93)
+        valid_arm["connections"][0]["target"] = (
+            f"/subscriptions/{subscription_id}/resourceGroups/rg/"
+            "providers/Microsoft.Storage/storageAccounts/augur-state"
+        )
+        self.assertEqual(self.findings(valid_arm), [])
 
     def test_endpoint_controls_must_be_at_effective_paths(self) -> None:
         inventory = self.inventory()
@@ -972,6 +1045,18 @@ class ConformanceTests(unittest.TestCase):
                 self.assert_fails(
                     malformed, "principal_scope_reference"
                 )
+        canonical_uuid = synthetic_uuid(1)
+        for noncanonical in (
+            f"urn:uuid:{canonical_uuid}",
+            canonical_uuid.replace("-", ""),
+        ):
+            malformed = self.inventory()
+            malformed["principals"][0]["scope_reference"] = (
+                f"/subscriptions/{noncanonical}/resourceGroups/rg"
+            )
+            self.assert_fails(
+                malformed, "principal_scope_reference"
+            )
         subscription_resource = self.inventory()
         subscription_resource["principals"][0]["scope_class"] = (
             "resource"
@@ -1176,6 +1261,13 @@ class ConformanceTests(unittest.TestCase):
             wrong_connection_identity,
             "telemetry_authentication",
         )
+        invalid_reference = copy.deepcopy(aad_telemetry)
+        invalid_reference["resources"][1][
+            "application_insights_ref"
+        ] = []
+        self.assert_fails(
+            invalid_reference, "telemetry_authentication"
+        )
         local_auth_component = copy.deepcopy(aad_telemetry)
         local_auth_component["resources"][-1]["properties"][
             "DisableLocalAuth"
@@ -1328,6 +1420,49 @@ class ConformanceTests(unittest.TestCase):
         self.assert_fails(
             wrong_deployment, "deployment_storage"
         )
+        blob_override = copy.deepcopy(inventory)
+        blob_override["resources"][1]["properties"]["siteConfig"][
+            "appSettings"
+        ].append(
+            {
+                "name": (
+                    "AzureWebJobsStorage__blobServiceUri"
+                ),
+                "value": (
+                    "https://other-state.blob.core.windows.net"
+                ),
+            }
+        )
+        self.assert_fails(blob_override, "host_storage")
+        malformed_blob_uri = copy.deepcopy(inventory)
+        malformed_blob_uri["resources"][1]["properties"]["siteConfig"][
+            "appSettings"
+        ].append(
+            {
+                "name": (
+                    "AzureWebJobsStorage__blobServiceUri"
+                ),
+                "value": "https://[::1",
+            }
+        )
+        self.assert_fails(
+            malformed_blob_uri, "host_storage"
+        )
+        conflicting_identity = copy.deepcopy(inventory)
+        conflicting_identity["resources"][1]["properties"][
+            "siteConfig"
+        ]["appSettings"].append(
+            {
+                "name": (
+                    "AzureWebJobsStorage__"
+                    "managedIdentityResourceId"
+                ),
+                "value": "identity-other",
+            }
+        )
+        self.assert_fails(
+            conflicting_identity, "host_storage"
+        )
         leaked_deployment_url = copy.deepcopy(inventory)
         leaked_deployment_url["resources"][1]["properties"][
             "functionAppConfig"
@@ -1337,6 +1472,26 @@ class ConformanceTests(unittest.TestCase):
         )
         self.assert_fails(
             leaked_deployment_url, "deployment_storage"
+        )
+        nested_deployment_url = copy.deepcopy(inventory)
+        nested_deployment_url["resources"][1]["properties"][
+            "functionAppConfig"
+        ]["deployment"]["storage"]["value"] = (
+            "https://augur-state.blob.core.windows.net/"
+            "package-bundle/file.zip"
+        )
+        self.assert_fails(
+            nested_deployment_url, "deployment_storage"
+        )
+        invalid_container = copy.deepcopy(inventory)
+        invalid_container["resources"][1]["properties"][
+            "functionAppConfig"
+        ]["deployment"]["storage"]["value"] = (
+            "https://augur-state.blob.core.windows.net/"
+            "bad--container"
+        )
+        self.assert_fails(
+            invalid_container, "deployment_storage"
         )
 
     def test_unknown_modules_and_untrusted_steps_fail(self) -> None:
@@ -1562,6 +1717,11 @@ class ConformanceTests(unittest.TestCase):
         root = self.inventory()
         root["unexpected"] = True
         self.assert_fails(root, "inventory_keys")
+        non_list_resources = self.inventory()
+        non_list_resources["resources"] = None
+        self.assert_fails(
+            non_list_resources, "resources_shape"
+        )
         resource = self.inventory()
         resource["resources"][0]["unreviewed_setting"] = True
         self.assert_fails(resource, "resource_keys")
@@ -1574,6 +1734,7 @@ class ConformanceTests(unittest.TestCase):
             ("principal-id", lambda value: value["principals"][0].__setitem__("id", []), "principal_id"),
             ("principal-kind", lambda value: value["principals"][0].__setitem__("kind", []), "principal_kind"),
             ("connection-package", lambda value: value["connections"][0].__setitem__("package", []), "connection_package"),
+            ("connection-id", lambda value: value["connections"][0].__setitem__("id", []), "connection_id"),
             ("resource-package", lambda value: value["resources"][1].__setitem__("package", []), "package_boundary"),
             ("module-digest", lambda value: value["modules"].append({"name": "fixture", "version": "1", "sha256": [], "approved": True}), "module_digest"),
             ("knowledge-kind", lambda value: value["knowledge_records"][0].__setitem__("kind", []), "knowledge_kind"),
@@ -1621,6 +1782,12 @@ class ConformanceTests(unittest.TestCase):
         policy["resources"][
             "microsoft.eventgrid/topics/eventsubscriptions"
         ]["requires_delivery_identity"] = None
+        with self.assertRaises(checker.ConformanceError):
+            checker.validate_policy(policy)
+        policy = copy.deepcopy(self.policy)
+        policy["resources"]["microsoft.web/sites"].pop(
+            "deployment_blob_endpoint_suffixes"
+        )
         with self.assertRaises(checker.ConformanceError):
             checker.validate_policy(policy)
         with tempfile.TemporaryDirectory() as temporary:

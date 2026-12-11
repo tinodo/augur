@@ -8,7 +8,6 @@ import hashlib
 import json
 import re
 import sys
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -295,9 +294,7 @@ def scope_reference_matches_class(
     parts = [part.casefold() for part in raw_parts]
     if len(parts) < 2 or parts[0] != "subscriptions":
         return False
-    try:
-        uuid.UUID(parts[1])
-    except ValueError:
+    if UUID_PATTERN.fullmatch(parts[1]) is None:
         return False
     if scope_class == "subscription_read_only":
         return len(parts) == 2
@@ -387,6 +384,56 @@ def destination_resource_matches_endpoint(
         segments[1],
         segments[3],
     ) == expected
+
+
+def resolve_application_insights(
+    inventory: dict[str, Any],
+    raw: dict[str, Any],
+    package: str,
+) -> tuple[dict[str, Any] | None, bool]:
+    reference = raw.get("application_insights_ref")
+    if not isinstance(reference, str) or not reference:
+        return None, False
+    resources = inventory.get("resources")
+    if not isinstance(resources, list):
+        return None, False
+    component: dict[str, Any] | None = None
+    for candidate in resources:
+        if (
+            isinstance(candidate, dict)
+            and str(candidate.get("type", "")).casefold()
+            == "microsoft.insights/components"
+            and str(candidate.get("name", "")).casefold()
+            == reference.casefold()
+            and candidate.get("package") == package
+        ):
+            component = candidate
+            break
+    if component is None:
+        return None, False
+    properties = component.get("properties")
+    if not isinstance(properties, dict):
+        return None, False
+    present, local_auth_disabled = property_at_path(
+        properties, ("DisableLocalAuth",)
+    )
+    if not present or local_auth_disabled is not True:
+        return None, False
+    connections = inventory.get("connections")
+    connection_valid = isinstance(connections, list) and any(
+        isinstance(connection, dict)
+        and str(connection.get("target", "")).casefold()
+        == reference.casefold()
+        and connection.get("package") == package
+        and connection.get("auth_mode") == "managed_identity"
+        and connection.get("stored_secret") is False
+        and isinstance(connection.get("identity_ref"), str)
+        and isinstance(raw.get("identity_ref"), str)
+        and canonical_identity_id(connection["identity_ref"])
+        == canonical_identity_id(raw["identity_ref"])
+        for connection in connections
+    )
+    return properties, connection_valid
 
 
 def canonical_identity_id(value: str) -> str:
@@ -495,10 +542,31 @@ def valid_entra_identifier(value: Any) -> bool:
         return (
             parsed.scheme.casefold() == "api"
             and parsed.netloc != ""
+            and value == value.strip()
+            and not any(character.isspace() for character in parsed.netloc)
             and not parsed.query
             and not parsed.fragment
+            and "?" not in value
+            and "#" not in value
         )
-    return valid_connection_target(value)
+    return (
+        value.casefold().startswith("https://")
+        and valid_connection_target(value)
+    )
+
+
+def valid_blob_container_name(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    return (
+        3 <= len(value) <= 63
+        and re.fullmatch(
+            r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?",
+            value,
+        )
+        is not None
+        and "--" not in value
+    )
 
 
 def arm_id_matches_resource(
@@ -753,6 +821,14 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
                 rule["deployment_blob_endpoint_suffixes"],
                 f"policy.resources.{resource_type}."
                 "deployment_blob_endpoint_suffixes",
+            )
+        if (
+            resource_type.casefold() == "microsoft.web/sites"
+            and not rule.get("deployment_blob_endpoint_suffixes")
+        ):
+            raise ConformanceError(
+                "policy.resources.microsoft.web/sites: deployment blob "
+                "endpoint suffixes are required"
             )
         if (
             ("required_parent_type" in rule)
@@ -1149,7 +1225,18 @@ def check_event_delivery_identity(
             if not isinstance(parent_name, str) and isinstance(
                 raw.get("name"), str
             ):
-                parent_name = raw["name"].rsplit("/", 1)[0]
+                if "/" not in raw["name"]:
+                    findings.append(
+                        Finding(
+                            "event_delivery_identity",
+                            f"{path}.name",
+                            "event subscription name must include its parent "
+                            "topic or provide parent_ref",
+                        )
+                    )
+                    parent_name = ""
+                else:
+                    parent_name = raw["name"].rsplit("/", 1)[0]
             suffix = "/eventsubscriptions"
             parent_type = (
                 raw["type"][: -len(suffix)]
@@ -1348,10 +1435,24 @@ def check_event_delivery_identity(
         else:
             dead_rule = dict(rule)
             dead_rule["delivery_endpoint_types"] = ["StorageBlob"]
+            managed_dead = dict(dead_delivery)
+            if "destination" in managed_dead:
+                findings.append(
+                    Finding(
+                        "event_delivery",
+                        f"{path}.properties.deadLetterWithResourceIdentity."
+                        "destination",
+                        "dead-letter delivery must use "
+                        "deadLetterDestination",
+                    )
+                )
+            managed_dead["destination"] = managed_dead.get(
+                "deadLetterDestination"
+            )
             dead_raw = {
                 **raw,
                 "properties": {
-                    "deliveryWithResourceIdentity": dead_delivery
+                    "deliveryWithResourceIdentity": managed_dead
                 },
             }
             dead_findings, dead_identities = check_event_delivery_identity(
@@ -1364,7 +1465,7 @@ def check_event_delivery_identity(
             )
             findings.extend(dead_findings)
             identity_ids.update(dead_identities)
-            dead_destination = dead_delivery.get("destination")
+            dead_destination = managed_dead.get("destination")
             if isinstance(dead_destination, dict):
                 dead_properties = dead_destination.get("properties")
                 if (
@@ -2056,6 +2157,26 @@ def check_resources(
                     "settings",
                 )
             )
+        (
+            resolved_telemetry_properties,
+            resolved_telemetry_connection,
+        ) = resolve_application_insights(inventory, raw, package)
+        if (
+            "application_insights_ref" in raw
+            and (
+                resolved_telemetry_properties is None
+                or not resolved_telemetry_connection
+            )
+        ):
+            findings.append(
+                Finding(
+                    "telemetry_authentication",
+                    f"{path}.application_insights_ref",
+                    "Application Insights reference must resolve to a "
+                    "same-package Entra-only component and matching "
+                    "managed-identity connection",
+                )
+            )
         for app_index, settings in enumerate(
             exact_app_settings
         ):
@@ -2128,6 +2249,91 @@ def check_resources(
                 client_id_setting = normalized_settings.get(
                     "azurewebjobsstorage__clientid"
                 )
+                blob_service_uri = normalized_settings.get(
+                    "azurewebjobsstorage__blobserviceuri"
+                )
+                managed_identity_resource = normalized_settings.get(
+                    "azurewebjobsstorage__managedidentityresourceid"
+                )
+                effective_account = (
+                    account_name
+                    if isinstance(account_name, str)
+                    and account_name
+                    else None
+                )
+                if isinstance(blob_service_uri, str):
+                    blob_uri_valid = valid_connection_target(
+                        blob_service_uri
+                    )
+                    parsed_blob = (
+                        urlsplit(blob_service_uri)
+                        if blob_uri_valid
+                        else None
+                    )
+                    blob_host = (
+                        parsed_blob.hostname.casefold()
+                        if parsed_blob is not None
+                        and parsed_blob.hostname is not None
+                        else ""
+                    )
+                    if not blob_uri_valid or (
+                        parsed_blob is not None
+                        and parsed_blob.path.strip("/")
+                    ):
+                        findings.append(
+                            Finding(
+                                "host_storage",
+                                f"{path}.properties.siteConfig.appSettings."
+                                "AzureWebJobsStorage__blobServiceUri",
+                                "blob service URI must be a credential-free "
+                                "HTTPS service root",
+                            )
+                        )
+                    uri_account = blob_host.split(".", 1)[0]
+                    allowed_uri_hosts = {
+                        f"{uri_account}.{suffix.casefold()}"
+                        for suffix in rule[
+                            "deployment_blob_endpoint_suffixes"
+                        ]
+                        if uri_account
+                    }
+                    if (
+                        uri_account
+                        and blob_host not in allowed_uri_hosts
+                    ):
+                        findings.append(
+                            Finding(
+                                "host_storage",
+                                f"{path}.properties.siteConfig.appSettings."
+                                "AzureWebJobsStorage__blobServiceUri",
+                                "blob service URI must use an allowed "
+                                "Azure Blob endpoint suffix",
+                            )
+                        )
+                    if effective_account is not None:
+                        if (
+                            uri_account
+                            != effective_account.casefold()
+                        ):
+                            findings.append(
+                                Finding(
+                                    "host_storage",
+                                    f"{path}.properties.siteConfig.appSettings."
+                                    "AzureWebJobsStorage__blobServiceUri",
+                                    "blob URI and account name selectors differ",
+                                )
+                            )
+                    else:
+                        effective_account = uri_account
+                elif blob_service_uri is not None:
+                    findings.append(
+                        Finding(
+                            "host_storage",
+                            f"{path}.properties.siteConfig.appSettings."
+                            "AzureWebJobsStorage__blobServiceUri",
+                            "blob service URI must be a string",
+                        )
+                    )
                 storage_matches = [
                     resource
                     for resource in inventory["resources"]
@@ -2137,10 +2343,10 @@ def check_resources(
                     and resource.get("package") == package
                     and isinstance(resource.get("name"), str)
                     and resource["name"].casefold()
-                    == str(account_name).casefold()
+                    == str(effective_account).casefold()
                 ]
                 if (
-                    not isinstance(account_name, str)
+                    not isinstance(effective_account, str)
                     or len(storage_matches) != 1
                 ):
                     findings.append(
@@ -2169,9 +2375,25 @@ def check_resources(
                         resource_principal["kind"]
                         == "user_assigned_managed_identity"
                     ):
-                        if (
-                            not isinstance(client_id_setting, str)
-                            or client_id_setting.casefold()
+                        identity_selectors = [
+                            selector
+                            for selector in (
+                                client_id_setting,
+                                managed_identity_resource,
+                            )
+                            if selector is not None
+                        ]
+                        if len(identity_selectors) != 1:
+                            findings.append(
+                                Finding(
+                                    "host_storage",
+                                    f"{path}.properties.siteConfig.appSettings",
+                                    "exactly one clientId or "
+                                    "managedIdentityResourceId is required",
+                                )
+                            )
+                        elif client_id_setting is not None and (
+                            client_id_setting.casefold()
                             != str(
                                 resource_principal.get("client_id", "")
                             ).casefold()
@@ -2185,13 +2407,33 @@ def check_resources(
                                     "user-assigned principal",
                                 )
                             )
-                    elif client_id_setting is not None:
+                        elif managed_identity_resource is not None and (
+                            canonical_identity_id(
+                                str(managed_identity_resource)
+                            )
+                            != canonical_identity_id(
+                                str(raw.get("identity_ref", ""))
+                            )
+                        ):
+                            findings.append(
+                                Finding(
+                                    "host_storage",
+                                    f"{path}.properties.siteConfig.appSettings."
+                                    "AzureWebJobsStorage__managedIdentityResourceId",
+                                    "managed identity resource must match the "
+                                    "approved principal",
+                                )
+                            )
+                    elif (
+                        client_id_setting is not None
+                        or managed_identity_resource is not None
+                    ):
                         findings.append(
                             Finding(
                                 "host_storage",
-                                f"{path}.properties.siteConfig.appSettings."
-                                "AzureWebJobsStorage__clientId",
-                                "system-assigned identity must omit clientId",
+                                f"{path}.properties.siteConfig.appSettings",
+                                "system-assigned identity must omit "
+                                "clientId and managedIdentityResourceId",
                             )
                         )
                 deployment_present, deployment_auth = property_at_path(
@@ -2229,7 +2471,7 @@ def check_resources(
                             "credential-free HTTPS blob-container URL",
                         )
                     )
-                elif isinstance(account_name, str):
+                elif isinstance(effective_account, str):
                     parsed_storage = urlsplit(
                         deployment_storage["value"]
                     )
@@ -2239,16 +2481,26 @@ def check_resources(
                         else ""
                     )
                     allowed_hosts = {
-                        f"{account_name.casefold()}.{suffix.casefold()}"
+                        f"{effective_account.casefold()}.{suffix.casefold()}"
                         for suffix in rule[
                             "deployment_blob_endpoint_suffixes"
                         ]
                     }
                     if (
                         hostname not in allowed_hosts
-                        or not parsed_storage.path.strip("/").split("/", 1)[
-                            0
-                        ]
+                        or len(
+                            [
+                                segment
+                                for segment in parsed_storage.path.split(
+                                    "/"
+                                )
+                                if segment
+                            ]
+                        )
+                        != 1
+                        or not valid_blob_container_name(
+                            parsed_storage.path.strip("/")
+                        )
                     ):
                         findings.append(
                             Finding(
@@ -2348,71 +2600,11 @@ def check_resources(
                             resource_principal.get("client_id", "")
                         ).casefold()
                     )
-            telemetry_ref = raw.get("application_insights_ref")
-            telemetry_component_valid = False
-            telemetry_component_properties: dict[str, Any] | None = None
-            if (
-                isinstance(telemetry_ref, str)
-                and isinstance(
-                    inventory.get("resources"), list
-                )
-            ):
-                for candidate in inventory["resources"]:
-                    if (
-                        not isinstance(candidate, dict)
-                        or str(
-                            candidate.get("type", "")
-                        ).casefold()
-                        != "microsoft.insights/components"
-                        or str(
-                            candidate.get("name", "")
-                        ).casefold()
-                        != telemetry_ref.casefold()
-                        or candidate.get("package") != package
-                    ):
-                        continue
-                    component_properties = candidate.get(
-                        "properties"
-                    )
-                    if isinstance(component_properties, dict):
-                        present, local_auth_disabled = property_at_path(
-                            component_properties,
-                            ("DisableLocalAuth",),
-                        )
-                        telemetry_component_valid = (
-                            present
-                            and local_auth_disabled is True
-                        )
-                        telemetry_component_properties = (
-                            component_properties
-                            if telemetry_component_valid
-                            else None
-                        )
-                    if telemetry_component_valid:
-                        break
+            telemetry_component_properties = (
+                resolved_telemetry_properties
+            )
             telemetry_connection_valid = (
-                telemetry_component_valid
-                and isinstance(inventory.get("connections"), list)
-                and any(
-                    isinstance(connection, dict)
-                    and str(
-                        connection.get("target", "")
-                    ).casefold()
-                    == str(telemetry_ref).casefold()
-                    and connection.get("package") == package
-                    and connection.get("auth_mode")
-                    == "managed_identity"
-                    and connection.get("stored_secret") is False
-                    and isinstance(
-                        connection.get("identity_ref"), str
-                    )
-                    and isinstance(raw.get("identity_ref"), str)
-                    and canonical_identity_id(
-                        connection["identity_ref"]
-                    )
-                    == canonical_identity_id(raw["identity_ref"])
-                    for connection in inventory["connections"]
-                )
+                resolved_telemetry_connection
             )
             telemetry_locator_seen = False
             telemetry_locator_valid = True
@@ -2629,6 +2821,14 @@ def check_resources(
             matching_farms: list[dict[str, Any]] = []
             if isinstance(farm_reference, str) and farm_reference:
                 farm_name = farm_reference.rstrip("/").rsplit("/", 1)[-1]
+                farm_type_valid = (
+                    "/" not in farm_reference
+                    or arm_id_matches_resource(
+                        farm_reference,
+                        "microsoft.web/serverfarms",
+                        farm_name,
+                    )
+                )
                 matching_farms = [
                     candidate
                     for candidate in require_list(
@@ -2644,10 +2844,13 @@ def check_resources(
                     == farm_name.casefold()
                     and candidate.get("package") == package
                 ]
+            else:
+                farm_type_valid = False
             if (
                 not present
                 or not isinstance(farm_reference, str)
                 or not farm_reference
+                or not farm_type_valid
                 or len(matching_farms) != 1
             ):
                 findings.append(
@@ -2972,6 +3175,17 @@ def check_connections(
             )
             continue
         if (
+            not isinstance(value["id"], str)
+            or not value["id"]
+        ):
+            findings.append(
+                Finding(
+                    "connection_id",
+                    f"{path}.id",
+                    "connection id must be a non-empty string",
+                )
+            )
+        if (
             not isinstance(value["package"], str)
             or value["package"] not in packages
         ):
@@ -3019,8 +3233,22 @@ def check_connections(
                 for resource in resources
                 if isinstance(resource, dict)
                 and isinstance(resource.get("name"), str)
-                and resource["name"].casefold()
-                == resource_name.casefold()
+                and (
+                    (
+                        not target.startswith("/")
+                        and resource["name"].casefold()
+                        == resource_name.casefold()
+                    )
+                    or (
+                        target.startswith("/")
+                        and isinstance(resource.get("type"), str)
+                        and arm_id_matches_resource(
+                            target,
+                            resource["type"],
+                            resource["name"],
+                        )
+                    )
+                )
             ]
             if len(resolved_targets) != 1:
                 findings.append(
