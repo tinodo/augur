@@ -1081,6 +1081,8 @@ class CheckExecutionTests(unittest.TestCase):
             ("no", "false"),
             ("off", "false"),
             ("0", "false"),
+            ("2", "true"),
+            ("-2", "true"),
             ("", "false"),
             ("input", "input"),
         ):
@@ -1095,6 +1097,24 @@ class CheckExecutionTests(unittest.TestCase):
             "core.eol=crlf",
             checker.ordinary_materialization_config(checkout),
         )
+
+    @unittest.skipUnless(os.name == "nt", "Windows attributes regression")
+    def test_checkout_materializes_case_alias_gitattributes(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        selected = self.fixture.selected_paths[
+            ("WP-001", "autopilot")
+        ][0]
+        attributes = checkout / ".GITATTRIBUTES"
+        attributes.write_text(
+            f"{selected} ident\n", encoding="utf-8"
+        )
+        git(checkout, "add", "--", str(attributes.relative_to(checkout)))
+        git(checkout, "commit", "-m", "uppercase attributes")
+        with self.assertRaisesRegex(
+            checker.CheckError,
+            "tracked path uses forbidden Git attribute ident",
+        ):
+            checker.checkout_changes(checkout)
 
     def test_materialization_treats_bare_autocrlf_as_true(self) -> None:
         checkout = self.fixture.paths["autopilot"]

@@ -785,23 +785,26 @@ def ordinary_materialization_config(checkout: Path) -> list[str]:
         elif configured.casefold() == "input":
             value = "input"
         else:
+            folded = configured.casefold()
             normalized_values = {
                 "": "false",
-                "1": "true",
                 "yes": "true",
                 "on": "true",
                 "true": "true",
-                "0": "false",
                 "no": "false",
                 "off": "false",
                 "false": "false",
             }
-            try:
-                value = normalized_values[configured.casefold()]
-            except KeyError as error:
+            value = normalized_values.get(folded)
+            if (
+                value is None
+                and re.fullmatch(r"[+-]?[0-9]+", configured)
+            ):
+                value = "false" if int(configured, 10) == 0 else "true"
+            if value is None:
                 raise CheckError(
                     f"{checkout.name}: ordinary core.autocrlf is unsupported"
-                ) from error
+                )
     else:
         value = "false"
     configuration = ["-c", f"core.autocrlf={value}"]
@@ -973,7 +976,10 @@ def _checkout_changes_materialized(
             if mode not in {"100644", "100755"}:
                 continue
             path, relative = decode_index_path(checkout, raw_path)
-            if PurePosixPath(path).name != ".gitattributes":
+            name = PurePosixPath(path).name
+            if os.name == "nt":
+                name = name.casefold()
+            if name != ".gitattributes":
                 continue
             target = contained_path(
                 snapshot,
