@@ -278,13 +278,17 @@
       ],
       "skus": [],
       "disable_local_auth": true,
-      "public_network_access": "Enabled",
+      "public_ingestion": "Enabled",
+      "public_query": "Enabled",
       "property_paths": {
         "disable_local_auth": [
           "DisableLocalAuth"
         ],
-        "public_network_access": [
-          "publicNetworkAccess"
+        "public_ingestion": [
+          "publicNetworkAccessForIngestion"
+        ],
+        "public_query": [
+          "publicNetworkAccessForQuery"
         ]
       }
     },

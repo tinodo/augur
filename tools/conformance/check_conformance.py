@@ -312,19 +312,23 @@ def valid_dns_host(value: Any, *, require_fqdn: bool = True) -> bool:
     ):
         return False
     labels = value.split(".")
+    numeric_ipv4_labels = (
+        len(labels) <= 4
+        and all(
+            re.fullmatch(
+                r"(?:[0-9]+|0[xX][0-9A-Fa-f]+)", label
+            )
+            for label in labels
+        )
+    )
     return (
         bool(labels)
         and (not require_fqdn or len(labels) > 1)
         and all(DNS_LABEL.fullmatch(label) for label in labels)
         and not (len(labels) > 1 and labels[-1].isdigit())
-        and not (
-            len(labels) == 4
-            and all(
-                re.fullmatch(
-                    r"(?:[0-9]+|0[xX][0-9A-Fa-f]+)", label
-                )
-                for label in labels
-            )
+        and not numeric_ipv4_labels
+        and not re.fullmatch(
+            r"(?:[0-9]+|0[xX][0-9A-Fa-f]+)", labels[-1]
         )
     )
 
@@ -413,9 +417,9 @@ def scope_reference_matches_class(
         )
     if scope_class == "resource":
         return (
-            len(parts) >= 6
-            and parts[2] == "providers"
-            and (len(parts) - 4) % 2 == 0
+        len(parts) >= 6
+        and parts[2] == "providers"
+        and (len(parts) - 4) % 2 == 0
         )
     return False
 
@@ -427,6 +431,8 @@ def arm_provider_segments(reference: str) -> list[str] | None:
         return None
     parts = reference.strip("/").split("/")
     lowered = [part.casefold() for part in parts]
+    if "resourcegroups" not in lowered:
+        return None
     try:
         provider_index = lowered.index("providers")
     except ValueError:
@@ -603,6 +609,26 @@ def url_has_forbidden_credential(value: str) -> bool:
             return True
         if parsed.username is not None or parsed.password is not None:
             return True
+        path_markers = {
+            "apikey",
+            "accesskey",
+            "accountkey",
+            "clientsecret",
+            "connectionstring",
+            "password",
+            "sas",
+            "secret",
+            "sharedkey",
+            "sig",
+            "token",
+        }
+        if any(
+            marker in re.findall(r"[a-z0-9]+", segment.casefold())
+            for marker in path_markers
+            for segment in parsed.path.split("/")
+            if segment
+        ):
+            return True
         query_parts = [
             item.partition("=")[0].casefold()
             for item in parsed.query.split("&")
@@ -629,21 +655,20 @@ def contains_inline_credential(
 ) -> bool:
     if not isinstance(value, str):
         return False
-    normalized = normalized_identifier(value)
-    folded = value.casefold()
-    return (
+    return any(
         any(
-            normalized_identifier(marker) in normalized
+            normalized_identifier(marker)
+            in normalized_identifier(form)
             for marker in policy["forbidden_credential_markers"]
         )
         or any(
-            marker in folded
+            marker in form.casefold()
             for marker in policy[
                 "forbidden_credential_value_markers"
             ]
         )
-        or url_has_forbidden_credential(value)
-    )
+        for form in decoded_text_forms(value)
+    ) or url_has_forbidden_credential(value)
 
 
 def valid_connection_target(value: Any) -> bool:
@@ -652,6 +677,7 @@ def valid_connection_target(value: Any) -> bool:
     if (
         not value.isascii()
         or "\\" in value
+        or "%" in value
         or any(
             not 0x20 <= ord(character) <= 0x7E
             for form in decoded_text_forms(value)
@@ -741,6 +767,7 @@ def valid_entra_identifier(value: Any) -> bool:
         or not value
         or not value.isascii()
         or "\\" in value
+        or "%" in value
         or any(
             not 0x20 <= ord(character) <= 0x7E
             for form in decoded_text_forms(value)
@@ -904,11 +931,11 @@ def resolved_resource_instance_names(
 
 
 def resource_public_exposure(
-    resource: dict[str, Any], policy: dict[str, Any]
+    resource: dict[str, Any],
+    policy: dict[str, Any],
+    inventory: dict[str, Any],
 ) -> bool:
     properties = resource.get("properties")
-    if not isinstance(properties, dict):
-        return False
     resource_type = resource.get("type")
     rule = (
         resource_rule(policy, resource_type)
@@ -917,22 +944,45 @@ def resource_public_exposure(
     )
     if rule is None:
         return False
-    for control_name in (
-        "public_network_access",
-        "public_ingestion",
-        "public_query",
-    ):
-        control_path = effective_property_path(rule, control_name)
-        if not control_path:
-            continue
-        present, value = property_at_path(properties, control_path)
-        if (
-            present
-            and isinstance(value, str)
-            and value.casefold() == "enabled"
+    if isinstance(properties, dict):
+        for control_name in (
+            "public_network_access",
+            "public_ingestion",
+            "public_query",
         ):
-            return True
-    return False
+            control_path = effective_property_path(rule, control_name)
+            if not control_path:
+                continue
+            present, value = property_at_path(properties, control_path)
+            if (
+                present
+                and isinstance(value, str)
+                and value.casefold() == "enabled"
+            ):
+                return True
+    parent_type = rule.get("required_parent_type")
+    parent_ref = resource.get("parent_ref")
+    rows = inventory.get("resources")
+    if (
+        not isinstance(parent_type, str)
+        or not isinstance(parent_ref, str)
+        or not isinstance(rows, list)
+    ):
+        return False
+    parents = [
+        candidate
+        for candidate in rows
+        if isinstance(candidate, dict)
+        and isinstance(candidate.get("name"), str)
+        and str(candidate.get("type", "")).casefold()
+        == parent_type.casefold()
+        and candidate["name"].casefold() == parent_ref.casefold()
+        and candidate.get("package") == resource.get("package")
+    ]
+    return (
+        len(parents) == 1
+        and resource_public_exposure(parents[0], policy, inventory)
+    )
 
 
 def parse_semicolon_settings(
@@ -1427,18 +1477,21 @@ def has_forbidden_product_marker(
 ) -> bool:
     if not isinstance(value, str):
         return False
-    other_prefixes = {
-        str(rule["prefix"]).casefold()
+    other_products = {
+        str(rule["prefix"]).rstrip("-_").casefold()
         for rule in all_products.values()
         if rule is not product_rule
     }
-    segments = re.split(r"[/:]", value.casefold())
-    return any(
-        segment.startswith("ap-")
-        or any(segment.startswith(prefix) for prefix in other_prefixes)
-        for segment in segments
-        if segment
-    )
+    for form in decoded_text_forms(value):
+        folded = form.casefold()
+        tokens = re.findall(r"[a-z0-9]+", folded)
+        normalized = normalized_identifier(form)
+        if "ap" in tokens or any(
+            product in tokens or product in normalized
+            for product in other_products
+        ):
+            return True
+    return False
 
 
 def resource_rule(
@@ -2126,6 +2179,17 @@ def check_resources(
                     "resource name has invalid or ambiguous segments",
                 )
             )
+        elif (
+            (len(resource_type.split("/")) == 2 and "/" in name)
+            or len(name.split("/")) > len(resource_type.split("/")) - 1
+        ):
+            findings.append(
+                Finding(
+                    "resource_name",
+                    f"{path}.name",
+                    "resource name contains too many provider child segments",
+                )
+            )
         folded_type = resource_type.casefold()
         if any(
             folded_type == prefix or folded_type.startswith(prefix + "/")
@@ -2203,6 +2267,22 @@ def check_resources(
                             "tag key can contain an inline authentication secret",
                         )
                     )
+                if (
+                    has_forbidden_product_marker(
+                        tag_key, product_rule, products
+                    )
+                    or has_forbidden_product_marker(
+                        tag_value, product_rule, products
+                    )
+                ):
+                    findings.append(
+                        Finding(
+                            "legacy_or_wrong_prefix",
+                            tag_path,
+                            "tag data uses a forbidden product or legacy "
+                            "prefix",
+                        )
+                    )
                 if contains_inline_credential(tag_value, policy):
                     findings.append(
                         Finding(
@@ -2258,6 +2338,8 @@ def check_resources(
             "resource_prefix",
             "parent_ref",
             "application_insights_ref",
+            "identity_ref",
+            "source_path",
         ):
             identifier_value = raw.get(identifier_field)
             if (
@@ -2272,6 +2354,17 @@ def check_resources(
                         f"{path}.{identifier_field}",
                         f"{identifier_field} contains an inline "
                         "credential value",
+                    )
+                )
+            if has_forbidden_product_marker(
+                identifier_value, product_rule, products
+            ):
+                findings.append(
+                    Finding(
+                        "legacy_or_wrong_prefix",
+                        f"{path}.{identifier_field}",
+                        f"{identifier_field} uses a forbidden product "
+                        "or legacy prefix",
                     )
                 )
         if (
@@ -2685,8 +2778,16 @@ def check_resources(
                     )
                 )
             app_setting_name_value = (
-                key.casefold() == "name"
-                and ".appsettings[" in child_path.casefold()
+                resource_type.casefold() == "microsoft.web/sites"
+                and re.fullmatch(
+                    re.escape(
+                        f"{path}.properties.siteConfig.appSettings"
+                    )
+                    + r"\[[0-9]+\]\.name",
+                    child_path,
+                    flags=re.IGNORECASE,
+                )
+                is not None
             )
             if (
                 contains_inline_credential(value, policy)
@@ -3490,11 +3591,8 @@ def check_resources(
                         and aad_connection_locator
                     )
                 if not aad_connection_locator and (
-                    any(
-                        marker in compact_name
-                        for marker in policy[
-                            "forbidden_credential_markers"
-                        ]
+                    contains_inline_credential(
+                        setting_fields["name"], policy
                     )
                     or compact_name
                     in {
@@ -3837,6 +3935,14 @@ def check_principals(
                     "principal ID uses a forbidden product or legacy prefix",
                 )
             )
+        if contains_inline_credential(principal_id, policy):
+            findings.append(
+                Finding(
+                    "stored_secret",
+                    f"{path}.id",
+                    "principal ID contains an inline credential value",
+                )
+            )
         if not principal_id_valid:
             findings.append(
                 Finding(
@@ -3927,6 +4033,14 @@ def check_principals(
                 )
             )
         scope = value["scope_reference"]
+        if contains_inline_credential(scope, policy):
+            findings.append(
+                Finding(
+                    "stored_secret",
+                    f"{path}.scope_reference",
+                    "principal scope contains an inline credential value",
+                )
+            )
         if has_forbidden_product_marker(
             scope, product_rule, products
         ):
@@ -4067,6 +4181,25 @@ def check_connections(
             )
         target = value["target"]
         target_valid = valid_connection_target(target)
+        if contains_inline_credential(target, policy):
+            findings.append(
+                Finding(
+                    "stored_secret",
+                    f"{path}.target",
+                    "connection target contains an inline credential value",
+                )
+            )
+        if has_forbidden_product_marker(
+            target, product_rule, products
+        ):
+            findings.append(
+                Finding(
+                    "legacy_or_wrong_prefix",
+                    f"{path}.target",
+                    "connection target uses a forbidden product or "
+                    "legacy prefix",
+                )
+            )
         if not target_valid:
             findings.append(
                 Finding(
@@ -4128,7 +4261,9 @@ def check_connections(
         effective_public = (
             bool(isinstance(target, str) and "://" in target)
             if not resolved_targets
-            else resource_public_exposure(resolved_targets[0], policy)
+            else resource_public_exposure(
+                resolved_targets[0], policy, inventory
+            )
         )
         if target_valid and effective_public:
             if (
@@ -4163,6 +4298,17 @@ def check_connections(
             if isinstance(value["identity_ref"], str)
             else None
         )
+        if contains_inline_credential(
+            value.get("identity_ref"), policy
+        ):
+            findings.append(
+                Finding(
+                    "stored_secret",
+                    f"{path}.identity_ref",
+                    "connection identity reference contains an inline "
+                    "credential value",
+                )
+            )
         if principal is None:
             findings.append(
                 Finding(
@@ -4315,6 +4461,10 @@ def check_knowledge_and_steps(
     inventory: dict[str, Any], policy: dict[str, Any]
 ) -> list[Finding]:
     findings: list[Finding] = []
+    _, product_rule = product_policy(
+        policy, str(inventory.get("product", ""))
+    )
+    products = require_dict(policy["products"], "policy.products")
     records = inventory.get("knowledge_records")
     if not isinstance(records, list):
         findings.append(
@@ -4416,6 +4566,17 @@ def check_knowledge_and_steps(
                         "knowledge id must be a non-empty trimmed string",
                     )
                 )
+            if has_forbidden_product_marker(
+                record.get("id"), product_rule, products
+            ):
+                findings.append(
+                    Finding(
+                        "legacy_or_wrong_prefix",
+                        f"{path}.id",
+                        "knowledge record ID uses a forbidden product "
+                        "or legacy prefix",
+                    )
+                )
             if (
                 isinstance(kind, str)
                 and kind in {
@@ -4487,8 +4648,15 @@ def check_knowledge_and_steps(
                         )
                     )
             for child_path, key, value in walk(record, path):
-                normalized = normalized_identifier(key)
-                if any(marker in normalized for marker in forbidden):
+                normalized_keys = [
+                    normalized_identifier(form)
+                    for form in decoded_text_forms(str(key))
+                ]
+                if any(
+                    marker in normalized
+                    for normalized in normalized_keys
+                    for marker in forbidden
+                ):
                     findings.append(
                         Finding(
                             "forbidden_knowledge",
@@ -4516,7 +4684,8 @@ def check_knowledge_and_steps(
                         )
                     )
                 if isinstance(value, str) and any(
-                    marker in normalized_identifier(value)
+                    marker in normalized_identifier(form)
+                    for form in decoded_text_forms(value)
                     for marker in forbidden
                 ):
                     findings.append(
@@ -4567,6 +4736,17 @@ def check_knowledge_and_steps(
                         "step_fields",
                         f"{path}.id",
                         "step id must be a non-empty trimmed string",
+                    )
+                )
+            if has_forbidden_product_marker(
+                step.get("id"), product_rule, products
+            ):
+                findings.append(
+                    Finding(
+                        "legacy_or_wrong_prefix",
+                        f"{path}.id",
+                        "deployment step ID uses a forbidden product "
+                        "or legacy prefix",
                     )
                 )
             if contains_inline_credential(step.get("id"), policy):

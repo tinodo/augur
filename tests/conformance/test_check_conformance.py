@@ -484,12 +484,25 @@ class ConformanceTests(unittest.TestCase):
                 "properties": {
                     "DisableLocalAuth": True,
                     "ingestion_endpoint": "http://insecure.example",
-                    "publicNetworkAccess": "Enabled",
+                    "publicNetworkAccessForIngestion": "Enabled",
+                    "publicNetworkAccessForQuery": "Enabled",
                 },
             }
         )
         self.assert_fails(
             telemetry_component, "telemetry_authentication"
+        )
+        generic_component_public = copy.deepcopy(
+            telemetry_component
+        )
+        generic_properties = generic_component_public["resources"][-1][
+            "properties"
+        ]
+        generic_properties.pop("publicNetworkAccessForIngestion")
+        generic_properties.pop("publicNetworkAccessForQuery")
+        generic_properties["publicNetworkAccess"] = "Enabled"
+        self.assert_fails(
+            generic_component_public, "endpoint_policy"
         )
         inventory["resources"][-1]["properties"][
             "publicNetworkAccessForIngestion"
@@ -600,6 +613,40 @@ class ConformanceTests(unittest.TestCase):
             }
         )
         self.assert_fails(wrong_parent_arm, "connection_target")
+        public_parent = copy.deepcopy(inventory)
+        public_parent["resources"].append(
+            {
+                "type": (
+                    "Microsoft.Storage/storageAccounts/"
+                    "blobServices/containers"
+                ),
+                "name": "cont-one",
+                "package": "brain",
+                "lifecycle": "new",
+                "approved_existing_dependency": False,
+                "parent_ref": "augur-state",
+                "ownership_marker": "augur-public-parent-container",
+                "properties": {
+                    "publicAccess": "None",
+                },
+            }
+        )
+        public_parent["connections"].append(
+            {
+                "id": "brain-container",
+                "package": "brain",
+                "target": "cont-one",
+                "auth_mode": "managed_identity",
+                "identity_ref": "identity-brain",
+                "stored_secret": False,
+                "tls": "TLS1_2",
+                "public_endpoint": False,
+                "authorized": False,
+            }
+        )
+        self.assert_fails(
+            public_parent, "connection_public_exposure"
+        )
 
     def test_duplicate_client_uuids_cannot_cross_packages(self) -> None:
         inventory = self.inventory()
@@ -859,6 +906,17 @@ class ConformanceTests(unittest.TestCase):
             synthetic_destination_arm,
             "event_delivery_destination",
         )
+        subscription_destination_arm = copy.deepcopy(inventory)
+        subscription_destination_arm["resources"][-1]["properties"][
+            "deliveryWithResourceIdentity"
+        ]["destination"]["properties"]["resourceId"] = (
+            f"/subscriptions/{synthetic_uuid(97)}/providers/"
+            "Microsoft.Storage/storageAccounts/augur-state"
+        )
+        self.assert_fails(
+            subscription_destination_arm,
+            "event_delivery_destination",
+        )
         extra_delivery_field = copy.deepcopy(inventory)
         extra_delivery_field["resources"][-1]["properties"][
             "deliveryWithResourceIdentity"
@@ -970,6 +1028,9 @@ class ConformanceTests(unittest.TestCase):
             "api://augur.example.com/app%2500",
             "api://augur/app%250a",
             "api://augur/app%2520",
+            "api://2130706433",
+            "api://0x7f000001",
+            "api://127.0x1",
         ):
             invalid_webhook = copy.deepcopy(valid_webhook)
             invalid_webhook["resources"][-1]["properties"][
@@ -1094,6 +1155,14 @@ class ConformanceTests(unittest.TestCase):
             "Microsoft.Web/serverfarms/augur-flex"
         )
         self.assert_fails(synthetic_farm, "server_farm")
+        subscription_farm = self.inventory()
+        subscription_farm["resources"][1]["properties"][
+            "serverFarmId"
+        ] = (
+            f"/subscriptions/{synthetic_uuid(96)}/providers/"
+            "Microsoft.Web/serverfarms/augur-flex"
+        )
+        self.assert_fails(subscription_farm, "server_farm")
 
     def test_existing_dependency_requires_explicit_approval(self) -> None:
         existing = self.inventory()
@@ -1182,6 +1251,17 @@ class ConformanceTests(unittest.TestCase):
             },
         ]
         self.assert_fails(non_function_settings, "app_settings")
+        disguised_non_function_settings = self.inventory()
+        disguised_non_function_settings["resources"][0]["properties"][
+            "x.appSettings["
+        ] = {
+            "name": (
+                "AccountKey=rawsecret;SharedAccessSignature=synthetic"
+            )
+        }
+        self.assert_fails(
+            disguised_non_function_settings, "stored_secret"
+        )
         for metadata_field, metadata_value in (
             ("tags", {"accessKey": "synthetic"}),
             (
@@ -1225,6 +1305,9 @@ class ConformanceTests(unittest.TestCase):
                 self.assert_fails(
                     credential_metadata, "stored_secret"
                 )
+        encoded_tag = self.inventory()
+        encoded_tag["resources"][0]["tags"]["note"] = "Api%4Bey=raw"
+        self.assert_fails(encoded_tag, "stored_secret")
         for marker_field in ("ownership_marker", "resource_prefix"):
             with self.subTest(marker_field=marker_field):
                 padded_marker = self.inventory()
@@ -1366,6 +1449,13 @@ class ConformanceTests(unittest.TestCase):
             "https://999.1.1.1/path",
             "https://2130706433/path",
             "https://0x7f.0.0.0x1/path",
+            "https://127.0x1/path",
+            "https://169.254.0xa9fe/path",
+            "https://0177.0x1/path",
+            "https://service.example/token/abc",
+            "https://service.example/ApiKey=raw",
+            "https://service.example/token=raw/sig=raw",
+            "https://service.example/..%3B/a%40b%3Ac%3Dd",
             "ftp:attacker.example",
             "https://service.example?",
             "https://service.example#",
@@ -1508,6 +1598,16 @@ class ConformanceTests(unittest.TestCase):
         )
         self.assert_fails(
             invalid_symbolic_principal, "principal_id"
+        )
+        credential_principal_id = self.inventory()
+        credential_principal_id["principals"][0]["id"] = (
+            "identity-secret"
+        )
+        credential_principal_id["principals"][0]["scope_reference"] = (
+            "synthetic:resource_group:accountkey-dev"
+        )
+        self.assert_fails(
+            credential_principal_id, "stored_secret"
         )
         slash_symbolic_principal = self.inventory()
         slash_symbolic_principal["principals"][0]["kind"] = (
@@ -1778,6 +1878,10 @@ class ConformanceTests(unittest.TestCase):
             "AzureWebJobsStorage ",
             "Storage:Account:Key",
             "APPINSIGHTS:INSTRUMENTATIONKEY",
+            "Bearer eyJsynthetic",
+            "https://user:dummy"
+            + chr(64)
+            + "example.invalid?sig=synthetic",
         ):
             with self.subTest(setting_name=setting_name):
                 unexpected_host_selector = self.inventory()
@@ -1896,7 +2000,8 @@ class ConformanceTests(unittest.TestCase):
                 "ownership_marker": "augur-insights",
                 "properties": {
                     "DisableLocalAuth": True,
-                    "publicNetworkAccess": "Enabled",
+                    "publicNetworkAccessForIngestion": "Enabled",
+                    "publicNetworkAccessForQuery": "Enabled",
                     "instrumentation_key_ref": "synthetic",
                     "ingestion_endpoint": "https://inference.example",
                     "live_endpoint": "https://live.example",
@@ -2330,6 +2435,11 @@ class ConformanceTests(unittest.TestCase):
         blank_step_id = self.inventory()
         blank_step_id["deployment_steps"][0]["id"] = "   "
         self.assert_fails(blank_step_id, "step_fields")
+        encoded_step_id = self.inventory()
+        encoded_step_id["deployment_steps"][0]["id"] = (
+            "step-%73ecret"
+        )
+        self.assert_fails(encoded_step_id, "stored_secret")
 
     def test_factual_catalog_and_generic_operations_pass(self) -> None:
         inventory = self.inventory()
@@ -2516,6 +2626,13 @@ class ConformanceTests(unittest.TestCase):
         self.assert_fails(
             credential_knowledge, "stored_secret"
         )
+        encoded_knowledge = self.inventory()
+        encoded_knowledge["knowledge_records"][0]["signals"].append(
+            "hold%6fut"
+        )
+        self.assert_fails(
+            encoded_knowledge, "embedded_eval_data"
+        )
         canned = self.inventory()
         canned["knowledge_records"][0]["facts"] = {
             "preset threshold": None
@@ -2588,6 +2705,41 @@ class ConformanceTests(unittest.TestCase):
         )
         self.assert_fails(
             cross_product_name, "legacy_or_wrong_prefix"
+        )
+        qualified_top_level = self.inventory()
+        qualified_top_level["resources"][0]["name"] = (
+            "augur-extra/bogus"
+        )
+        self.assert_fails(
+            qualified_top_level, "resource_name"
+        )
+        embedded_product_data = self.inventory()
+        embedded_product_data["resources"][0]["tags"]["owner"] = (
+            "herald-team"
+        )
+        embedded_product_data["resources"][0]["tags"][
+            "ap_managed"
+        ] = "true"
+        embedded_product_data["resources"][0]["ownership_marker"] = (
+            "augur-herald-storage"
+        )
+        embedded_product_data["resources"][0]["source_path"] = (
+            "ap-legacy/storage.bicep"
+        )
+        embedded_product_data["connections"][0]["id"] = (
+            "herald_state"
+        )
+        embedded_product_data["connections"][0]["target"] = (
+            "https://herald-api.example/v1"
+        )
+        embedded_product_data["knowledge_records"][0]["id"] = (
+            "herald-catalog-001"
+        )
+        embedded_product_data["deployment_steps"][0]["id"] = (
+            "ap-validate-template"
+        )
+        self.assert_fails(
+            embedded_product_data, "legacy_or_wrong_prefix"
         )
         valid = self.inventory()
         valid["resources"][0]["ownership_marker"] = "augur-storage-v2"
