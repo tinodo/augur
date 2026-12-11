@@ -302,7 +302,7 @@ def case_insensitive_fields(
     return normalized
 
 
-def valid_dns_host(value: Any) -> bool:
+def valid_dns_host(value: Any, *, require_fqdn: bool = True) -> bool:
     if (
         not isinstance(value, str)
         or not value
@@ -314,8 +314,18 @@ def valid_dns_host(value: Any) -> bool:
     labels = value.split(".")
     return (
         bool(labels)
+        and (not require_fqdn or len(labels) > 1)
         and all(DNS_LABEL.fullmatch(label) for label in labels)
         and not (len(labels) > 1 and labels[-1].isdigit())
+        and not (
+            len(labels) == 4
+            and all(
+                re.fullmatch(
+                    r"(?:[0-9]+|0[xX][0-9A-Fa-f]+)", label
+                )
+                for label in labels
+            )
+        )
     )
 
 
@@ -411,6 +421,8 @@ def scope_reference_matches_class(
 
 
 def arm_provider_segments(reference: str) -> list[str] | None:
+    if not reference.startswith("/"):
+        return None
     if not scope_reference_matches_class(reference, "resource"):
         return None
     parts = reference.strip("/").split("/")
@@ -612,13 +624,43 @@ def url_has_forbidden_credential(value: str) -> bool:
     return False
 
 
+def contains_inline_credential(
+    value: Any, policy: dict[str, Any]
+) -> bool:
+    if not isinstance(value, str):
+        return False
+    normalized = normalized_identifier(value)
+    folded = value.casefold()
+    return (
+        any(
+            normalized_identifier(marker) in normalized
+            for marker in policy["forbidden_credential_markers"]
+        )
+        or any(
+            marker in folded
+            for marker in policy[
+                "forbidden_credential_value_markers"
+            ]
+        )
+        or url_has_forbidden_credential(value)
+    )
+
+
 def valid_connection_target(value: Any) -> bool:
     if not isinstance(value, str) or not value or value != value.strip():
         return False
     if (
         not value.isascii()
         or "\\" in value
-        or re.search(r"%(?![0-9A-Fa-f]{2})", value)
+        or any(
+            not 0x20 <= ord(character) <= 0x7E
+            for form in decoded_text_forms(value)
+            for character in form
+        )
+        or any(
+            re.search(r"%(?![0-9A-Fa-f]{2})", form)
+            for form in decoded_text_forms(value)
+        )
         or any("\\" in form for form in decoded_text_forms(value))
         or any(
             re.search(
@@ -699,7 +741,15 @@ def valid_entra_identifier(value: Any) -> bool:
         or not value
         or not value.isascii()
         or "\\" in value
-        or re.search(r"%(?![0-9A-Fa-f]{2})", value)
+        or any(
+            not 0x20 <= ord(character) <= 0x7E
+            for form in decoded_text_forms(value)
+            for character in form
+        )
+        or any(
+            re.search(r"%(?![0-9A-Fa-f]{2})", form)
+            for form in decoded_text_forms(value)
+        )
         or any("\\" in form for form in decoded_text_forms(value))
         or any(
             re.search(
@@ -714,7 +764,8 @@ def valid_entra_identifier(value: Any) -> bool:
             character.isspace()
             or ord(character) < 0x20
             or ord(character) == 0x7F
-            for character in unquote(value)
+            for form in decoded_text_forms(value)
+            for character in form
         )
     ):
         return False
@@ -729,7 +780,7 @@ def valid_entra_identifier(value: Any) -> bool:
         return (
             parsed.scheme.casefold() == "api"
             and parsed.hostname is not None
-            and valid_dns_host(parsed.hostname)
+            and valid_dns_host(parsed.hostname, require_fqdn=False)
             and value == value.strip()
             and parsed.username is None
             and parsed.password is None
@@ -769,8 +820,18 @@ def valid_blob_container_name(value: Any) -> bool:
     )
 
 
+def valid_storage_table_name(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and 3 <= len(value) <= 63
+        and re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", value) is not None
+    )
+
+
 def arm_id_matches_resource(
-    reference: str, resource_type: str, resource_name: str
+    reference: str,
+    resource_type: str,
+    resource_names: str | tuple[str, ...],
 ) -> bool:
     segments = arm_provider_segments(reference)
     if segments is None:
@@ -787,25 +848,90 @@ def arm_id_matches_resource(
             or segments[segment_index] != provider_type
         ):
             return False
-    expected_length = 1 + 2 * len(type_parts[1:])
-    return (
-        len(segments) == expected_length
-        and segments[-1] == resource_name.casefold()
+    expected_names = (
+        (resource_names,)
+        if isinstance(resource_names, str)
+        else resource_names
+    )
+    expected_count = len(type_parts[1:])
+    expected_length = 1 + 2 * expected_count
+    if (
+        len(segments) != expected_length
+        or len(expected_names) != expected_count
+    ):
+        return False
+    return all(
+        segments[2 + index * 2] == expected_name.casefold()
+        for index, expected_name in enumerate(expected_names)
     )
 
 
-def resource_public_exposure(resource: dict[str, Any]) -> bool:
+def resolved_resource_instance_names(
+    resource: dict[str, Any],
+) -> tuple[str, ...]:
+    resource_type = resource.get("type")
+    resource_name = resource.get("name")
+    if (
+        not isinstance(resource_type, str)
+        or not isinstance(resource_name, str)
+    ):
+        return ()
+    expected_count = len(resource_type.split("/")) - 1
+    name_parts = tuple(resource_name.split("/"))
+    if len(name_parts) == expected_count:
+        return name_parts
+    parent_ref = resource.get("parent_ref")
+    if not isinstance(parent_ref, str):
+        return ()
+    leaf_name = name_parts[-1]
+    folded_type = resource_type.casefold()
+    if (
+        folded_type
+        in {
+            "microsoft.storage/storageaccounts/"
+            "blobservices/containers",
+            "microsoft.storage/storageaccounts/"
+            "queueservices/queues",
+            "microsoft.storage/storageaccounts/"
+            "tableservices/tables",
+        }
+        and expected_count == 3
+    ):
+        return parent_ref, "default", leaf_name
+    if expected_count == 2:
+        return parent_ref, leaf_name
+    return ()
+
+
+def resource_public_exposure(
+    resource: dict[str, Any], policy: dict[str, Any]
+) -> bool:
     properties = resource.get("properties")
     if not isinstance(properties, dict):
         return False
-    for _, key, value in walk(properties, "$"):
-        if str(key).casefold() in {
-            "publicnetworkaccess",
-            "publicnetworkaccessforingestion",
-            "publicnetworkaccessforquery",
-        } and isinstance(value, str):
-            if value.casefold() == "enabled":
-                return True
+    resource_type = resource.get("type")
+    rule = (
+        resource_rule(policy, resource_type)
+        if isinstance(resource_type, str)
+        else None
+    )
+    if rule is None:
+        return False
+    for control_name in (
+        "public_network_access",
+        "public_ingestion",
+        "public_query",
+    ):
+        control_path = effective_property_path(rule, control_name)
+        if not control_path:
+            continue
+        present, value = property_at_path(properties, control_path)
+        if (
+            present
+            and isinstance(value, str)
+            and value.casefold() == "enabled"
+        ):
+            return True
     return False
 
 
@@ -1292,6 +1418,27 @@ def prefix_findings(
                 )
             )
     return findings
+
+
+def has_forbidden_product_marker(
+    value: Any,
+    product_rule: dict[str, Any],
+    all_products: dict[str, Any],
+) -> bool:
+    if not isinstance(value, str):
+        return False
+    other_prefixes = {
+        str(rule["prefix"]).casefold()
+        for rule in all_products.values()
+        if rule is not product_rule
+    }
+    segments = re.split(r"[/:]", value.casefold())
+    return any(
+        segment.startswith("ap-")
+        or any(segment.startswith(prefix) for prefix in other_prefixes)
+        for segment in segments
+        if segment
+    )
 
 
 def resource_rule(
@@ -1934,13 +2081,6 @@ def check_resources(
         normalized_identifier(item)
         for item in policy["forbidden_capacity_properties"]
     }
-    forbidden_credential_markers = {
-        normalized_identifier(item)
-        for item in policy["forbidden_credential_markers"]
-    }
-    approved_security_keys = {
-        "allowsharedkeyaccess",
-    }
     seen_identity_packages: dict[str, set[str]] = {}
     products = require_dict(policy["products"], "policy.products")
     accepted_resources: list[dict[str, Any]] = []
@@ -2055,11 +2195,7 @@ def check_resources(
                         )
                     )
                     continue
-                normalized_tag_key = normalized_identifier(tag_key)
-                if any(
-                    marker in normalized_tag_key
-                    for marker in forbidden_credential_markers
-                ):
+                if contains_inline_credential(tag_key, policy):
                     findings.append(
                         Finding(
                             "stored_secret",
@@ -2067,15 +2203,7 @@ def check_resources(
                             "tag key can contain an inline authentication secret",
                         )
                     )
-                if (
-                    any(
-                        marker in tag_value.casefold()
-                        for marker in policy[
-                            "forbidden_credential_value_markers"
-                        ]
-                    )
-                    or url_has_forbidden_credential(tag_value)
-                ):
+                if contains_inline_credential(tag_value, policy):
                     findings.append(
                         Finding(
                             "stored_secret",
@@ -2100,20 +2228,28 @@ def check_resources(
                         f"{metadata_field} must be a non-empty trimmed string",
                     )
                 )
-            elif (
-                any(
-                    marker in metadata_value.casefold()
-                    for marker in policy[
-                        "forbidden_credential_value_markers"
-                    ]
-                )
-                or url_has_forbidden_credential(metadata_value)
-            ):
+            elif contains_inline_credential(metadata_value, policy):
                 findings.append(
                     Finding(
                         "stored_secret",
                         metadata_path,
                         f"{metadata_field} contains an inline credential value",
+                    )
+                )
+        for marker_field in ("ownership_marker", "resource_prefix"):
+            if marker_field not in raw:
+                continue
+            marker_value = raw[marker_field]
+            if (
+                not isinstance(marker_value, str)
+                or not marker_value
+                or marker_value != marker_value.strip()
+            ):
+                findings.append(
+                    Finding(
+                        "resource_metadata",
+                        f"{path}.{marker_field}",
+                        f"{marker_field} must be a non-empty trimmed string",
                     )
                 )
         for identifier_field in (
@@ -2126,14 +2262,8 @@ def check_resources(
             identifier_value = raw.get(identifier_field)
             if (
                 isinstance(identifier_value, str)
-                and (
-                    any(
-                        marker in identifier_value.casefold()
-                        for marker in policy[
-                            "forbidden_credential_value_markers"
-                        ]
-                    )
-                    or url_has_forbidden_credential(identifier_value)
+                and contains_inline_credential(
+                    identifier_value, policy
                 )
             ):
                 findings.append(
@@ -2267,6 +2397,49 @@ def check_resources(
                         "same-package parent",
                     )
                 )
+            storage_child_types = {
+                "microsoft.storage/storageaccounts/"
+                "blobservices/containers": "blob_container",
+                "microsoft.storage/storageaccounts/"
+                "queueservices/queues": "queue",
+                "microsoft.storage/storageaccounts/"
+                "tableservices/tables": "table",
+            }
+            storage_child_kind = storage_child_types.get(
+                resource_type.casefold()
+            )
+            if (
+                storage_child_kind is not None
+                and isinstance(name, str)
+            ):
+                name_parts = name.split("/")
+                if len(name_parts) > 1 and (
+                    len(name_parts) != 3
+                    or name_parts[1].casefold() != "default"
+                ):
+                    findings.append(
+                        Finding(
+                            "resource_name",
+                            f"{path}.name",
+                            "qualified Storage child names must use "
+                            "<account>/default/<child>",
+                        )
+                    )
+                child_name = name_parts[-1]
+                child_name_valid = (
+                    valid_storage_table_name(child_name)
+                    if storage_child_kind == "table"
+                    else valid_blob_container_name(child_name)
+                )
+                if not child_name_valid:
+                    findings.append(
+                        Finding(
+                            "resource_name",
+                            f"{path}.name",
+                            f"{storage_child_kind} name is not a valid "
+                            "provider name",
+                        )
+                    )
         kind = raw.get("kind")
         allowed_kinds = {
             canonical_scalar(item) for item in rule["kinds"]
@@ -2482,6 +2655,13 @@ def check_resources(
                 )
         for child_path, key, value in walk(properties, f"{path}.properties"):
             normalized = normalized_identifier(key)
+            allow_shared_key_control = (
+                resource_type.casefold()
+                == "microsoft.storage/storageaccounts"
+                and key.casefold() == "allowsharedkeyaccess"
+                and child_path.casefold()
+                == f"{path}.properties.allowsharedkeyaccess".casefold()
+            )
             if (
                 normalized in forbidden_properties
                 and is_active(value)
@@ -2493,10 +2673,10 @@ def check_resources(
                         f"{key} has a forbidden active value",
                     )
                 )
-            if any(
-                marker in normalized
-                for marker in forbidden_credential_markers
-            ) and normalized not in approved_security_keys:
+            if (
+                contains_inline_credential(key, policy)
+                and not allow_shared_key_control
+            ):
                 findings.append(
                     Finding(
                         "stored_secret",
@@ -2504,14 +2684,13 @@ def check_resources(
                         f"{key} can contain an inline authentication secret",
                     )
                 )
-            if isinstance(value, str) and (
-                any(
-                    marker in value.casefold()
-                    for marker in policy[
-                        "forbidden_credential_value_markers"
-                    ]
-                )
-                or url_has_forbidden_credential(value)
+            app_setting_name_value = (
+                key.casefold() == "name"
+                and ".appsettings[" in child_path.casefold()
+            )
+            if (
+                contains_inline_credential(value, policy)
+                and not app_setting_name_value
             ):
                 findings.append(
                     Finding(
@@ -2645,6 +2824,17 @@ def check_resources(
                 part.casefold() for part in effective_app_path
             )
         ]
+        if (
+            resource_type.casefold() != "microsoft.web/sites"
+            and all_app_settings
+        ):
+            findings.append(
+                Finding(
+                    "app_settings",
+                    path,
+                    "appSettings is valid only on Function apps",
+                )
+            )
         if (
             resource_type.casefold() == "microsoft.web/sites"
             and unexpected_app_settings
@@ -3321,17 +3511,8 @@ def check_resources(
                             f"app setting {setting_fields['name']!r} can contain credentials",
                         )
                     )
-                value_folded = setting_fields["value"].casefold()
-                if (
-                    any(
-                        marker in value_folded
-                        for marker in policy[
-                            "forbidden_credential_value_markers"
-                        ]
-                    )
-                    or url_has_forbidden_credential(
-                        setting_fields["value"]
-                    )
+                if contains_inline_credential(
+                    setting_fields["value"], policy
                 ):
                     findings.append(
                         Finding(
@@ -3355,6 +3536,20 @@ def check_resources(
                         "Application Insights connection-string locator "
                         "requires an exact Entra-authenticated component "
                         "and managed-identity connection",
+                    )
+                )
+            if (
+                "applicationinsights_authentication_string"
+                in normalized_settings
+                and not telemetry_auth_valid
+            ):
+                findings.append(
+                    Finding(
+                        "telemetry_authentication",
+                        f"{path}.properties.siteConfig.appSettings."
+                        "APPLICATIONINSIGHTS_AUTHENTICATION_STRING",
+                        "Application Insights authentication must use the "
+                        "approved managed-identity principal",
                     )
                 )
         identity_ref = raw.get("identity_ref")
@@ -3556,6 +3751,10 @@ def check_principals(
     allowed_scopes = set(policy["principal_scope_classes"])
     principals: dict[str, dict[str, Any]] = {}
     client_id_packages: dict[str, set[str]] = {}
+    _, product_rule = product_policy(
+        policy, str(inventory.get("product", ""))
+    )
+    products = require_dict(policy["products"], "policy.products")
     for index, value in enumerate(rows):
         path = f"$.principals[{index}]"
         if not isinstance(value, dict):
@@ -3624,6 +3823,18 @@ def check_principals(
                     principal_id,
                     "microsoft.managedidentity/userassignedidentities",
                     principal_name,
+                )
+            )
+        elif "/" in principal_id:
+            principal_id_valid = False
+        if has_forbidden_product_marker(
+            principal_id, product_rule, products
+        ):
+            findings.append(
+                Finding(
+                    "legacy_or_wrong_prefix",
+                    f"{path}.id",
+                    "principal ID uses a forbidden product or legacy prefix",
                 )
             )
         if not principal_id_valid:
@@ -3716,6 +3927,16 @@ def check_principals(
                 )
             )
         scope = value["scope_reference"]
+        if has_forbidden_product_marker(
+            scope, product_rule, products
+        ):
+            findings.append(
+                Finding(
+                    "legacy_or_wrong_prefix",
+                    f"{path}.scope_reference",
+                    "principal scope uses a forbidden product or legacy prefix",
+                )
+            )
         if (
             not isinstance(scope, str)
             or not scope
@@ -3760,6 +3981,10 @@ def check_connections(
                 "connections must be an array",
             )
         ]
+    _, product_rule = product_policy(
+        policy, str(inventory.get("product", ""))
+    )
+    products = require_dict(policy["products"], "policy.products")
     for index, value in enumerate(rows):
         path = f"$.connections[{index}]"
         if not isinstance(value, dict):
@@ -3787,15 +4012,35 @@ def check_connections(
                 )
             )
             continue
+        connection_id = value["id"]
         if (
-            not isinstance(value["id"], str)
-            or not value["id"]
+            not isinstance(connection_id, str)
+            or not connection_id
+            or connection_id != connection_id.strip()
         ):
             findings.append(
                 Finding(
                     "connection_id",
                     f"{path}.id",
-                    "connection id must be a non-empty string",
+                    "connection id must be a non-empty trimmed string",
+                )
+            )
+        if contains_inline_credential(connection_id, policy):
+            findings.append(
+                Finding(
+                    "stored_secret",
+                    f"{path}.id",
+                    "connection id contains an inline credential value",
+                )
+            )
+        if has_forbidden_product_marker(
+            connection_id, product_rule, products
+        ):
+            findings.append(
+                Finding(
+                    "legacy_or_wrong_prefix",
+                    f"{path}.id",
+                    "connection ID uses a forbidden product or legacy prefix",
                 )
             )
         if (
@@ -3858,7 +4103,7 @@ def check_connections(
                         and arm_id_matches_resource(
                             target,
                             resource["type"],
-                            resource["name"],
+                            resolved_resource_instance_names(resource),
                         )
                     )
                 )
@@ -3872,10 +4117,18 @@ def check_connections(
                         "approved resource",
                     )
                 )
+            elif resolved_targets[0].get("package") != value.get("package"):
+                findings.append(
+                    Finding(
+                        "connection_identity_boundary",
+                        f"{path}.target",
+                        "resolved target crosses package boundaries",
+                    )
+                )
         effective_public = (
             bool(isinstance(target, str) and "://" in target)
             if not resolved_targets
-            else resource_public_exposure(resolved_targets[0])
+            else resource_public_exposure(resolved_targets[0], policy)
         )
         if target_valid and effective_public:
             if (
@@ -4154,12 +4407,13 @@ def check_knowledge_and_steps(
             if (
                 not isinstance(record.get("id"), str)
                 or not record.get("id")
+                or record["id"] != record["id"].strip()
             ):
                 findings.append(
                     Finding(
                         "knowledge_fields",
                         f"{path}.id",
-                        "knowledge id must be a non-empty string",
+                        "knowledge id must be a non-empty trimmed string",
                     )
                 )
             if (
@@ -4171,13 +4425,15 @@ def check_knowledge_and_steps(
                 and (
                     not isinstance(record.get("resource_type"), str)
                     or not record.get("resource_type")
+                    or record["resource_type"]
+                    != record["resource_type"].strip()
                 )
             ):
                 findings.append(
                     Finding(
                         "knowledge_fields",
                         f"{path}.resource_type",
-                        "resource_type must be a non-empty string",
+                        "resource_type must be a non-empty trimmed string",
                     )
                 )
             if (
@@ -4209,12 +4465,17 @@ def check_knowledge_and_steps(
                     )
                 )
             if kind == "generic_operation":
-                if not isinstance(record.get("operation"), str):
+                if (
+                    not isinstance(record.get("operation"), str)
+                    or not record["operation"]
+                    or record["operation"]
+                    != record["operation"].strip()
+                ):
                     findings.append(
                         Finding(
                             "knowledge_fields",
                             f"{path}.operation",
-                            "operation must be a string",
+                            "operation must be a non-empty trimmed string",
                         )
                     )
                 if type(record.get("mutates")) is not bool:
@@ -4227,7 +4488,7 @@ def check_knowledge_and_steps(
                     )
             for child_path, key, value in walk(record, path):
                 normalized = normalized_identifier(key)
-                if normalized in forbidden:
+                if any(marker in normalized for marker in forbidden):
                     findings.append(
                         Finding(
                             "forbidden_knowledge",
@@ -4235,13 +4496,28 @@ def check_knowledge_and_steps(
                             f"{key} is forbidden in runtime development input",
                         )
                     )
+                if contains_inline_credential(key, policy):
+                    findings.append(
+                        Finding(
+                            "stored_secret",
+                            child_path,
+                            "knowledge field name contains an inline "
+                            "credential",
+                        )
+                    )
+                if isinstance(value, str) and contains_inline_credential(
+                    value, policy
+                ):
+                    findings.append(
+                        Finding(
+                            "stored_secret",
+                            child_path,
+                            "knowledge value contains an inline credential",
+                        )
+                    )
                 if isinstance(value, str) and any(
                     marker in normalized_identifier(value)
-                    for marker in (
-                        "holdout",
-                        "syntheticcard",
-                        "cannedcard",
-                    )
+                    for marker in forbidden
                 ):
                     findings.append(
                         Finding(
@@ -4284,12 +4560,21 @@ def check_knowledge_and_steps(
             if (
                 not isinstance(step.get("id"), str)
                 or not step.get("id")
+                or step["id"] != step["id"].strip()
             ):
                 findings.append(
                     Finding(
                         "step_fields",
                         f"{path}.id",
-                        "step id must be a non-empty string",
+                        "step id must be a non-empty trimmed string",
+                    )
+                )
+            if contains_inline_credential(step.get("id"), policy):
+                findings.append(
+                    Finding(
+                        "stored_secret",
+                        f"{path}.id",
+                        "deployment step id contains an inline credential",
                     )
                 )
             if (

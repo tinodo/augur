@@ -484,6 +484,7 @@ class ConformanceTests(unittest.TestCase):
                 "properties": {
                     "DisableLocalAuth": True,
                     "ingestion_endpoint": "http://insecure.example",
+                    "publicNetworkAccess": "Enabled",
                 },
             }
         )
@@ -571,6 +572,34 @@ class ConformanceTests(unittest.TestCase):
             "different-state/default/events"
         )
         self.assert_fails(mismatched, "resource_parent")
+        malformed_child = copy.deepcopy(inventory)
+        malformed_child["resources"][5]["name"] = (
+            "augur-state/wrong-service/BAD--CONTAINER/extra"
+        )
+        self.assert_fails(
+            malformed_child, "resource_name"
+        )
+        wrong_parent_arm = copy.deepcopy(inventory)
+        wrong_parent_arm["connections"].append(
+            {
+                "id": "brain-container-arm",
+                "package": "brain",
+                "target": (
+                    "/subscriptions/"
+                    f"{synthetic_uuid(94)}/resourceGroups/rg/"
+                    "providers/Microsoft.Storage/storageAccounts/"
+                    "other-state/blobServices/default/containers/"
+                    "deployment-package"
+                ),
+                "auth_mode": "managed_identity",
+                "identity_ref": "identity-brain",
+                "stored_secret": False,
+                "tls": "TLS1_2",
+                "public_endpoint": False,
+                "authorized": False,
+            }
+        )
+        self.assert_fails(wrong_parent_arm, "connection_target")
 
     def test_duplicate_client_uuids_cannot_cross_packages(self) -> None:
         inventory = self.inventory()
@@ -819,6 +848,17 @@ class ConformanceTests(unittest.TestCase):
             dot_destination_arm,
             "event_delivery_destination",
         )
+        synthetic_destination_arm = copy.deepcopy(inventory)
+        synthetic_destination_arm["resources"][-1]["properties"][
+            "deliveryWithResourceIdentity"
+        ]["destination"]["properties"]["resourceId"] = (
+            "synthetic:resource:x/providers/"
+            "Microsoft.Storage/storageAccounts/augur-state"
+        )
+        self.assert_fails(
+            synthetic_destination_arm,
+            "event_delivery_destination",
+        )
         extra_delivery_field = copy.deepcopy(inventory)
         extra_delivery_field["resources"][-1]["properties"][
             "deliveryWithResourceIdentity"
@@ -927,6 +967,9 @@ class ConformanceTests(unittest.TestCase):
             "api://augur//path",
             "api://augur/path%2Fpart",
             "api://augur/path/../part",
+            "api://augur.example.com/app%2500",
+            "api://augur/app%250a",
+            "api://augur/app%2520",
         ):
             invalid_webhook = copy.deepcopy(valid_webhook)
             invalid_webhook["resources"][-1]["properties"][
@@ -992,6 +1035,28 @@ class ConformanceTests(unittest.TestCase):
                     }
                 )
                 self.assert_fails(orphan, "resource_parent")
+        wrong_parent_arm = self.inventory()
+        wrong_parent_arm["connections"].append(
+            {
+                "id": "brain-scm-arm",
+                "package": "brain",
+                "target": (
+                    "/subscriptions/"
+                    f"{synthetic_uuid(95)}/resourceGroups/rg/"
+                    "providers/Microsoft.Web/sites/ap-unapproved/"
+                    "basicPublishingCredentialsPolicies/scm"
+                ),
+                "auth_mode": "managed_identity",
+                "identity_ref": "identity-brain",
+                "stored_secret": False,
+                "tls": "TLS1_2",
+                "public_endpoint": False,
+                "authorized": False,
+            }
+        )
+        self.assert_fails(
+            wrong_parent_arm, "connection_target"
+        )
 
     def test_flex_consumption_plan_shape_passes_exactly(self) -> None:
         inventory = self.inventory()
@@ -1021,6 +1086,14 @@ class ConformanceTests(unittest.TestCase):
             "providers/Microsoft.Storage/storageAccounts/augur-flex"
         )
         self.assert_fails(inventory, "server_farm")
+        synthetic_farm = self.inventory()
+        synthetic_farm["resources"][1]["properties"][
+            "serverFarmId"
+        ] = (
+            "synthetic:resource:x/providers/"
+            "Microsoft.Web/serverfarms/augur-flex"
+        )
+        self.assert_fails(synthetic_farm, "server_farm")
 
     def test_existing_dependency_requires_explicit_approval(self) -> None:
         existing = self.inventory()
@@ -1088,6 +1161,27 @@ class ConformanceTests(unittest.TestCase):
         self.assert_fails(
             separated_capacity, "forbidden_capacity_or_network"
         )
+        for credential_field in ("tags", "properties"):
+            with self.subTest(credential_field=credential_field):
+                credential_key = self.inventory()
+                credential_key["resources"][0][credential_field][
+                    "Bearer eyJsynthetic"
+                ] = "ok"
+                self.assert_fails(credential_key, "stored_secret")
+        non_function_settings = self.inventory()
+        non_function_settings["resources"][0]["properties"][
+            "appSettings"
+        ] = [
+            {
+                "name": "AzureWebJobsStorage",
+                "value": "UseDevelopmentStorage=true",
+            },
+            {
+                "name": "DATABASE_SECRET",
+                "value": "synthetic-dummy",
+            },
+        ]
+        self.assert_fails(non_function_settings, "app_settings")
         for metadata_field, metadata_value in (
             ("tags", {"accessKey": "synthetic"}),
             (
@@ -1131,6 +1225,15 @@ class ConformanceTests(unittest.TestCase):
                 self.assert_fails(
                     credential_metadata, "stored_secret"
                 )
+        for marker_field in ("ownership_marker", "resource_prefix"):
+            with self.subTest(marker_field=marker_field):
+                padded_marker = self.inventory()
+                padded_marker["resources"][0][marker_field] = (
+                    "augur-storage "
+                )
+                self.assert_fails(
+                    padded_marker, "resource_metadata"
+                )
         for resource_name in (
             "augur id",
             "augur-id/..",
@@ -1143,6 +1246,29 @@ class ConformanceTests(unittest.TestCase):
         connection = self.inventory()
         connection["connections"][0]["stored_secret"] = True
         self.assert_fails(connection, "stored_secret")
+        credential_connection_id = self.inventory()
+        credential_connection_id["connections"][0]["id"] = (
+            "conn;AccountKey=abc"
+        )
+        self.assert_fails(
+            credential_connection_id, "stored_secret"
+        )
+        blank_connection_id = self.inventory()
+        blank_connection_id["connections"][0]["id"] = "   "
+        self.assert_fails(blank_connection_id, "connection_id")
+        for resource_index, disguised_key in (
+            (0, "allow_shared_key_access"),
+            (0, " allowSharedKeyAccess "),
+            (1, "allowSharedKeyAccess"),
+        ):
+            with self.subTest(disguised_key=disguised_key):
+                disguised_shared_key = self.inventory()
+                disguised_shared_key["resources"][resource_index][
+                    "properties"
+                ][disguised_key] = "raw-shared-key-material"
+                self.assert_fails(
+                    disguised_shared_key, "stored_secret"
+                )
         auth = self.inventory()
         auth["connections"][0]["auth_mode"] = "shared_key"
         self.assert_fails(auth, "connection_auth")
@@ -1173,6 +1299,26 @@ class ConformanceTests(unittest.TestCase):
                     "minimumTlsVersion"
                 ] = invalid
                 self.assert_fails(inventory, "endpoint_policy")
+        nested_public = self.inventory()
+        nested_public["resources"][4]["properties"]["note"] = {
+            "publicNetworkAccess": "Enabled"
+        }
+        nested_public["connections"].append(
+            {
+                "id": "brain-plan",
+                "package": "brain",
+                "target": "augur-flex",
+                "auth_mode": "managed_identity",
+                "identity_ref": "identity-brain",
+                "stored_secret": False,
+                "tls": "TLS1_2",
+                "public_endpoint": True,
+                "authorized": True,
+            }
+        )
+        self.assert_fails(
+            nested_public, "connection_public_exposure"
+        )
         inventory = self.inventory()
         inventory["resources"][0]["properties"][
             "minimumTlsVersion"
@@ -1214,7 +1360,12 @@ class ConformanceTests(unittest.TestCase):
             "https://service.example/path%3Fsig%3Dsynthetic",
             "https://service.example/path%26sig%3Dsynthetic",
             "https://service.example/path%zz",
+            "https://service.example/path%25zz",
+            "https://service.example/path%c2%9b",
+            "https://service.example/path%ef%bc%8f",
             "https://999.1.1.1/path",
+            "https://2130706433/path",
+            "https://0x7f.0.0.0x1/path",
             "ftp:attacker.example",
             "https://service.example?",
             "https://service.example#",
@@ -1358,11 +1509,31 @@ class ConformanceTests(unittest.TestCase):
         self.assert_fails(
             invalid_symbolic_principal, "principal_id"
         )
+        slash_symbolic_principal = self.inventory()
+        slash_symbolic_principal["principals"][0]["kind"] = (
+            "system_assigned_managed_identity"
+        )
+        slash_symbolic_principal["principals"][0].pop("client_id")
+        slash_symbolic_principal["principals"][0]["id"] = (
+            "subscriptions/"
+            f"{synthetic_uuid(99)}/resourceGroups/rg/providers/"
+            "Microsoft.ManagedIdentity/"
+            "userAssignedIdentities/fake"
+        )
+        self.assert_fails(
+            slash_symbolic_principal, "principal_id"
+        )
 
     def test_package_and_identity_boundaries_are_enforced(self) -> None:
         wrong_package = self.inventory()
         wrong_package["resources"][1]["package"] = "hands"
         self.assert_fails(wrong_package, "identity_boundary")
+        cross_package_target = self.inventory()
+        cross_package_target["resources"][0]["package"] = "hands"
+        self.assert_fails(
+            cross_package_target,
+            "connection_identity_boundary",
+        )
         identity_shared = self.inventory()
         identity_shared["principals"].append(
             {
@@ -1402,6 +1573,32 @@ class ConformanceTests(unittest.TestCase):
         outside = self.inventory()
         outside["principals"][0]["package"] = "feed-controller"
         self.assert_fails(outside, "principal_package")
+        legacy_principal = self.inventory()
+        legacy_principal["principals"][0]["id"] = "ap-legacy-identity"
+        legacy_principal["principals"][0]["scope_reference"] = (
+            "synthetic:resource_group:herald-rg"
+        )
+        legacy_principal["resources"][1]["identity_ref"] = (
+            "ap-legacy-identity"
+        )
+        legacy_principal["connections"][0]["identity_ref"] = (
+            "ap-legacy-identity"
+        )
+        legacy_principal["resources"][1]["properties"][
+            "functionAppConfig"
+        ]["deployment"]["storage"]["authentication"][
+            "userAssignedIdentityResourceId"
+        ] = "ap-legacy-identity"
+        self.assert_fails(
+            legacy_principal, "legacy_or_wrong_prefix"
+        )
+        foreign_connection_id = self.inventory()
+        foreign_connection_id["connections"][0]["id"] = (
+            "herald-state"
+        )
+        self.assert_fails(
+            foreign_connection_id, "legacy_or_wrong_prefix"
+        )
         optional_storage_identity = self.inventory()
         optional_storage_identity["resources"][0][
             "identity_ref"
@@ -1646,6 +1843,22 @@ class ConformanceTests(unittest.TestCase):
             ),
         }
         self.assertEqual(self.findings(managed_host_storage), [])
+        invalid_telemetry_auth_without_locator = self.inventory()
+        invalid_telemetry_auth_without_locator["resources"][1][
+            "properties"
+        ]["siteConfig"]["appSettings"].append(
+            {
+                "name": "APPLICATIONINSIGHTS_AUTHENTICATION_STRING",
+                "value": (
+                    "Authorization=None;ClientId="
+                    + synthetic_uuid(2)
+                ),
+            }
+        )
+        self.assert_fails(
+            invalid_telemetry_auth_without_locator,
+            "telemetry_authentication",
+        )
         aad_telemetry = self.inventory()
         aad_telemetry["resources"][1][
             "application_insights_ref"
@@ -2107,6 +2320,16 @@ class ConformanceTests(unittest.TestCase):
         extra = self.inventory()
         extra["deployment_steps"][0]["run"] = "unchecked"
         self.assert_fails(extra, "step_fields")
+        credential_step_id = self.inventory()
+        credential_step_id["deployment_steps"][0]["id"] = (
+            "step;AccountKey=abc"
+        )
+        self.assert_fails(
+            credential_step_id, "stored_secret"
+        )
+        blank_step_id = self.inventory()
+        blank_step_id["deployment_steps"][0]["id"] = "   "
+        self.assert_fails(blank_step_id, "step_fields")
 
     def test_factual_catalog_and_generic_operations_pass(self) -> None:
         inventory = self.inventory()
@@ -2235,6 +2458,64 @@ class ConformanceTests(unittest.TestCase):
                     normalized_knowledge,
                     "embedded_eval_data",
                 )
+        forbidden_knowledge_shapes = self.inventory()
+        forbidden_knowledge_shapes["knowledge_records"].append(
+            {
+                "id": "fact-001",
+                "kind": "provider_contract_fact",
+                "provenance": "provider_metadata",
+                "resource_type": (
+                    "Microsoft.Storage/storageAccounts"
+                ),
+                "facts": {
+                    "preset_thresholds": {"cpu": 95},
+                    "alert_kind_mappings": {
+                        "storage": "availability"
+                    },
+                    "holdout_samples": ["synthetic"],
+                    "synthetic_cards": ["card"],
+                    "canned_card": {"title": "alert"},
+                },
+            }
+        )
+        self.assert_fails(
+            forbidden_knowledge_shapes, "forbidden_knowledge"
+        )
+        forbidden_signal_values = self.inventory()
+        forbidden_signal_values["knowledge_records"][0][
+            "signals"
+        ].extend(
+            [
+                "preset_threshold",
+                "resource_kind_to_alert",
+                "static_recommendation",
+            ]
+        )
+        self.assert_fails(
+            forbidden_signal_values, "embedded_eval_data"
+        )
+        blank_knowledge_id = self.inventory()
+        blank_knowledge_id["knowledge_records"][0]["id"] = "   "
+        self.assert_fails(
+            blank_knowledge_id, "knowledge_fields"
+        )
+        blank_resource_type = self.inventory()
+        blank_resource_type["knowledge_records"][0][
+            "resource_type"
+        ] = "   "
+        self.assert_fails(
+            blank_resource_type, "knowledge_fields"
+        )
+        blank_operation = self.inventory()
+        blank_operation["knowledge_records"][1]["operation"] = ""
+        self.assert_fails(blank_operation, "knowledge_fields")
+        credential_knowledge = self.inventory()
+        credential_knowledge["knowledge_records"][0]["signals"].append(
+            "https://user:password" + chr(64) + "example.invalid"
+        )
+        self.assert_fails(
+            credential_knowledge, "stored_secret"
+        )
         canned = self.inventory()
         canned["knowledge_records"][0]["facts"] = {
             "preset threshold": None

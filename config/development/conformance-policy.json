@@ -278,9 +278,13 @@
       ],
       "skus": [],
       "disable_local_auth": true,
+      "public_network_access": "Enabled",
       "property_paths": {
         "disable_local_auth": [
           "DisableLocalAuth"
+        ],
+        "public_network_access": [
+          "publicNetworkAccess"
         ]
       }
     },
@@ -369,7 +373,8 @@
     "recommended_threshold",
     "static_recommendation",
     "holdout",
-    "synthetic_card"
+    "synthetic_card",
+    "canned_card"
   ],
   "allowed_deployment_steps": [
     "validate_resolved_template",
