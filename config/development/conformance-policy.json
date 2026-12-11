@@ -81,6 +81,7 @@
     "microsoft.storage/storageaccounts/blobservices/containers": {
       "kinds": [],
       "skus": [],
+      "required_parent_type": "microsoft.storage/storageaccounts",
       "public_access": "None",
       "property_paths": {
         "public_access": [
@@ -90,11 +91,13 @@
     },
     "microsoft.storage/storageaccounts/queueservices/queues": {
       "kinds": [],
-      "skus": []
+      "skus": [],
+      "required_parent_type": "microsoft.storage/storageaccounts"
     },
     "microsoft.storage/storageaccounts/tableservices/tables": {
       "kinds": [],
-      "skus": []
+      "skus": [],
+      "required_parent_type": "microsoft.storage/storageaccounts"
     },
     "microsoft.eventgrid/systemtopics": {
       "kinds": [],

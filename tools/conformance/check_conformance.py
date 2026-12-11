@@ -312,7 +312,38 @@ def valid_dns_host(value: Any) -> bool:
     ):
         return False
     labels = value.split(".")
-    return bool(labels) and all(DNS_LABEL.fullmatch(label) for label in labels)
+    return (
+        bool(labels)
+        and all(DNS_LABEL.fullmatch(label) for label in labels)
+        and not (len(labels) > 1 and labels[-1].isdigit())
+    )
+
+
+def valid_resource_name(value: Any) -> bool:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+    ):
+        return False
+    parts = value.split("/")
+    return all(
+        part not in {".", ".."}
+        and not part.endswith(".")
+        and ARM_SEGMENT.fullmatch(part) is not None
+        for part in parts
+    )
+
+
+def valid_event_subscription_child(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and re.fullmatch(
+            r"[A-Za-z0-9](?:[A-Za-z0-9-]{1,62}[A-Za-z0-9])",
+            value,
+        )
+        is not None
+    )
 
 
 def effective_property_path(
@@ -342,11 +373,14 @@ def scope_reference_matches_class(
             len(parts) == 3
             and parts[0] == "synthetic"
             and parts[1] == scope_class
-            and bool(parts[2])
+            and valid_resource_name(parts[2])
         )
     raw_parts = reference[1:].split("/")
     if any(
-        not part or ARM_SEGMENT.fullmatch(part) is None
+        not part
+        or part in {".", ".."}
+        or part.endswith(".")
+        or ARM_SEGMENT.fullmatch(part) is None
         for part in raw_parts
     ):
         return False
@@ -506,57 +540,76 @@ def resolve_application_insights(
 
 
 def canonical_identity_id(value: str) -> str:
-    if value.startswith("/") or UUID_PATTERN.fullmatch(value):
-        return value.casefold()
-    return value
+    return value.casefold()
+
+
+def decoded_text_forms(value: str) -> list[str]:
+    forms = [value]
+    while True:
+        decoded = unquote(forms[-1])
+        if decoded == forms[-1]:
+            break
+        forms.append(decoded)
+    return forms
 
 
 def url_has_forbidden_credential(value: str) -> bool:
-    lowered = value.casefold()
-    if any(
-        marker in lowered
-        for marker in (
-            "accountkey=",
-            "sharedaccesssignature=",
-            "client" + "secret=",
-            "secret=",
-            "password=",
-            "access_token=",
-            "bearer ",
-        )
-    ):
-        return True
-    for token in re.split(r"[&;?#]", value):
-        key = token.partition("=")[0].strip().casefold()
-        if key in {
-            "sig",
-            "se",
-            "sp",
-            "sv",
-            "sastoken",
-            "token",
-            "accountkey",
-            "sharedaccesskey",
-            "sharedaccesssignature",
-            "client" + "secret",
-            "secret",
-        }:
+    for candidate in decoded_text_forms(value):
+        lowered = candidate.casefold()
+        if any(
+            marker in lowered
+            for marker in (
+                "accountkey=",
+                "sharedaccesssignature=",
+                "client" + "secret=",
+                "secret=",
+                "password=",
+                "access_token=",
+                "bearer ",
+            )
+        ):
             return True
-    try:
-        parsed = urlsplit(value)
-    except ValueError:
-        return True
-    if parsed.username is not None or parsed.password is not None:
-        return True
-    query_parts = [
-        item.partition("=")[0].casefold()
-        for item in parsed.query.split("&")
-        if item
-    ]
-    return any(
-        key in {"sig", "se", "sp", "sv", "sastoken", "token", "secret"}
-        for key in query_parts
-    )
+        for token in re.split(r"[&;?#]", candidate):
+            key = token.partition("=")[0].strip().casefold()
+            if key in {
+                "sig",
+                "se",
+                "sp",
+                "sv",
+                "sastoken",
+                "token",
+                "accountkey",
+                "sharedaccesskey",
+                "sharedaccesssignature",
+                "client" + "secret",
+                "secret",
+            }:
+                return True
+        try:
+            parsed = urlsplit(candidate)
+        except ValueError:
+            return True
+        if parsed.username is not None or parsed.password is not None:
+            return True
+        query_parts = [
+            item.partition("=")[0].casefold()
+            for item in parsed.query.split("&")
+            if item
+        ]
+        if any(
+            key in {
+                "sig",
+                "se",
+                "sp",
+                "sv",
+                "sastoken",
+                "token",
+                "secret",
+            }
+            for key in query_parts
+        ):
+            return True
+    return False
 
 
 def valid_connection_target(value: Any) -> bool:
@@ -565,7 +618,16 @@ def valid_connection_target(value: Any) -> bool:
     if (
         not value.isascii()
         or "\\" in value
-        or "\\" in unquote(value)
+        or re.search(r"%(?![0-9A-Fa-f]{2})", value)
+        or any("\\" in form for form in decoded_text_forms(value))
+        or any(
+            re.search(
+                r"%(?:2f|3f|23|26|5c)",
+                form,
+                flags=re.IGNORECASE,
+            )
+            for form in decoded_text_forms(value)
+        )
         or any(
             character.isspace() or ord(character) < 0x20 or ord(character) == 0x7F
             for character in value
@@ -574,7 +636,8 @@ def valid_connection_target(value: Any) -> bool:
             character.isspace()
             or ord(character) < 0x20
             or ord(character) == 0x7F
-            for character in unquote(value)
+            for form in decoded_text_forms(value)
+            for character in form
         )
     ):
         return False
@@ -616,8 +679,15 @@ def valid_connection_target(value: Any) -> bool:
         or "?" in value
         or "#" in value
         or url_has_forbidden_credential(value)
-        or "//" in parsed.path
-        or "//" in unquote(parsed.path)
+        or any(
+            "//" in path_form
+            for path_form in decoded_text_forms(parsed.path)
+        )
+        or any(
+            segment in {".", ".."}
+            for path_form in decoded_text_forms(parsed.path)
+            for segment in path_form.split("/")
+        )
     ):
         return False
     return port is None
@@ -629,6 +699,16 @@ def valid_entra_identifier(value: Any) -> bool:
         or not value
         or not value.isascii()
         or "\\" in value
+        or re.search(r"%(?![0-9A-Fa-f]{2})", value)
+        or any("\\" in form for form in decoded_text_forms(value))
+        or any(
+            re.search(
+                r"%(?:2f|3f|23|26|5c)",
+                form,
+                flags=re.IGNORECASE,
+            )
+            for form in decoded_text_forms(value)
+        )
         or any(character.isspace() for character in value)
         or any(
             character.isspace()
@@ -659,8 +739,15 @@ def valid_entra_identifier(value: Any) -> bool:
             and not parsed.fragment
             and "?" not in value
             and "#" not in value
-            and "//" not in parsed.path
-            and "//" not in unquote(parsed.path)
+            and not any(
+                "//" in path_form
+                for path_form in decoded_text_forms(parsed.path)
+            )
+            and all(
+                segment not in {".", ".."}
+                for path_form in decoded_text_forms(parsed.path)
+                for segment in path_form.split("/")
+            )
         )
     return (
         value.casefold().startswith("https://")
@@ -948,12 +1035,12 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
                 "endpoint suffixes are required"
             )
         if (
-            ("required_parent_type" in rule)
-            != ("required_names" in rule)
+            "required_names" in rule
+            and "required_parent_type" not in rule
         ):
             raise ConformanceError(
                 f"policy.resources.{resource_type}: "
-                "required parent type and names must be paired"
+                "required names need a parent type"
             )
         if "required_parent_type" in rule:
             require_string(
@@ -1236,6 +1323,18 @@ def check_event_delivery_identity(
                 "event subscription properties are required",
             )
         ], identity_ids
+    resource_name = raw.get("name")
+    if isinstance(resource_name, str):
+        child_name = resource_name.rsplit("/", 1)[-1]
+        if not valid_event_subscription_child(child_name):
+            findings.append(
+                Finding(
+                    "event_delivery_identity",
+                    f"{path}.name",
+                    "event subscription leaf must be 3-64 ASCII "
+                    "alphanumerics or hyphens and cannot end in a hyphen",
+                )
+            )
     direct_destination, _ = property_at_path(
         properties, ("destination",)
     )
@@ -1879,6 +1978,14 @@ def check_resources(
                     "resource name cannot have surrounding whitespace",
                 )
             )
+        elif not valid_resource_name(name):
+            findings.append(
+                Finding(
+                    "resource_name",
+                    f"{path}.name",
+                    "resource name has invalid or ambiguous segments",
+                )
+            )
         folded_type = resource_type.casefold()
         if any(
             folded_type == prefix or folded_type.startswith(prefix + "/")
@@ -2009,6 +2116,34 @@ def check_resources(
                         f"{metadata_field} contains an inline credential value",
                     )
                 )
+        for identifier_field in (
+            "name",
+            "ownership_marker",
+            "resource_prefix",
+            "parent_ref",
+            "application_insights_ref",
+        ):
+            identifier_value = raw.get(identifier_field)
+            if (
+                isinstance(identifier_value, str)
+                and (
+                    any(
+                        marker in identifier_value.casefold()
+                        for marker in policy[
+                            "forbidden_credential_value_markers"
+                        ]
+                    )
+                    or url_has_forbidden_credential(identifier_value)
+                )
+            ):
+                findings.append(
+                    Finding(
+                        "stored_secret",
+                        f"{path}.{identifier_field}",
+                        f"{identifier_field} contains an inline "
+                        "credential value",
+                    )
+                )
         if (
             "application_insights_ref" in raw
             and resource_type.casefold() != "microsoft.web/sites"
@@ -2049,19 +2184,20 @@ def check_resources(
         required_parent_type = rule.get("required_parent_type")
         if required_parent_type is not None:
             name = raw.get("name")
-            if (
+            required_names = rule.get("required_names")
+            if required_names is not None and (
                 not isinstance(name, str)
                 or name.casefold()
                 not in {
                     str(item).casefold()
-                    for item in rule["required_names"]
+                    for item in required_names
                 }
             ):
                 findings.append(
                     Finding(
                         "resource_name",
                         f"{path}.name",
-                        f"name must be one of {rule['required_names']!r}",
+                        f"name must be one of {required_names!r}",
                     )
                 )
             if (
@@ -2113,6 +2249,22 @@ def check_resources(
                         f"{path}.parent_ref",
                         f"{required_parent_type} parent_ref must resolve to one "
                         "same-package parent resource",
+                    )
+                )
+            if (
+                rule.get("required_names") is None
+                and isinstance(name, str)
+                and "/" in name
+                and isinstance(parent_ref, str)
+                and name.split("/", 1)[0].casefold()
+                != parent_ref.casefold()
+            ):
+                findings.append(
+                    Finding(
+                        "resource_parent",
+                        f"{path}.name",
+                        "qualified child name must use its resolved "
+                        "same-package parent",
                     )
                 )
         kind = raw.get("kind")
@@ -2192,6 +2344,27 @@ def check_resources(
                 )
             )
             properties = {}
+        if resource_type.casefold() == "microsoft.insights/components":
+            for endpoint_name in (
+                "ingestion_endpoint",
+                "live_endpoint",
+            ):
+                endpoint_present, endpoint = property_at_path(
+                    properties, (endpoint_name,)
+                )
+                if endpoint_present and (
+                    not isinstance(endpoint, str)
+                    or not endpoint.casefold().startswith("https://")
+                    or not valid_connection_target(endpoint)
+                ):
+                    findings.append(
+                        Finding(
+                            "telemetry_authentication",
+                            f"{path}.properties.{endpoint_name}",
+                            "Application Insights endpoints must be "
+                            "credential-free HTTPS targets",
+                        )
+                    )
         for collision in case_insensitive_duplicates(
             properties, f"{path}.properties"
         ):
@@ -2930,15 +3103,19 @@ def check_resources(
                         deployment_auth,
                         {"type", "userAssignedIdentityResourceId"},
                     )
+                    auth_identity = (
+                        auth_fields.get(
+                            "userassignedidentityresourceid"
+                        )
+                        if auth_fields is not None
+                        else None
+                    )
                     if (
                         auth_fields is None
                         or auth_fields["type"] != "UserAssignedIdentity"
+                        or not isinstance(auth_identity, str)
                         or canonical_identity_id(
-                            str(
-                                auth_fields[
-                                    "userassignedidentityresourceid"
-                                ]
-                            )
+                            auth_identity
                         )
                         != canonical_identity_id(
                             str(raw.get("identity_ref", ""))
@@ -3307,6 +3484,8 @@ def check_resources(
     ).items():
         if "required_parent_type" not in child_rule:
             continue
+        if "required_names" not in child_rule:
+            continue
         parent_type = child_rule["required_parent_type"].casefold()
         required_names = {
             str(name).casefold() for name in child_rule["required_names"]
@@ -3434,6 +3613,26 @@ def check_principals(
                     "principal_id",
                     f"{path}.id",
                     "principal ID cannot have surrounding whitespace",
+                )
+            )
+        principal_id_valid = valid_resource_name(principal_id)
+        if principal_id.startswith("/"):
+            principal_name = principal_id.rstrip("/").rsplit("/", 1)[-1]
+            principal_id_valid = (
+                principal_kind == "user_assigned_managed_identity"
+                and arm_id_matches_resource(
+                    principal_id,
+                    "microsoft.managedidentity/userassignedidentities",
+                    principal_name,
+                )
+            )
+        if not principal_id_valid:
+            findings.append(
+                Finding(
+                    "principal_id",
+                    f"{path}.id",
+                    "principal ID must be a valid identity symbol or "
+                    "user-assigned-identity ARM ID",
                 )
             )
         canonical_id = canonical_identity_id(principal_id)
@@ -4037,13 +4236,11 @@ def check_knowledge_and_steps(
                         )
                     )
                 if isinstance(value, str) and any(
-                    marker in value.casefold()
-                    .replace("_", " ")
-                    .replace("-", " ")
+                    marker in normalized_identifier(value)
                     for marker in (
                         "holdout",
-                        "synthetic card",
-                        "canned card",
+                        "syntheticcard",
+                        "cannedcard",
                     )
                 ):
                     findings.append(
