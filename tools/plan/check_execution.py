@@ -978,10 +978,23 @@ def _checkout_changes_materialized(
         index_entries[path] = mode, object_id
     validate_index_path_namespace(checkout, index_entries)
     materialization_config = ordinary_materialization_config(checkout)
+    worktree_config = list(materialization_config)
+    excludes_present, excludes_file = ordinary_winning_config(
+        checkout, "core.excludesFile"
+    )
+    if excludes_present:
+        if excludes_file is None:
+            raise CheckError(
+                f"{checkout.name}: ordinary core.excludesFile "
+                "must have a path value"
+            )
+        worktree_config.extend(
+            ["-c", f"core.excludesFile={excludes_file}"]
+        )
     ignored_attribute_paths: set[bytes] = set()
     ignored = run_git_bytes(
         checkout,
-        *materialization_config,
+        *worktree_config,
         "ls-files",
         "--others",
         "--ignored",
@@ -1181,7 +1194,7 @@ def _checkout_changes_materialized(
             None,
             run_git_bytes(
                 checkout,
-                *materialization_config,
+                *worktree_config,
                 "ls-files",
                 "--others",
                 "--exclude-standard",

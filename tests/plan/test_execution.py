@@ -1189,6 +1189,42 @@ class CheckExecutionTests(unittest.TestCase):
                 checker.checkout_changes(checkout),
             )
 
+    def test_checkout_untracked_scan_uses_effective_excludes_file(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        excludes = self.fixture.root / "local-excludes"
+        excludes.write_text("probe.txt\n", encoding="utf-8")
+        git(
+            checkout,
+            "config",
+            "core.excludesFile",
+            str(excludes),
+        )
+        (checkout / "probe.txt").write_text(
+            "untracked\n", encoding="utf-8"
+        )
+        empty_excludes = self.fixture.root / "empty-excludes"
+        empty_excludes.write_text("", encoding="utf-8")
+        environment = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.excludesFile",
+            "GIT_CONFIG_VALUE_0": str(empty_excludes),
+        }
+        with patch.dict(os.environ, environment, clear=False):
+            ordinary = git(
+                checkout,
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                binary=True,
+            )
+            self.assertIsInstance(ordinary, bytes)
+            self.assertIn(b"probe.txt", ordinary)
+            self.assertIn(
+                b"probe.txt",
+                checker.checkout_changes(checkout),
+            )
+
     def test_checkout_rejects_ignored_untracked_gitattributes(self) -> None:
         checkout = self.fixture.paths["autopilot"]
         selected = self.fixture.selected_paths[
