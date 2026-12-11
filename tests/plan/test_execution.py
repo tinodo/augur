@@ -2985,6 +2985,82 @@ class CheckExecutionTests(unittest.TestCase):
         )
         self.assertNotIn("WP-007", ready)
 
+    def test_ownerless_ready_package_needs_admitted_operation_approvals(
+        self,
+    ) -> None:
+        self.fixture.pass_g0_and_wp012()
+        states = {
+            ident: checker.NodeState("passed", [])
+            for ident in checker.catalog_nodes(self.fixture.config)
+        }
+        states["WP-012"] = checker.NodeState(
+            "not_started", ["ready for scoped approval"]
+        )
+        records = self.fixture.records()
+        self.assertNotIn(
+            "WP-012",
+            checker.ready_packages(
+                self.fixture.config,
+                records,
+                states,
+                NOW,
+                self.fixture.verified_approval_ids(records),
+            ),
+        )
+        approval_paths = [
+            self.fixture.operation_approval(
+                "WP-012", repository=repository
+            )
+            for repository in ("feed", "autopilot")
+        ]
+        records = self.fixture.records()
+        self.assertIn(
+            "WP-012",
+            checker.ready_packages(
+                self.fixture.config,
+                records,
+                states,
+                NOW,
+                self.fixture.verified_approval_ids(records),
+            ),
+        )
+        denied = json.loads(
+            approval_paths[0].read_text(encoding="utf-8")
+        )
+        denied["decision"] = "denied"
+        approval_paths[0].write_text(
+            json.dumps(denied), encoding="utf-8"
+        )
+        records = self.fixture.records()
+        self.assertNotIn(
+            "WP-012",
+            checker.ready_packages(
+                self.fixture.config,
+                records,
+                states,
+                NOW,
+                self.fixture.verified_approval_ids(records),
+            ),
+        )
+        denied["decision"] = "approved"
+        denied["operation_binding"]["scope_reference"] = (
+            "scope-not-admitted-by-g0"
+        )
+        approval_paths[0].write_text(
+            json.dumps(denied), encoding="utf-8"
+        )
+        records = self.fixture.records()
+        self.assertNotIn(
+            "WP-012",
+            checker.ready_packages(
+                self.fixture.config,
+                records,
+                states,
+                NOW,
+                self.fixture.verified_approval_ids(records),
+            ),
+        )
+
     def test_fixture_or_old_plan_cannot_pass_live_gate(self) -> None:
         self.fixture.pass_g0_and_wp012()
         self.fixture.evidence("WP-001", plan_version="1.3")

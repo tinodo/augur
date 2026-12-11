@@ -3356,6 +3356,18 @@ def ready_packages(
         and record.value["decision"] == "approved"
         and valid_at(record, as_of)
     }
+    operation_approvals = {
+        (
+            record.value["scope_id"],
+            record.value["operation_binding"]["repository"],
+        ): record
+        for record in active_approvals
+        if record.value["record_id"] in verified_approval_ids
+        and record.value["kind"] == "operation_approval"
+        and record.value["subject_id"] == "OWNER"
+        and record.value["decision"] == "approved"
+        and valid_at(record, as_of)
+    }
     ready = []
     for package in config.catalog["packages"]:
         ident = package["id"]
@@ -3376,8 +3388,21 @@ def ready_packages(
         approval_conflict = False
         for repository in expected_repositories:
             records_for_repository = []
-            for owner in package["owner_needs"]:
-                record = approvals.get((owner, ident, repository))
+            if package["owner_needs"]:
+                required_approvals = [
+                    approvals.get((owner, ident, repository))
+                    for owner in package["owner_needs"]
+                ]
+                if any(record is None for record in required_approvals):
+                    approval_conflict = True
+                    break
+                records_for_repository.extend(
+                    record
+                    for record in required_approvals
+                    if record is not None
+                )
+            elif package["mode"] in ACTION_FOR_MODE:
+                record = operation_approvals.get((ident, repository))
                 if record is None:
                     approval_conflict = True
                     break
