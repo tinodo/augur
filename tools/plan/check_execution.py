@@ -3349,6 +3349,7 @@ def ready_packages(
     states: dict[str, NodeState],
     as_of: datetime,
     verified_approval_ids: set[str] | None = None,
+    checkout_snapshot: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     verified_approval_ids = verified_approval_ids or set()
     active_approvals = active_record_versions(
@@ -3381,6 +3382,11 @@ def ready_packages(
         and record.value["decision"] == "approved"
         and valid_at(record, as_of)
     }
+    checkouts_by_id = (
+        {row["id"]: row for row in checkout_snapshot}
+        if checkout_snapshot is not None
+        else None
+    )
     ready = []
     for package in config.catalog["packages"]:
         ident = package["id"]
@@ -3437,9 +3443,29 @@ def ready_packages(
                 binding = records_for_repository[0].value[
                     "operation_binding"
                 ]
+                checkout = (
+                    checkouts_by_id.get(
+                        binding["repository"]
+                    )
+                    if checkouts_by_id is not None
+                    else None
+                )
                 if (
                     not valid_scope_reference(
                         binding.get("scope_reference")
+                    )
+                    or (
+                        checkouts_by_id is not None
+                        and (
+                            checkout is None
+                            or checkout["clean"] is not True
+                            or checkout["current_branch"]
+                            != checkout["default_branch"]
+                            or checkout["head"]
+                            != checkout["default_ref"]
+                            or binding["source_commit"]
+                            != checkout["head"]
+                        )
                     )
                     or verify_gate_scope(
                         config,
@@ -4151,7 +4177,7 @@ def command_status(args: argparse.Namespace) -> int:
         config, Path(args.records_dir), workspace_root, "records directory"
     )
     verify_sources(config, Path(args.governance_root), workspace_root)
-    verify_checkouts(config, workspace_root)
+    checkouts = verify_checkouts(config, workspace_root)
     records = load_records(config, records_dir)
     if args.owner_allowed_signers:
         allowed_signers = require_private_path(
@@ -4175,8 +4201,18 @@ def command_status(args: argparse.Namespace) -> int:
         workspace_root,
         as_of,
         verified_approval_ids=verified_ids,
+        trusted_checkout_tips={
+            row["id"]: row["default_ref"] for row in checkouts
+        },
     )
-    ready = ready_packages(config, records, states, as_of, verified_ids)
+    ready = ready_packages(
+        config,
+        records,
+        states,
+        as_of,
+        verified_ids,
+        checkouts,
+    )
     output = {
         ident: {"status": state.status, "reasons": state.reasons}
         for ident, state in states.items()

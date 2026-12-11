@@ -3024,6 +3024,49 @@ class CheckExecutionTests(unittest.TestCase):
                 self.fixture.verified_approval_ids(records),
             ),
         )
+        checkout_snapshot = []
+        for repository, approval_path in zip(
+            ("feed", "autopilot"), approval_paths
+        ):
+            approval = json.loads(
+                approval_path.read_text(encoding="utf-8")
+            )
+            commit = approval["operation_binding"]["source_commit"]
+            checkout_snapshot.append(
+                {
+                    "id": repository,
+                    "clean": True,
+                    "current_branch": "main",
+                    "default_branch": "main",
+                    "head": commit,
+                    "default_ref": commit,
+                }
+            )
+        self.assertIn(
+            "WP-012",
+            checker.ready_packages(
+                self.fixture.config,
+                records,
+                states,
+                NOW,
+                self.fixture.verified_approval_ids(records),
+                checkout_snapshot,
+            ),
+        )
+        stale_snapshot = copy.deepcopy(checkout_snapshot)
+        stale_snapshot[0]["head"] = "f" * 40
+        stale_snapshot[0]["default_ref"] = "f" * 40
+        self.assertNotIn(
+            "WP-012",
+            checker.ready_packages(
+                self.fixture.config,
+                records,
+                states,
+                NOW,
+                self.fixture.verified_approval_ids(records),
+                stale_snapshot,
+            ),
+        )
         denied = json.loads(
             approval_paths[0].read_text(encoding="utf-8")
         )
