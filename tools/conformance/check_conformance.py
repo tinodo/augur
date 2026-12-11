@@ -18,6 +18,9 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_POLICY = ROOT / "config" / "development" / "conformance-policy.json"
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 ARM_SEGMENT = re.compile(r"^[A-Za-z0-9._()-]+$")
+ARM_PROVIDER_NAMESPACE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)+$"
+)
 DNS_LABEL = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
 )
@@ -316,7 +319,7 @@ def valid_dns_host(value: Any, *, require_fqdn: bool = True) -> bool:
         len(labels) <= 4
         and all(
             re.fullmatch(
-                r"(?:[0-9]+|0[xX][0-9A-Fa-f]+)", label
+                r"(?:[0-9]+|0[xX][0-9A-Fa-f]*)", label
             )
             for label in labels
         )
@@ -328,7 +331,7 @@ def valid_dns_host(value: Any, *, require_fqdn: bool = True) -> bool:
         and not (len(labels) > 1 and labels[-1].isdigit())
         and not numeric_ipv4_labels
         and not re.fullmatch(
-            r"(?:[0-9]+|0[xX][0-9A-Fa-f]+)", labels[-1]
+            r"(?:[0-9]+|0[xX][0-9A-Fa-f]*)", labels[-1]
         )
     )
 
@@ -413,13 +416,9 @@ def scope_reference_matches_class(
         return (
             len(parts) >= 8
             and parts[4] == "providers"
+            and ARM_PROVIDER_NAMESPACE.fullmatch(raw_parts[5])
+            is not None
             and (len(parts) - 6) % 2 == 0
-        )
-    if scope_class == "resource":
-        return (
-        len(parts) >= 6
-        and parts[2] == "providers"
-        and (len(parts) - 4) % 2 == 0
         )
     return False
 
@@ -431,13 +430,14 @@ def arm_provider_segments(reference: str) -> list[str] | None:
         return None
     parts = reference.strip("/").split("/")
     lowered = [part.casefold() for part in parts]
-    if "resourcegroups" not in lowered:
+    if (
+        len(lowered) < 8
+        or lowered[0] != "subscriptions"
+        or lowered[2] != "resourcegroups"
+        or lowered[4] != "providers"
+    ):
         return None
-    try:
-        provider_index = lowered.index("providers")
-    except ValueError:
-        return None
-    return lowered[provider_index + 1 :]
+    return lowered[5:]
 
 
 def destination_resource_matches_endpoint(
@@ -667,6 +667,7 @@ def contains_inline_credential(
                 "forbidden_credential_value_markers"
             ]
         )
+        or re.search(r"\bbearer\s+\S", form, flags=re.IGNORECASE)
         for form in decoded_text_forms(value)
     ) or url_has_forbidden_credential(value)
 
@@ -678,6 +679,7 @@ def valid_connection_target(value: Any) -> bool:
         not value.isascii()
         or "\\" in value
         or "%" in value
+        or ";" in value
         or any(
             not 0x20 <= ord(character) <= 0x7E
             for form in decoded_text_forms(value)
@@ -768,6 +770,7 @@ def valid_entra_identifier(value: Any) -> bool:
         or not value.isascii()
         or "\\" in value
         or "%" in value
+        or ";" in value
         or any(
             not 0x20 <= ord(character) <= 0x7E
             for form in decoded_text_forms(value)
@@ -962,6 +965,14 @@ def resource_public_exposure(
                 return True
     parent_type = rule.get("required_parent_type")
     parent_ref = resource.get("parent_ref")
+    if (
+        isinstance(resource_type, str)
+        and resource_type.casefold().endswith("/eventsubscriptions")
+        and isinstance(resource.get("name"), str)
+        and "/" in resource["name"]
+    ):
+        parent_type = resource_type.rsplit("/", 1)[0]
+        parent_ref = resource["name"].rsplit("/", 1)[0]
     rows = inventory.get("resources")
     if (
         not isinstance(parent_type, str)
@@ -2316,6 +2327,17 @@ def check_resources(
                         f"{metadata_field} contains an inline credential value",
                     )
                 )
+            if has_forbidden_product_marker(
+                metadata_value, product_rule, products
+            ):
+                findings.append(
+                    Finding(
+                        "legacy_or_wrong_prefix",
+                        metadata_path,
+                        f"{metadata_field} uses a forbidden product or "
+                        "legacy prefix",
+                    )
+                )
         for marker_field in ("ownership_marker", "resource_prefix"):
             if marker_field not in raw:
                 continue
@@ -2777,27 +2799,41 @@ def check_resources(
                         f"{key} can contain an inline authentication secret",
                     )
                 )
-            app_setting_name_value = (
+            known_telemetry_locator_name = (
                 resource_type.casefold() == "microsoft.web/sites"
-                and re.fullmatch(
-                    re.escape(
-                        f"{path}.properties.siteConfig.appSettings"
-                    )
-                    + r"\[[0-9]+\]\.name",
-                    child_path,
-                    flags=re.IGNORECASE,
-                )
-                is not None
+                and key.casefold() == "name"
+                and isinstance(value, str)
+                and value.casefold()
+                in {
+                    "applicationinsights_connection_string",
+                    "appinsights_instrumentationkey",
+                }
             )
             if (
                 contains_inline_credential(value, policy)
-                and not app_setting_name_value
+                and not known_telemetry_locator_name
             ):
                 findings.append(
                     Finding(
                         "stored_secret",
                         child_path,
                         "property contains an inline credential or SAS value",
+                    )
+                )
+            if (
+                has_forbidden_product_marker(
+                    key, product_rule, products
+                )
+                or has_forbidden_product_marker(
+                    value, product_rule, products
+                )
+            ):
+                findings.append(
+                    Finding(
+                        "legacy_or_wrong_prefix",
+                        child_path,
+                        "provider property data uses a forbidden product "
+                        "or legacy prefix",
                     )
                 )
         required = {
@@ -3013,6 +3049,7 @@ def check_resources(
                     or not isinstance(setting_fields["value"], str)
                     or not setting_fields["name"]
                     or setting_fields["name"] != setting_fields["name"].strip()
+                    or "%" in setting_fields["name"]
                 ):
                     findings.append(
                         Finding(
@@ -4671,6 +4708,22 @@ def check_knowledge_and_steps(
                             child_path,
                             "knowledge field name contains an inline "
                             "credential",
+                        )
+                    )
+                if (
+                    has_forbidden_product_marker(
+                        key, product_rule, products
+                    )
+                    or has_forbidden_product_marker(
+                        value, product_rule, products
+                    )
+                ):
+                    findings.append(
+                        Finding(
+                            "legacy_or_wrong_prefix",
+                            child_path,
+                            "knowledge data uses a forbidden product "
+                            "or legacy prefix",
                         )
                     )
                 if isinstance(value, str) and contains_inline_credential(

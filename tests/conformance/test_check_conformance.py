@@ -734,6 +734,23 @@ class ConformanceTests(unittest.TestCase):
             short_subscription_name,
             "event_delivery_identity",
         )
+        subscription_exposure = copy.deepcopy(inventory)
+        subscription_exposure["connections"].append(
+            {
+                "id": "brain-event-subscription",
+                "package": "brain",
+                "target": "augur-events/subscription",
+                "auth_mode": "managed_identity",
+                "identity_ref": "identity-brain",
+                "stored_secret": False,
+                "tls": "TLS1_2",
+                "public_endpoint": False,
+                "authorized": False,
+            }
+        )
+        self.assert_fails(
+            subscription_exposure, "connection_public_exposure"
+        )
         dead_letter = copy.deepcopy(inventory)
         dead_letter["resources"][-1]["properties"][
             "deadLetterWithResourceIdentity"
@@ -917,6 +934,19 @@ class ConformanceTests(unittest.TestCase):
             subscription_destination_arm,
             "event_delivery_destination",
         )
+        disguised_subscription_destination = copy.deepcopy(inventory)
+        disguised_subscription_destination["resources"][-1][
+            "properties"
+        ]["deliveryWithResourceIdentity"]["destination"][
+            "properties"
+        ]["resourceId"] = (
+            f"/subscriptions/{synthetic_uuid(100)}/providers/"
+            "Microsoft.Storage/storageAccounts/resourceGroups"
+        )
+        self.assert_fails(
+            disguised_subscription_destination,
+            "event_delivery_destination",
+        )
         extra_delivery_field = copy.deepcopy(inventory)
         extra_delivery_field["resources"][-1]["properties"][
             "deliveryWithResourceIdentity"
@@ -1031,6 +1061,7 @@ class ConformanceTests(unittest.TestCase):
             "api://2130706433",
             "api://0x7f000001",
             "api://127.0x1",
+            "api://augur/..;/admin",
         ):
             invalid_webhook = copy.deepcopy(valid_webhook)
             invalid_webhook["resources"][-1]["properties"][
@@ -1262,6 +1293,18 @@ class ConformanceTests(unittest.TestCase):
         self.assert_fails(
             disguised_non_function_settings, "stored_secret"
         )
+        flat_function_setting_path = self.inventory()
+        flat_function_setting_path["resources"][1]["properties"][
+            "siteConfig.appSettings[0]"
+        ] = {
+            "name": (
+                "AccountKey=rawsecret;"
+                "SharedAccessSignature=sv=synthetic"
+            )
+        }
+        self.assert_fails(
+            flat_function_setting_path, "stored_secret"
+        )
         for metadata_field, metadata_value in (
             ("tags", {"accessKey": "synthetic"}),
             (
@@ -1450,8 +1493,13 @@ class ConformanceTests(unittest.TestCase):
             "https://2130706433/path",
             "https://0x7f.0.0.0x1/path",
             "https://127.0x1/path",
+            "https://1.2.3.0x/path",
+            "https://0x.0x.0x.0x/path",
             "https://169.254.0xa9fe/path",
             "https://0177.0x1/path",
+            "https://service.example/..;/admin",
+            "https://service.example/.;/admin",
+            "https://service.example/v1;code=synthetic",
             "https://service.example/token/abc",
             "https://service.example/ApiKey=raw",
             "https://service.example/token=raw/sig=raw",
@@ -1772,8 +1820,23 @@ class ConformanceTests(unittest.TestCase):
             f"/subscriptions/{subscription_id}/providers/"
             "Microsoft.ManagedIdentity/userAssignedIdentities/shared"
         )
-        self.assertEqual(
-            self.findings(subscription_resource), []
+        self.assert_fails(
+            subscription_resource,
+            "principal_scope_reference",
+        )
+        invalid_provider_namespace = self.inventory()
+        invalid_provider_namespace["principals"][0]["scope_class"] = (
+            "resource"
+        )
+        invalid_provider_namespace["principals"][0][
+            "scope_reference"
+        ] = (
+            f"/subscriptions/{subscription_id}/resourceGroups/rg/"
+            "providers/notaprovider/foo/bar"
+        )
+        self.assert_fails(
+            invalid_provider_namespace,
+            "principal_scope_reference",
         )
 
     def test_identity_arm_ids_are_canonicalized_by_case(self) -> None:
@@ -1882,6 +1945,12 @@ class ConformanceTests(unittest.TestCase):
             "https://user:dummy"
             + chr(64)
             + "example.invalid?sig=synthetic",
+            "AzureWebJobs%53torage",
+            "AzureWebJobs%44ashboard",
+            "AppInsights_%49nstrumentationKey",
+            "AzureWebJobs%53torage__queueServiceUri",
+            "AzureWebJobs%53torage:tableServiceUri",
+            "APPLICATIONINSIGHTS_AUTHENTICATION_%53TRING",
         ):
             with self.subTest(setting_name=setting_name):
                 unexpected_host_selector = self.inventory()
@@ -1895,7 +1964,8 @@ class ConformanceTests(unittest.TestCase):
                 )
                 expected_code = (
                     "app_settings"
-                    if not setting_name
+                    if "%" in setting_name
+                    or not setting_name
                     or setting_name != setting_name.strip()
                     else "stored_secret"
                 )
@@ -2223,6 +2293,11 @@ class ConformanceTests(unittest.TestCase):
             }
         )
         self.assert_fails(app_config_secret, "stored_secret")
+        bearer_tab = self.inventory()
+        bearer_tab["resources"][0]["properties"]["customAuth"] = (
+            "Bearer%09eyJsynthetic"
+        )
+        self.assert_fails(bearer_tab, "stored_secret")
 
     def test_function_host_and_deployment_storage_bind_identity(self) -> None:
         inventory = self.inventory()
@@ -2725,6 +2800,30 @@ class ConformanceTests(unittest.TestCase):
         )
         embedded_product_data["resources"][0]["source_path"] = (
             "ap-legacy/storage.bicep"
+        )
+        embedded_product_data["resources"][0]["location"] = (
+            "herald-eastus"
+        )
+        embedded_product_data["resources"][0]["api_version"] = (
+            "herald-2024"
+        )
+        embedded_product_data["resources"][0]["properties"][
+            "ownership_marker"
+        ] = "ap-legacy"
+        embedded_product_data["resources"][1]["properties"][
+            "serverFarmId"
+        ] = (
+            f"/subscriptions/{synthetic_uuid(101)}/"
+            "resourceGroups/herald-rg/providers/"
+            "Microsoft.Web/serverfarms/augur-flex"
+        )
+        embedded_product_data["resources"][1]["properties"][
+            "siteConfig"
+        ]["appSettings"].append(
+            {
+                "name": "AP_LEGACY_SETTING",
+                "value": "enabled",
+            }
         )
         embedded_product_data["connections"][0]["id"] = (
             "herald_state"
