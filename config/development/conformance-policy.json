@@ -160,6 +160,16 @@
   "connection_auth_modes": [
     "managed_identity"
   ],
+  "forbidden_credential_markers": [
+    "clientsecret",
+    "password",
+    "token",
+    "connectionstring",
+    "apikey",
+    "sharedkey",
+    "accountkey",
+    "sas"
+  ],
   "allowed_knowledge_kinds": [
     "resource_type_signal_catalog",
     "provider_contract_fact",
@@ -185,5 +195,9 @@
     "compute_artifact_digest",
     "review_policy_output",
     "publish_pass_fail"
+  ],
+  "allowed_deployment_sources": [
+    "reviewed_repository",
+    "verified_tool"
   ]
 }

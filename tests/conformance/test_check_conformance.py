@@ -193,6 +193,35 @@ class ConformanceTests(unittest.TestCase):
         kind = self.inventory()
         kind["resources"][0]["kind"] = "BlobStorage"
         self.assert_fails(kind, "resource_kind")
+        hidden_kind = self.inventory()
+        hidden_kind["resources"].append(
+            {
+                "type": "Microsoft.EventGrid/systemTopics",
+                "name": "augur-topic",
+                "package": "brain",
+                "kind": "unreviewed",
+                "lifecycle": "new",
+                "ownership_marker": "augur-topic",
+                "properties": {},
+            }
+        )
+        self.assert_fails(hidden_kind, "resource_kind")
+
+    def test_effective_and_summary_skus_cannot_conflict(self) -> None:
+        nested = self.inventory()
+        nested["resources"][0]["properties"]["sku"] = {
+            "name": "CapacityReservation"
+        }
+        self.assert_fails(nested, "resource_sku")
+        extra = self.inventory()
+        extra["resources"][0]["sku"]["capacity"] = 50
+        self.assert_fails(extra, "resource_sku")
+        omitted = self.inventory()
+        omitted["resources"][1]["sku"] = {
+            "tier": "Premium",
+            "capacity": 10,
+        }
+        self.assert_fails(omitted, "resource_sku")
 
     def test_forbidden_network_and_capacity_resources_fail(self) -> None:
         forbidden_types = (
@@ -262,6 +291,37 @@ class ConformanceTests(unittest.TestCase):
         public = self.inventory()
         public["connections"][0]["authorized"] = False
         self.assert_fails(public, "public_endpoint")
+        nested_tls = self.inventory()
+        nested_tls["resources"][1]["properties"]["siteConfig"] = {
+            "minTlsVersion": "1.1"
+        }
+        self.assert_fails(nested_tls, "endpoint_policy")
+        nested_pass = self.inventory()
+        nested_pass["resources"][1]["properties"]["siteConfig"] = {
+            "minTlsVersion": "1.3"
+        }
+        self.assertEqual(self.findings(nested_pass), [])
+
+    def test_case_variant_endpoint_properties_cannot_bypass_policy(
+        self,
+    ) -> None:
+        inventory = self.inventory()
+        inventory["resources"][0]["properties"].update(
+            {
+                "allowsharedkeyaccess": True,
+                "minimumtlsversion": "TLS1_0",
+                "supportshttpstrafficonly": False,
+                "publicnetworkaccess": "Disabled",
+            }
+        )
+        findings = self.findings(inventory)
+        self.assertTrue(
+            any(
+                finding.code == "case_duplicate_property"
+                for finding in findings
+            ),
+            [finding.as_dict() for finding in findings],
+        )
 
     def test_new_unapproved_principal_and_broad_scope_fail(self) -> None:
         unapproved = self.inventory()
@@ -315,6 +375,37 @@ class ConformanceTests(unittest.TestCase):
         outside = self.inventory()
         outside["principals"][0]["package"] = "feed-controller"
         self.assert_fails(outside, "principal_package")
+        optional_storage_identity = self.inventory()
+        optional_storage_identity["resources"][0][
+            "identity_ref"
+        ] = "unknown-identity"
+        self.assert_fails(
+            optional_storage_identity, "identity_reference"
+        )
+
+    def test_scope_reference_must_match_its_declared_class(self) -> None:
+        inventory = self.inventory()
+        inventory["principals"][0]["scope_reference"] = (
+            "/subscriptions/fixture/resourceGroups/fixture"
+            "/providers/Microsoft.Storage/storageAccounts/fixture"
+        )
+        self.assert_fails(
+            inventory, "principal_scope_reference"
+        )
+        inventory["principals"][0]["scope_class"] = "resource"
+        self.assertEqual(self.findings(inventory), [])
+
+    def test_app_settings_cannot_store_authentication_secrets(self) -> None:
+        inventory = self.inventory()
+        inventory["resources"][1]["properties"]["siteConfig"] = {
+            "appSettings": [
+                {
+                    "name": "AZURE_CLIENT_SECRET",
+                    "value": "synthetic-dummy",
+                }
+            ]
+        }
+        self.assert_fails(inventory, "stored_secret")
 
     def test_unknown_modules_and_untrusted_steps_fail(self) -> None:
         unknown = self.inventory()
@@ -372,6 +463,11 @@ class ConformanceTests(unittest.TestCase):
             resource["ownership_marker"] = resource[
                 "ownership_marker"
             ].replace("augur-", "herald-")
+            for tag, tag_value in resource.get("tags", {}).items():
+                if isinstance(tag_value, str):
+                    resource["tags"][tag] = tag_value.replace(
+                        "augur-", "herald-"
+                    )
         for principal in inventory["principals"]:
             principal["package"] = "feed-controller"
         for connection in inventory["connections"]:
@@ -396,6 +492,25 @@ class ConformanceTests(unittest.TestCase):
         embedded["knowledge_records"][0]["sample"] = "synthetic heldout card"
         self.assert_fails(embedded, "knowledge_provenance")
         self.assert_fails(embedded, "embedded_eval_data")
+        zero_threshold = self.inventory()
+        zero_threshold["knowledge_records"][0][
+            "preset_threshold"
+        ] = 0
+        self.assert_fails(zero_threshold, "forbidden_knowledge")
+        factual = self.inventory()
+        factual["knowledge_records"][0]["signals"].append(
+            "SyntheticSource"
+        )
+        self.assertEqual(self.findings(factual), [])
+
+    def test_embedded_evaluation_inside_knowledge_list_fails(
+        self,
+    ) -> None:
+        inventory = self.inventory()
+        inventory["knowledge_records"][0]["samples"] = [
+            "synthetic holdout card"
+        ]
+        self.assert_fails(inventory, "embedded_eval_data")
 
     def test_legacy_and_cross_product_prefixes_fail(self) -> None:
         for marker in ("ap-state", "herald-state"):
@@ -414,6 +529,11 @@ class ConformanceTests(unittest.TestCase):
         legacy_name = self.inventory()
         legacy_name["resources"][0]["name"] = "ap-storage"
         self.assert_fails(legacy_name, "legacy_or_wrong_prefix")
+        other_product_tag = self.inventory()
+        other_product_tag["resources"][0]["tags"][
+            "product"
+        ] = "herald-automation"
+        self.assert_fails(other_product_tag, "wrong_product_prefix")
         valid = self.inventory()
         valid["resources"][0]["ownership_marker"] = "augur-storage-v2"
         self.assertEqual(self.findings(valid), [])
@@ -437,12 +557,27 @@ class ConformanceTests(unittest.TestCase):
             ("module-digest", lambda value: value["modules"].append({"name": "fixture", "version": "1", "sha256": [], "approved": True}), "module_digest"),
             ("knowledge-kind", lambda value: value["knowledge_records"][0].__setitem__("kind", []), "knowledge_kind"),
             ("step-kind", lambda value: value["deployment_steps"][0].__setitem__("kind", []), "step_kind"),
+            ("schema-bool", lambda value: value.__setitem__("schema_version", True), "schema_version"),
+            ("network-bool", lambda value: value["network"].__setitem__("private_endpoints", False), "nonzero_network_meter"),
+            ("lifecycle-list", lambda value: value["resources"][0].__setitem__("lifecycle", []), "resource_lifecycle"),
+            ("tls-list", lambda value: value["connections"][0].__setitem__("tls", []), "tls"),
+            ("endpoint-string", lambda value: value["connections"][0].__setitem__("public_endpoint", "true"), "public_endpoint"),
+            ("authorized-string", lambda value: value["connections"][0].__setitem__("authorized", 1), "public_endpoint"),
         )
         for label, mutate, code in mutations:
             with self.subTest(label=label):
                 inventory = self.inventory()
                 mutate(inventory)
                 self.assert_fails(inventory, code)
+
+    def test_untrusted_step_source_fails_even_when_kind_is_allowed(
+        self,
+    ) -> None:
+        inventory = self.inventory()
+        inventory["deployment_steps"][0]["source"] = (
+            "untrusted_input"
+        )
+        self.assert_fails(inventory, "untrusted_step")
 
     def test_duplicate_json_keys_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -499,6 +634,39 @@ class ConformanceTests(unittest.TestCase):
             self.assertEqual(result, 1)
             self.assertFalse(report["ok"])
             self.assertGreater(report["finding_count"], 0)
+
+    def test_cli_hashes_the_exact_parsed_bytes(self) -> None:
+        inventory = self.inventory()
+        inventory_raw = json.dumps(inventory).encode("utf-8")
+        changed_raw = inventory_raw + b" "
+        policy_raw = json.dumps(self.policy).encode("utf-8")
+        calls = 0
+
+        def read_once(path: Path) -> bytes:
+            nonlocal calls
+            calls += 1
+            if Path(path) == Path("inventory.json"):
+                return inventory_raw if calls == 1 else changed_raw
+            return policy_raw
+
+        captured = io.StringIO()
+        with (
+            patch.object(checker, "read_bytes", side_effect=read_once),
+            redirect_stdout(captured),
+        ):
+            result = checker.command_check(
+                argparse_namespace(
+                    inventory=Path("inventory.json"),
+                    policy=Path("policy.json"),
+                )
+            )
+        report = json.loads(captured.getvalue())
+        self.assertEqual(result, 0)
+        self.assertEqual(calls, 2)
+        self.assertEqual(
+            report["inventory_sha256"],
+            checker.sha256_bytes(inventory_raw),
+        )
 
     def test_script_reports_malformed_json_without_traceback(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

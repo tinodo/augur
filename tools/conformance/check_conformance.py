@@ -50,15 +50,23 @@ class Finding:
         }
 
 
-def sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def sha256_bytes(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
 
 
-def load_json(path: Path) -> Any:
+def read_bytes(path: Path) -> bytes:
     try:
-        raw = path.read_text(encoding="utf-8")
+        return path.read_bytes()
     except OSError as error:
         raise ConformanceError(f"Cannot read {path}: {error}") from error
+
+
+def load_json_bytes(raw: bytes, path: Path) -> Any:
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as error:
+        raise ConformanceError(f"{path}: expected UTF-8 JSON") from error
+
     def no_duplicate_keys(
         pairs: list[tuple[str, Any]]
     ) -> dict[str, Any]:
@@ -73,7 +81,7 @@ def load_json(path: Path) -> Any:
 
     try:
         return json.loads(
-            raw,
+            text,
             object_pairs_hook=no_duplicate_keys,
             parse_constant=lambda value: (_ for _ in ()).throw(
                 ConformanceError(
@@ -85,6 +93,10 @@ def load_json(path: Path) -> Any:
         raise ConformanceError(
             f"{path}: invalid JSON at line {error.lineno}, column {error.colno}"
         ) from error
+
+
+def load_json(path: Path) -> Any:
+    return load_json_bytes(read_bytes(path), path)
 
 
 def require_dict(value: Any, path: str) -> dict[str, Any]:
@@ -109,14 +121,6 @@ def canonical_scalar(value: Any) -> str:
     return value.casefold() if isinstance(value, str) else str(value).casefold()
 
 
-def lookup_ci(mapping: dict[str, Any], name: str) -> Any:
-    normalized = name.casefold()
-    for key, value in mapping.items():
-        if str(key).casefold() == normalized:
-            return value
-    return None
-
-
 def walk(value: Any, path: str = "$") -> Iterable[tuple[str, str, Any]]:
     if isinstance(value, dict):
         for key, child in value.items():
@@ -126,7 +130,11 @@ def walk(value: Any, path: str = "$") -> Iterable[tuple[str, str, Any]]:
             yield from walk(child, child_path)
     elif isinstance(value, list):
         for index, child in enumerate(value):
-            yield from walk(child, f"{path}[{index}]")
+            child_path = f"{path}[{index}]"
+            if isinstance(child, (dict, list)):
+                yield from walk(child, child_path)
+            else:
+                yield child_path, f"[{index}]", child
 
 
 def is_active(value: Any) -> bool:
@@ -138,6 +146,84 @@ def is_active(value: Any) -> bool:
     if isinstance(value, (list, dict, tuple, set)):
         return bool(value)
     return True
+
+
+def case_insensitive_duplicates(
+    value: Any, path: str = "$"
+) -> list[str]:
+    findings: list[str] = []
+    if isinstance(value, dict):
+        seen: dict[str, str] = {}
+        for key, child in value.items():
+            normalized = str(key).casefold()
+            if normalized in seen:
+                findings.append(
+                    f"{path}.{key} conflicts with {seen[normalized]!r}"
+                )
+            else:
+                seen[normalized] = str(key)
+            findings.extend(
+                case_insensitive_duplicates(child, f"{path}.{key}")
+            )
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            findings.extend(
+                case_insensitive_duplicates(child, f"{path}[{index}]")
+            )
+    return findings
+
+
+def recursive_matching_values(value: Any, name: str) -> list[Any]:
+    normalized = name.casefold()
+    values: list[Any] = []
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if str(key).casefold() == normalized:
+                values.append(child)
+            values.extend(recursive_matching_values(child, name))
+    elif isinstance(value, list):
+        for child in value:
+            values.extend(recursive_matching_values(child, name))
+    return values
+
+
+def tls_version_rank(value: Any) -> float | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.casefold()
+    if normalized.startswith("tls"):
+        normalized = normalized[3:].replace("_", ".")
+    try:
+        return float(normalized)
+    except ValueError:
+        return None
+
+
+def scope_reference_matches_class(
+    reference: object, scope_class: object
+) -> bool:
+    if not isinstance(reference, str) or not isinstance(scope_class, str):
+        return False
+    if not reference.startswith("/"):
+        return bool(reference.strip())
+    parts = [
+        part.casefold() for part in reference.strip("/").split("/") if part
+    ]
+    if len(parts) < 2 or parts[0] != "subscriptions":
+        return False
+    if scope_class == "subscription_read_only":
+        return len(parts) == 2
+    if "resourcegroups" not in parts:
+        return False
+    resource_group_index = parts.index("resourcegroups")
+    if scope_class == "resource_group":
+        return len(parts) == resource_group_index + 2
+    if scope_class == "resource":
+        return (
+            "providers" in parts[resource_group_index + 2 :]
+            and len(parts) > resource_group_index + 4
+        )
+    return False
 
 
 def allowed_string_list(value: Any, path: str) -> set[str]:
@@ -175,10 +261,12 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
         "principal_kinds",
         "principal_scope_classes",
         "connection_auth_modes",
+        "forbidden_credential_markers",
         "allowed_knowledge_kinds",
         "allowed_knowledge_provenance",
         "forbidden_knowledge_properties",
         "allowed_deployment_steps",
+        "allowed_deployment_sources",
     }
     if set(policy) != required:
         missing = sorted(required - set(policy))
@@ -186,7 +274,7 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
         raise ConformanceError(
             f"policy: keys differ (missing={missing!r}, extra={extra!r})"
         )
-    if policy["schema_version"] != 1:
+    if type(policy["schema_version"]) is not int or policy["schema_version"] != 1:
         raise ConformanceError("policy: schema_version must be 1")
     require_string(policy["plan_version"], "policy.plan_version")
     for key in (
@@ -196,10 +284,12 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
         "principal_kinds",
         "principal_scope_classes",
         "connection_auth_modes",
+        "forbidden_credential_markers",
         "allowed_knowledge_kinds",
         "allowed_knowledge_provenance",
         "forbidden_knowledge_properties",
         "allowed_deployment_steps",
+        "allowed_deployment_sources",
     ):
         allowed_string_list(policy[key], f"policy.{key}")
     require_list(policy["approved_modules"], "policy.approved_modules")
@@ -288,6 +378,7 @@ def prefix_findings(
                 "prefix" in str(key).casefold()
                 or "marker" in str(key).casefold()
                 or "ownership" in str(key).casefold()
+                or str(key).casefold() == "product"
             ):
                 explicit.append((f"{path}.tags.{key}", str(value).casefold()))
     name = resource.get("name")
@@ -346,7 +437,10 @@ def check_root(
                 f"{sorted(ROOT_KEYS)!r}; got {sorted(inventory)!r}",
             )
         )
-    if inventory.get("schema_version") != 1:
+    if (
+        type(inventory.get("schema_version")) is not int
+        or inventory.get("schema_version") != 1
+    ):
         findings.append(
             Finding(
                 "schema_version",
@@ -400,7 +494,8 @@ def check_root(
                 )
             )
         for key in expected:
-            if network.get(key) != 0:
+            value = network.get(key)
+            if type(value) is not int or value != 0:
                 findings.append(
                     Finding(
                         "nonzero_network_meter",
@@ -432,7 +527,8 @@ def check_resources(
         item.casefold() for item in policy["forbidden_resource_type_prefixes"]
     }
     forbidden_properties = {
-        item.casefold() for item in policy["forbidden_capacity_properties"]
+        item.casefold().replace("_", "").replace("-", "")
+        for item in policy["forbidden_capacity_properties"]
     }
     seen_identity_packages: dict[str, set[str]] = {}
     products = require_dict(policy["products"], "policy.products")
@@ -510,9 +606,16 @@ def check_resources(
                 )
             )
         kind = raw.get("kind")
-        if rule["kinds"] and canonical_scalar(kind) not in {
+        allowed_kinds = {
             canonical_scalar(item) for item in rule["kinds"]
-        }:
+        }
+        if (
+            kind is not None
+            and not isinstance(kind, str)
+        ) or (
+            kind is not None
+            and canonical_scalar(kind) not in allowed_kinds
+        ):
             findings.append(
                 Finding(
                     "resource_kind",
@@ -520,29 +623,19 @@ def check_resources(
                     f"kind {kind!r} is not allowlisted for {resource_type}",
                 )
             )
-        sku_value = raw.get("sku")
-        if isinstance(sku_value, dict):
-            sku_value = sku_value.get("name")
-        if rule["skus"]:
-            if canonical_scalar(sku_value) not in {
-                canonical_scalar(item) for item in rule["skus"]
-            }:
-                findings.append(
-                    Finding(
-                        "resource_sku",
-                        f"{path}.sku",
-                        f"SKU {sku_value!r} is not allowlisted for {resource_type}",
-                    )
-                )
-        elif sku_value is not None:
+        if allowed_kinds and kind is None:
             findings.append(
                 Finding(
-                    "resource_sku",
-                    f"{path}.sku",
-                    f"SKU must be omitted for {resource_type}",
+                    "resource_kind",
+                    f"{path}.kind",
+                    f"kind is required for {resource_type}",
                 )
             )
-        if raw.get("lifecycle", "new") not in {"new", "existing"}:
+        lifecycle = raw.get("lifecycle", "new")
+        if not isinstance(lifecycle, str) or lifecycle not in {
+            "new",
+            "existing",
+        }:
             findings.append(
                 Finding(
                     "resource_lifecycle",
@@ -550,7 +643,7 @@ def check_resources(
                     "lifecycle must be new or existing",
                 )
             )
-        if raw.get("lifecycle") == "existing":
+        if lifecycle == "existing":
             if raw.get("approved_existing_dependency") is not True:
                 findings.append(
                     Finding(
@@ -569,13 +662,111 @@ def check_resources(
                 )
             )
             properties = {}
+        for collision in case_insensitive_duplicates(
+            properties, f"{path}.properties"
+        ):
+            findings.append(
+                Finding(
+                    "case_duplicate_property",
+                    path,
+                    collision,
+                )
+            )
+        sku_candidates: list[tuple[str, str]] = []
+        summary_sku = raw.get("sku")
+        if summary_sku is not None:
+            if isinstance(summary_sku, dict):
+                if set(summary_sku) != {"name"}:
+                    findings.append(
+                        Finding(
+                            "resource_sku",
+                            f"{path}.sku",
+                            "SKU object must contain name only",
+                        )
+                    )
+                summary_name = summary_sku.get("name")
+            else:
+                summary_name = summary_sku
+            if isinstance(summary_name, str) and summary_name:
+                sku_candidates.append((f"{path}.sku", summary_name))
+            else:
+                findings.append(
+                    Finding(
+                        "resource_sku",
+                        f"{path}.sku",
+                        "SKU must be a non-empty string or a name object",
+                    )
+                )
+        for sku_path, sku_key, sku_value in walk(
+            properties, f"{path}.properties"
+        ):
+            if str(sku_key).casefold() != "sku":
+                continue
+            if isinstance(sku_value, dict):
+                if set(sku_value) != {"name"}:
+                    findings.append(
+                        Finding(
+                            "resource_sku",
+                            sku_path,
+                            "nested SKU object must contain name only",
+                        )
+                    )
+                nested_name = sku_value.get("name")
+            else:
+                nested_name = sku_value
+            if isinstance(nested_name, str) and nested_name:
+                sku_candidates.append((sku_path, nested_name))
+            else:
+                findings.append(
+                    Finding(
+                        "resource_sku",
+                        sku_path,
+                        "effective SKU must be a non-empty string",
+                    )
+                )
+        allowed_skus = {
+            canonical_scalar(item) for item in rule["skus"]
+        }
+        distinct_skus = {
+            canonical_scalar(name) for _, name in sku_candidates
+        }
+        if len(distinct_skus) > 1:
+            findings.append(
+                Finding(
+                    "resource_sku",
+                    f"{path}.sku",
+                    "summary and effective SKUs differ",
+                )
+            )
+        if allowed_skus and not sku_candidates:
+            findings.append(
+                Finding(
+                    "resource_sku",
+                    f"{path}.sku",
+                    f"an allowlisted SKU is required for {resource_type}",
+                )
+            )
+        if not allowed_skus and sku_candidates:
+            findings.append(
+                Finding(
+                    "resource_sku",
+                    f"{path}.sku",
+                    f"SKU must be omitted for {resource_type}",
+                )
+            )
+        for sku_path, sku_name in sku_candidates:
+            if allowed_skus and canonical_scalar(sku_name) not in allowed_skus:
+                findings.append(
+                    Finding(
+                        "resource_sku",
+                        sku_path,
+                        f"SKU {sku_name!r} is not allowlisted for {resource_type}",
+                    )
+                )
         for child_path, key, value in walk(properties, f"{path}.properties"):
             normalized = str(key).casefold().replace("_", "").replace("-", "")
             if (
-                normalized in {
-                    item.casefold().replace("_", "").replace("-", "")
-                    for item in forbidden_properties
-                }
+                normalized in forbidden_properties
                 and is_active(value)
             ):
                 findings.append(
@@ -604,8 +795,19 @@ def check_resources(
             expected = rule.get(rule_name)
             if expected is None:
                 continue
-            actual = lookup_ci(properties, property_name)
-            if actual is None or actual != expected:
+            property_names = (
+                ("minimumTlsVersion", "minTlsVersion")
+                if property_name == "minimumTlsVersion"
+                else (property_name,)
+            )
+            actual_values = [
+                actual
+                for candidate in property_names
+                for actual in recursive_matching_values(
+                    properties, candidate
+                )
+            ]
+            if not actual_values:
                 findings.append(
                     Finding(
                         "endpoint_policy",
@@ -613,11 +815,95 @@ def check_resources(
                         f"must equal {expected!r}",
                     )
                 )
-        if rule.get("requires_identity"):
-            identity_ref = raw.get("identity_ref")
+                continue
+            if property_name == "minimumTlsVersion":
+                floor = tls_version_rank(expected)
+                if floor is None or any(
+                    (rank := tls_version_rank(actual)) is None
+                    or rank < floor
+                    for actual in actual_values
+                ):
+                    findings.append(
+                        Finding(
+                            "endpoint_policy",
+                            f"{path}.properties.{property_name}",
+                            f"must use TLS {expected} or newer",
+                        )
+                    )
+            elif type(expected) is bool:
+                if any(
+                    type(actual) is not bool or actual is not expected
+                    for actual in actual_values
+                ):
+                    findings.append(
+                        Finding(
+                            "endpoint_policy",
+                            f"{path}.properties.{property_name}",
+                            f"must be boolean {expected!r}",
+                        )
+                    )
+            elif any(
+                not isinstance(actual, str)
+                or actual.casefold() != str(expected).casefold()
+                for actual in actual_values
+            ):
+                findings.append(
+                    Finding(
+                        "endpoint_policy",
+                        f"{path}.properties.{property_name}",
+                        f"must equal {expected!r}",
+                    )
+                )
+        for app_index, settings in enumerate(
+            recursive_matching_values(properties, "appSettings")
+        ):
+            app_path = f"{path}.properties.appSettings[{app_index}]"
+            if not isinstance(settings, list):
+                findings.append(
+                    Finding(
+                        "app_settings",
+                        app_path,
+                        "appSettings must be a name/value array",
+                    )
+                )
+                continue
+            for setting_index, setting in enumerate(settings):
+                setting_path = f"{app_path}[{setting_index}]"
+                if (
+                    not isinstance(setting, dict)
+                    or set(setting) != {"name", "value"}
+                    or not isinstance(setting["name"], str)
+                ):
+                    findings.append(
+                        Finding(
+                            "app_settings",
+                            setting_path,
+                            "app setting must contain string name and value",
+                        )
+                    )
+                    continue
+                normalized_name = (
+                    setting["name"]
+                    .casefold()
+                    .replace("_", "")
+                    .replace("-", "")
+                )
+                if any(
+                    marker in normalized_name
+                    for marker in policy["forbidden_credential_markers"]
+                ):
+                    findings.append(
+                        Finding(
+                            "stored_secret",
+                            f"{setting_path}.name",
+                            f"app setting {setting['name']!r} can contain credentials",
+                        )
+                    )
+        identity_ref = raw.get("identity_ref")
+        if identity_ref is not None:
             principal = (
                 principals.get(identity_ref)
-                if isinstance(identity_ref, str)
+                if isinstance(identity_ref, str) and identity_ref
                 else None
             )
             if principal is None:
@@ -625,19 +911,29 @@ def check_resources(
                     Finding(
                         "identity_reference",
                         f"{path}.identity_ref",
-                        "resource requires an approved package identity",
+                        "identity_ref must name an approved principal",
                     )
                 )
-            elif principal["package"] != package:
-                findings.append(
-                    Finding(
-                        "identity_boundary",
-                        f"{path}.identity_ref",
-                        "resource identity belongs to a different package",
+            else:
+                if principal["package"] != package:
+                    findings.append(
+                        Finding(
+                            "identity_boundary",
+                            f"{path}.identity_ref",
+                            "resource identity belongs to a different package",
+                        )
                     )
+                seen_identity_packages.setdefault(identity_ref, set()).add(
+                    package
                 )
-            if isinstance(identity_ref, str) and principal is not None:
-                seen_identity_packages.setdefault(identity_ref, set()).add(package)
+        elif rule.get("requires_identity"):
+            findings.append(
+                Finding(
+                    "identity_reference",
+                    f"{path}.identity_ref",
+                    "resource requires an approved package identity",
+                )
+            )
         findings.extend(
             prefix_findings(
                 inventory["product"],
@@ -770,7 +1066,19 @@ def check_principals(
             not isinstance(scope, str)
             or not scope
             or "*" in scope
-            or value["scope_class"] in {"tenant", "management_group"}
+            or (
+                isinstance(value["scope_class"], str)
+                and value["scope_class"] in {
+                    "tenant",
+                    "management_group",
+                }
+            )
+            or (
+                isinstance(value["scope_class"], str)
+                and not scope_reference_matches_class(
+                    scope, value["scope_class"]
+                )
+            )
         ):
             findings.append(
                 Finding(
@@ -868,7 +1176,15 @@ def check_connections(
                     "connection identity crosses package boundaries",
                 )
             )
-        if value["stored_secret"] is not False:
+        if type(value["stored_secret"]) is not bool:
+            findings.append(
+                Finding(
+                    "stored_secret",
+                    f"{path}.stored_secret",
+                    "stored_secret must be a boolean",
+                )
+            )
+        elif value["stored_secret"] is not False:
             findings.append(
                 Finding(
                     "stored_secret",
@@ -876,7 +1192,10 @@ def check_connections(
                     "stored connection secrets are forbidden",
                 )
             )
-        if value["tls"] not in {"TLS1_2", "TLS1_3", "1.2", "1.3"}:
+        if (
+            not isinstance(value["tls"], str)
+            or value["tls"] not in {"TLS1_2", "TLS1_3", "1.2", "1.3"}
+        ):
             findings.append(
                 Finding(
                     "tls",
@@ -884,7 +1203,26 @@ def check_connections(
                     "TLS 1.2 or newer is required",
                 )
             )
-        if value["public_endpoint"] is True and value["authorized"] is not True:
+        if type(value["public_endpoint"]) is not bool:
+            findings.append(
+                Finding(
+                    "public_endpoint",
+                    f"{path}.public_endpoint",
+                    "public_endpoint must be a boolean",
+                )
+            )
+        if type(value["authorized"]) is not bool:
+            findings.append(
+                Finding(
+                    "public_endpoint",
+                    f"{path}.authorized",
+                    "authorized must be a boolean",
+                )
+            )
+        if (
+            value["public_endpoint"] is True
+            and value["authorized"] is not True
+        ):
             findings.append(
                 Finding(
                     "public_endpoint",
@@ -1025,7 +1363,7 @@ def check_knowledge_and_steps(
                 )
             for child_path, key, value in walk(record, path):
                 normalized = str(key).casefold().replace("_", "").replace("-", "")
-                if normalized in forbidden and is_active(value):
+                if normalized in forbidden and value is not None:
                     findings.append(
                         Finding(
                             "forbidden_knowledge",
@@ -1035,7 +1373,11 @@ def check_knowledge_and_steps(
                     )
                 if isinstance(value, str) and any(
                     marker in value.casefold()
-                    for marker in ("holdout", "synthetic", "canned card")
+                    for marker in (
+                        "holdout",
+                        "synthetic card",
+                        "canned card",
+                    )
                 ):
                     findings.append(
                         Finding(
@@ -1083,6 +1425,16 @@ def check_knowledge_and_steps(
                         "untrusted_step",
                         f"{path}.trusted",
                         "untrusted deployment steps are forbidden",
+                    )
+                )
+            if step.get("source") not in policy[
+                "allowed_deployment_sources"
+            ]:
+                findings.append(
+                    Finding(
+                        "untrusted_step",
+                        f"{path}.source",
+                        "deployment step source is not independently trusted",
                     )
                 )
     return findings
@@ -1136,14 +1488,16 @@ def evaluate(
 def command_check(args: argparse.Namespace) -> int:
     policy_path = Path(args.policy)
     inventory_path = Path(args.inventory)
+    inventory_raw = read_bytes(inventory_path)
+    policy_raw = read_bytes(policy_path)
     findings = evaluate(
-        load_json(inventory_path),
-        load_json(policy_path),
+        load_json_bytes(inventory_raw, inventory_path),
+        load_json_bytes(policy_raw, policy_path),
     )
     output = {
         "ok": not findings,
-        "inventory_sha256": sha256_file(inventory_path),
-        "policy_sha256": sha256_file(policy_path),
+        "inventory_sha256": sha256_bytes(inventory_raw),
+        "policy_sha256": sha256_bytes(policy_raw),
         "finding_count": len(findings),
         "findings": [finding.as_dict() for finding in findings],
     }
