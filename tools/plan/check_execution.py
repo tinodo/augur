@@ -836,16 +836,16 @@ def ordinary_materialization_config(checkout: Path) -> list[str]:
     ignorecase_present, configured = ordinary_winning_config(
         checkout, "core.ignorecase"
     )
-    if ignorecase_present:
-        configuration.extend(
-            [
-                "-c",
-                "core.ignorecase="
-                + ordinary_git_boolean(
-                    checkout, "core.ignorecase", configured
-                ),
-            ]
+    ignorecase_value = (
+        ordinary_git_boolean(
+            checkout, "core.ignorecase", configured
         )
+        if ignorecase_present
+        else "false"
+    )
+    configuration.extend(
+        ["-c", f"core.ignorecase={ignorecase_value}"]
+    )
     core_eol = run_git_ordinary_bytes(
         checkout, "config", "--get", "core.eol", check=False
     ).strip()

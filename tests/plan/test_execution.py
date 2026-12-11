@@ -1150,6 +1150,12 @@ class CheckExecutionTests(unittest.TestCase):
             checker.checkout_changes(checkout)
         git(checkout, "config", "core.ignorecase", "false")
         self.assertEqual(checker.checkout_changes(checkout), [])
+        git(checkout, "config", "--unset", "core.ignorecase")
+        self.assertIn(
+            "core.ignorecase=false",
+            checker.ordinary_materialization_config(checkout),
+        )
+        self.assertEqual(checker.checkout_changes(checkout), [])
 
     def test_checkout_rejects_ignored_untracked_gitattributes(self) -> None:
         checkout = self.fixture.paths["autopilot"]
