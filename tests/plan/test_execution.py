@@ -1191,7 +1191,7 @@ class CheckExecutionTests(unittest.TestCase):
 
     def test_checkout_untracked_scan_uses_effective_excludes_file(self) -> None:
         checkout = self.fixture.paths["autopilot"]
-        excludes = self.fixture.root / "local-excludes"
+        excludes = self.fixture.root / f"caf{chr(233)}-excludes"
         excludes.write_text("probe.txt\n", encoding="utf-8")
         git(
             checkout,
@@ -1202,7 +1202,7 @@ class CheckExecutionTests(unittest.TestCase):
         (checkout / "probe.txt").write_text(
             "untracked\n", encoding="utf-8"
         )
-        empty_excludes = self.fixture.root / "empty-excludes"
+        empty_excludes = self.fixture.root / f"caf{chr(233)}-empty-excludes"
         empty_excludes.write_text("", encoding="utf-8")
         environment = {
             "GIT_CONFIG_COUNT": "1",

@@ -760,7 +760,7 @@ def pinned_tree_entries(
 
 
 def ordinary_winning_config(
-    checkout: Path, key: str
+    checkout: Path, key: str, *, encoding: str = "ascii"
 ) -> tuple[bool, str | None]:
     raw = run_git_ordinary_bytes(
         checkout,
@@ -784,10 +784,10 @@ def ordinary_winning_config(
     if not separator:
         return True, None
     try:
-        return True, raw_value.decode("ascii")
+        return True, raw_value.decode(encoding, errors="strict")
     except UnicodeDecodeError as error:
         raise CheckError(
-            f"{checkout.name}: ordinary {key} is not ASCII"
+            f"{checkout.name}: ordinary {key} is not {encoding.upper()}"
         ) from error
 
 
@@ -980,7 +980,7 @@ def _checkout_changes_materialized(
     materialization_config = ordinary_materialization_config(checkout)
     worktree_config = list(materialization_config)
     excludes_present, excludes_file = ordinary_winning_config(
-        checkout, "core.excludesFile"
+        checkout, "core.excludesFile", encoding="utf-8"
     )
     if excludes_present:
         if excludes_file is None:
