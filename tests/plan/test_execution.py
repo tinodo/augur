@@ -1095,6 +1095,26 @@ class CheckExecutionTests(unittest.TestCase):
             checker.ordinary_materialization_config(checkout),
         )
 
+    def test_materialization_treats_bare_autocrlf_as_true(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        subprocess.run(
+            ["git", "config", "--unset-all", "core.autocrlf"],
+            cwd=checkout,
+            capture_output=True,
+            check=False,
+        )
+        config_path = Path(
+            git(checkout, "rev-parse", "--git-path", "config")
+        )
+        if not config_path.is_absolute():
+            config_path = checkout / config_path
+        with config_path.open("ab") as config:
+            config.write(b"\n[core]\n\tautocrlf\n")
+        self.assertIn(
+            "core.autocrlf=true",
+            checker.ordinary_materialization_config(checkout),
+        )
+
     def test_checkout_registration_rejects_dirty_work_and_wrong_repo(self) -> None:
         owner = "ti" + "nodo"
         for row in self.fixture.config.checkouts["checkouts"]:

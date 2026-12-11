@@ -756,7 +756,15 @@ def ordinary_materialization_config(checkout: Path) -> list[str]:
     autocrlf = run_git_ordinary_bytes(
         checkout, "config", "--get", "core.autocrlf", check=False
     ).strip()
-    if autocrlf:
+    autocrlf_keys = run_git_ordinary_bytes(
+        checkout,
+        "config",
+        "--name-only",
+        "--get-regexp",
+        r"^core\.autocrlf$",
+        check=False,
+    ).strip().splitlines()
+    if autocrlf_keys:
         try:
             configured = autocrlf.decode("ascii")
         except UnicodeDecodeError as error:
