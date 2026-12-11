@@ -93,6 +93,8 @@ def load_json_bytes(raw: bytes, path: Path) -> Any:
         raise ConformanceError(
             f"{path}: invalid JSON at line {error.lineno}, column {error.colno}"
         ) from error
+    except ValueError as error:
+        raise ConformanceError(f"{path}: invalid JSON value: {error}") from error
 
 
 def load_json(path: Path) -> Any:
@@ -246,34 +248,17 @@ def case_insensitive_fields(
 
 
 def effective_property_path(
-    resource_type: str, property_name: str
+    rule: dict[str, Any], rule_name: str
 ) -> tuple[str, ...]:
-    if (
-        resource_type.casefold() == "microsoft.web/sites"
-        and property_name == "minimumTlsVersion"
+    paths = rule.get("property_paths")
+    if not isinstance(paths, dict):
+        return ()
+    selected = paths.get(rule_name)
+    if not isinstance(selected, list) or not all(
+        isinstance(part, str) and part for part in selected
     ):
-        return ("siteConfig", "minTlsVersion")
-    return (property_name,)
-
-
-def tls_version_rank(value: Any) -> tuple[int, int] | None:
-    if not isinstance(value, str):
-        return None
-    ranks = {
-        "1.0": (1, 0),
-        "tls1.0": (1, 0),
-        "tls1_0": (1, 0),
-        "1.1": (1, 1),
-        "tls1.1": (1, 1),
-        "tls1_1": (1, 1),
-        "1.2": (1, 2),
-        "tls1.2": (1, 2),
-        "tls1_2": (1, 2),
-        "1.3": (1, 3),
-        "tls1.3": (1, 3),
-        "tls1_3": (1, 3),
-    }
-    return ranks.get(value.casefold())
+        return ()
+    return tuple(selected)
 
 
 def scope_reference_matches_class(
@@ -358,6 +343,7 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
         "connection_auth_modes",
         "forbidden_credential_markers",
         "forbidden_exact_app_setting_names",
+        "forbidden_credential_value_markers",
         "allowed_knowledge_kinds",
         "allowed_knowledge_provenance",
         "forbidden_knowledge_properties",
@@ -373,6 +359,12 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
     if type(policy["schema_version"]) is not int or policy["schema_version"] != 1:
         raise ConformanceError("policy: schema_version must be 1")
     require_string(policy["plan_version"], "policy.plan_version")
+    require_string(
+        policy["environment_class"], "policy.environment_class"
+    )
+    require_string(
+        policy["network_profile"], "policy.network_profile"
+    )
     for key in (
         "zero_network_metrics",
         "forbidden_resource_type_prefixes",
@@ -382,6 +374,7 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
         "connection_auth_modes",
         "forbidden_credential_markers",
         "forbidden_exact_app_setting_names",
+        "forbidden_credential_value_markers",
         "allowed_knowledge_kinds",
         "allowed_knowledge_provenance",
         "forbidden_knowledge_properties",
@@ -412,12 +405,20 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
         "skus",
         "requires_identity",
         "minimum_tls_version",
+        "tls_versions",
         "requires_https",
         "shared_key_access",
         "allow_blob_public_access",
         "disable_local_auth",
         "public_network_access",
         "public_access",
+        "public_ingestion",
+        "public_query",
+        "sku_path",
+        "sku_fields",
+        "sku_values",
+        "required_properties",
+        "property_paths",
     }
     for resource_type, item in resources.items():
         rule = require_dict(item, f"policy.resources.{resource_type}")
@@ -434,6 +435,96 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
             )
         for key in ("kinds", "skus"):
             allowed_string_list(rule[key], f"policy.resources.{resource_type}.{key}")
+        if "sku_path" in rule:
+            path_values = rule["sku_path"]
+            if not isinstance(path_values, list) or not all(
+                isinstance(item, str) and item
+                for item in path_values
+            ):
+                raise ConformanceError(
+                    f"policy.resources.{resource_type}.sku_path: "
+                    "expected path parts"
+                )
+        if "sku_fields" in rule:
+            allowed_string_list(
+                rule["sku_fields"],
+                f"policy.resources.{resource_type}.sku_fields",
+            )
+        if "sku_values" in rule:
+            values = require_dict(
+                rule["sku_values"],
+                f"policy.resources.{resource_type}.sku_values",
+            )
+            for key, value in values.items():
+                require_string(
+                    value,
+                    f"policy.resources.{resource_type}.sku_values.{key}",
+                )
+        if "required_properties" in rule:
+            require_dict(
+                rule["required_properties"],
+                f"policy.resources.{resource_type}.required_properties",
+            )
+        if "property_paths" in rule:
+            paths = require_dict(
+                rule["property_paths"],
+                f"policy.resources.{resource_type}.property_paths",
+            )
+            for control, control_path in paths.items():
+                if (
+                    not isinstance(control_path, list)
+                    or not control_path
+                    or not all(
+                        isinstance(part, str) and part
+                        for part in control_path
+                    )
+                ):
+                    raise ConformanceError(
+                        f"policy.resources.{resource_type}."
+                        f"property_paths.{control}: expected path parts"
+                    )
+        if "tls_versions" in rule:
+            allowed_string_list(
+                rule["tls_versions"],
+                f"policy.resources.{resource_type}.tls_versions",
+            )
+        if rule["skus"] and (
+            "sku_path" not in rule or "sku_fields" not in rule
+        ):
+            raise ConformanceError(
+                f"policy.resources.{resource_type}: allowlisted SKUs "
+                "need sku_path and sku_fields"
+            )
+        property_controls = {
+            "minimum_tls_version",
+            "requires_https",
+            "shared_key_access",
+            "allow_blob_public_access",
+            "disable_local_auth",
+            "public_network_access",
+            "public_access",
+            "public_ingestion",
+            "public_query",
+        }
+        property_paths = rule.get("property_paths", {})
+        missing_paths = {
+            control
+            for control in property_controls
+            if control in rule and control not in property_paths
+        }
+        if missing_paths:
+            raise ConformanceError(
+                f"policy.resources.{resource_type}: missing effective "
+                f"property paths {sorted(missing_paths)!r}"
+            )
+        if (
+            "minimum_tls_version" in rule
+            and "tls_versions" not in rule
+        ):
+            raise ConformanceError(
+                f"policy.resources.{resource_type}: minimum_tls_version "
+                "needs provider-specific tls_versions"
+            )
         for key in (
             "requires_identity",
             "requires_https",
@@ -795,6 +886,17 @@ def check_resources(
                     "lifecycle must be new or existing",
                 )
             )
+        if (
+            "approved_existing_dependency" in raw
+            and type(raw["approved_existing_dependency"]) is not bool
+        ):
+            findings.append(
+                Finding(
+                    "existing_dependency",
+                    f"{path}.approved_existing_dependency",
+                    "approved_existing_dependency must be a boolean",
+                )
+            )
         if lifecycle == "existing":
             if raw.get("approved_existing_dependency") is not True:
                 findings.append(
@@ -804,6 +906,14 @@ def check_resources(
                         "an existing dependency requires explicit approval",
                     )
                 )
+        elif raw.get("approved_existing_dependency") is True:
+            findings.append(
+                Finding(
+                    "existing_dependency",
+                    f"{path}.approved_existing_dependency",
+                    "a new resource cannot be marked as an existing dependency",
+                )
+            )
         properties = raw.get("properties", {})
         if not isinstance(properties, dict):
             findings.append(
@@ -824,106 +934,109 @@ def check_resources(
                     collision,
                 )
             )
-        sku_candidates: list[tuple[str, str]] = []
-        summary_sku = raw.get("sku")
-        sku_present = "sku" in raw
-        if sku_present:
-            if isinstance(summary_sku, dict):
-                sku_fields = case_insensitive_fields(
-                    summary_sku, {"name"}
-                )
-                if sku_fields is None:
-                    findings.append(
-                        Finding(
-                            "resource_sku",
-                            f"{path}.sku",
-                            "SKU object must contain name only",
-                        )
-                    )
-                    summary_name = None
-                else:
-                    summary_name = sku_fields["name"]
-            else:
-                summary_name = summary_sku
-            if isinstance(summary_name, str) and summary_name:
-                sku_candidates.append((f"{path}.sku", summary_name))
-            else:
-                findings.append(
-                    Finding(
-                        "resource_sku",
-                        f"{path}.sku",
-                        "SKU must be a non-empty string or a name object",
-                    )
-                )
-        for sku_path, sku_key, sku_value in walk(
-            properties, f"{path}.properties"
-        ):
-            if str(sku_key).casefold() != "sku":
-                continue
-            if isinstance(sku_value, dict):
-                sku_fields = case_insensitive_fields(
-                    sku_value, {"name"}
-                )
-                if sku_fields is None:
-                    findings.append(
-                        Finding(
-                            "resource_sku",
-                            sku_path,
-                            "nested SKU object must contain name only",
-                        )
-                    )
-                    nested_name = None
-                else:
-                    nested_name = sku_fields["name"]
-            else:
-                nested_name = sku_value
-            if isinstance(nested_name, str) and nested_name:
-                sku_candidates.append((sku_path, nested_name))
-            else:
-                findings.append(
-                    Finding(
-                        "resource_sku",
-                        sku_path,
-                        "effective SKU must be a non-empty string",
-                    )
-                )
         allowed_skus = {
             canonical_scalar(item) for item in rule["skus"]
         }
-        distinct_skus = {
-            canonical_scalar(name) for _, name in sku_candidates
-        }
-        if len(distinct_skus) > 1:
+        sku_occurrences = property_occurrences(
+            raw, {"sku"}
+        )
+        if not allowed_skus and sku_occurrences:
             findings.append(
                 Finding(
                     "resource_sku",
-                    f"{path}.sku",
-                    "summary and effective SKUs differ",
-                )
-            )
-        if allowed_skus and not sku_candidates:
-            findings.append(
-                Finding(
-                    "resource_sku",
-                    f"{path}.sku",
-                    f"an allowlisted SKU is required for {resource_type}",
-                )
-            )
-        if not allowed_skus and sku_candidates:
-            findings.append(
-                Finding(
-                    "resource_sku",
-                    f"{path}.sku",
+                    path,
                     f"SKU must be omitted for {resource_type}",
                 )
             )
-        for sku_path, sku_name in sku_candidates:
-            if allowed_skus and canonical_scalar(sku_name) not in allowed_skus:
+        if allowed_skus:
+            expected_sku_path = tuple(rule["sku_path"])
+            unexpected_sku_paths = [
+                candidate_path
+                for candidate_path, _ in sku_occurrences
+                if tuple(part.casefold() for part in candidate_path)
+                != tuple(part.casefold() for part in expected_sku_path)
+            ]
+            if unexpected_sku_paths:
                 findings.append(
                     Finding(
                         "resource_sku",
-                        sku_path,
-                        f"SKU {sku_name!r} is not allowlisted for {resource_type}",
+                        ".".join((path, *(unexpected_sku_paths[0]))),
+                        f"SKU must be at {'.'.join(expected_sku_path)!r}",
+                    )
+                )
+            present, sku_value = property_at_path(raw, expected_sku_path)
+            if not present:
+                findings.append(
+                    Finding(
+                        "resource_sku",
+                        f"{path}.{'.'.join(expected_sku_path)}",
+                        f"an allowlisted SKU is required for {resource_type}",
+                    )
+                )
+            else:
+                sku_fields = case_insensitive_fields(
+                    sku_value,
+                    {
+                        str(field)
+                        for field in rule["sku_fields"]
+                    },
+                )
+                if sku_fields is None:
+                    findings.append(
+                        Finding(
+                            "resource_sku",
+                            f"{path}.{'.'.join(expected_sku_path)}",
+                            "SKU object has an unexpected or missing field",
+                        )
+                    )
+                else:
+                    sku_name = sku_fields.get("name")
+                    if (
+                        not isinstance(sku_name, str)
+                        or canonical_scalar(sku_name)
+                        not in allowed_skus
+                    ):
+                        findings.append(
+                            Finding(
+                                "resource_sku",
+                                f"{path}.{'.'.join(expected_sku_path)}.name",
+                                f"SKU {sku_name!r} is not allowlisted for "
+                                f"{resource_type}",
+                            )
+                        )
+                    for field, expected_value in rule.get(
+                        "sku_values", {}
+                    ).items():
+                        actual = sku_fields.get(field.casefold())
+                        if (
+                            not isinstance(actual, str)
+                            or actual.casefold()
+                            != expected_value.casefold()
+                        ):
+                            findings.append(
+                                Finding(
+                                    "resource_sku",
+                                    f"{path}.{'.'.join(expected_sku_path)}."
+                                    f"{field}",
+                                    f"must equal {expected_value!r}",
+                                )
+                            )
+        for property_path, expected_value in rule.get(
+            "required_properties", {}
+        ).items():
+            present, actual_value = property_at_path(
+                properties, tuple(property_path.split("."))
+            )
+            if (
+                not present
+                or type(actual_value) is not type(expected_value)
+                or actual_value != expected_value
+            ):
+                findings.append(
+                    Finding(
+                        "resource_property",
+                        f"{path}.properties.{property_path}",
+                        f"must equal {expected_value!r}",
                     )
                 )
         for child_path, key, value in walk(properties, f"{path}.properties"):
@@ -955,14 +1068,23 @@ def check_resources(
             "disableLocalAuth": "disable_local_auth",
             "publicNetworkAccess": "public_network_access",
             "publicAccess": "public_access",
+            "publicNetworkAccessForIngestion": "public_ingestion",
+            "publicNetworkAccessForQuery": "public_query",
         }
         for property_name, rule_name in required.items():
             expected = rule.get(rule_name)
             if expected is None:
                 continue
-            expected_path = effective_property_path(
-                resource_type, property_name
-            )
+            expected_path = effective_property_path(rule, rule_name)
+            if not expected_path:
+                findings.append(
+                    Finding(
+                        "endpoint_policy",
+                        f"{path}.properties.{property_name}",
+                        "effective property path is missing from policy",
+                    )
+                )
+                continue
             present, actual = property_at_path(
                 properties, expected_path
             )
@@ -998,14 +1120,20 @@ def check_resources(
                 )
                 continue
             if property_name == "minimumTlsVersion":
-                floor = tls_version_rank(expected)
-                rank = tls_version_rank(actual)
-                if floor is None or rank is None or rank < floor:
+                accepted = {
+                    str(value).casefold()
+                    for value in rule.get("tls_versions", [])
+                }
+                if (
+                    not isinstance(actual, str)
+                    or actual.casefold() not in accepted
+                ):
                     findings.append(
                         Finding(
                             "endpoint_policy",
                             f"{path}.properties.{'.'.join(expected_path)}",
-                            f"must use TLS {expected} or newer",
+                            "must use an allowed provider-specific TLS token "
+                            f"{sorted(accepted)!r}",
                         )
                     )
             elif type(expected) is bool:
@@ -1076,6 +1204,28 @@ def check_resources(
                             "stored_secret",
                             f"{setting_path}.name",
                             f"app setting {setting_fields['name']!r} can contain credentials",
+                        )
+                    )
+                value_folded = setting_fields["value"].casefold()
+                if (
+                    any(
+                        marker in value_folded
+                        for marker in [
+                            *policy["forbidden_credential_value_markers"],
+                            "client" + "secret=",
+                        ]
+                    )
+                    or re.search(
+                        r"://[^/\s:@]+:[^@\s]+@",
+                        setting_fields["value"],
+                    )
+                    is not None
+                ):
+                    findings.append(
+                        Finding(
+                            "stored_secret",
+                            f"{setting_path}.value",
+                            "app setting contains an inline credential value",
                         )
                     )
         identity_ref = raw.get("identity_ref")
@@ -1573,6 +1723,8 @@ def check_knowledge_and_steps(
                     )
                 if isinstance(value, str) and any(
                     marker in value.casefold()
+                    .replace("_", " ")
+                    .replace("-", " ")
                     for marker in (
                         "holdout",
                         "synthetic card",

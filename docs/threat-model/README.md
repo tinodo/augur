@@ -18,9 +18,9 @@ This document and the policy checker cover offline development conformance. They
 | ID | Threat | Owner | Preventive control | WP-002 falsifying evidence |
 |---|---|---|---|---|
 | TM-01 | Private endpoint, virtual network, AMPLS, NAT, firewall or DNS resources enter the development-public inventory. | Deployment owner | Exact resource-type deny/allow list and zero network metrics. | Every prohibited network family fails. |
-| TM-02 | Provisioned AI, dedicated agents or always-ready capacity creates standing cost. | Platform owner | Exact SKU allowlist and forbidden active capacity fields. | Provisioned/dedicated/always-ready inputs fail; Flex Consumption passes. |
+| TM-02 | Provisioned AI, dedicated agents or always-ready capacity creates standing cost. | Platform owner | Provider-specific SKU paths and exact SKU shape allowlists, plus forbidden active capacity fields. | Provisioned/dedicated/always-ready inputs fail; the documented Flex Consumption `FC1`/`FlexConsumption`/`reserved: true` shape passes. |
 | TM-03 | A broad, unapproved or cross-package principal gains runtime authority. | Identity owner | Managed identity only, explicit approval, package match and bounded scope class. | New principal, subscription mutation scope, wildcard and identity reuse fail. |
-| TM-04 | A key, connection string, SAS or local-auth fallback bypasses Entra identity. | Service owner | Storage and topic controls, secret-free connection records and TLS 1.2 minimum. | Stored secret, shared key and TLS downgrade fail. |
+| TM-04 | A key, connection string, SAS, anonymous blob path or local-auth fallback bypasses Entra identity. | Service owner | Provider-effective settings, credential-free connection/app-setting records, TLS token allowlists and anonymous blob denial. | Stored or embedded credentials, shared key, public blob access and TLS downgrade fail. |
 | TM-05 | A static resource-kind-to-alert mapping or preset threshold becomes model policy. | Brain owner | Factual catalog allowlist and explicit forbidden knowledge properties. | Mapping, threshold, canned card and holdout/synthetic evidence fail. |
 | TM-06 | An untrusted or unevaluated deployment step/module executes. | Release owner | Exact allowed step names, approved module name/version/digest triples. | Unknown module and untrusted step fail. |
 | TM-07 | The legacy `ap-` or the other product's prefix imports ownership into the wrong boundary. | Product owner | Product-specific marker validation and explicit package identity checks. | `ap-` and cross-product markers fail; `augur-` or `herald-` passes in its own product. |
@@ -45,6 +45,8 @@ The input must include exactly one schema and plan version, selected product, `d
 
 Resource `lifecycle` may be `new` or `existing`. An `existing` item also requires `approved_existing_dependency: true` but must still use an allowlisted type and SKU. A module cannot self-approve: its name, version and SHA-256 must occur in the policy.
 
+Provider controls are evaluated at their effective property paths, not at any recursively matching key. The policy fixes Storage's `TLS1_2` minimum, Log Analytics' separate ingestion/query access controls, Function `siteConfig.minTlsVersion`, `httpsOnly` and managed-identity host settings, Flex plan `FC1`/`FlexConsumption`/`reserved: true`, and private blob container access. Summary and effective SKUs must be identical and appear at the policy path.
+
 ## Limits
 
-The policy proves only offline conformance of the supplied resolved inventory. It does not inspect a live subscription, prove effective Azure Policy, grant or revoke RBAC, compile Bicep, authorize a deployment, or confirm actual runtime behavior. Those remain separately gated evidence packages.
+The policy proves only offline conformance of the supplied resolved inventory. It does not inspect a live subscription, prove effective Azure Policy, grant or revoke RBAC, compile Bicep, authorize a deployment, or confirm actual runtime behavior. It also treats JSON policy and inventory bytes as one immutable input generation: its hashes identify the exact bytes parsed. Those live checks remain separately gated evidence packages.

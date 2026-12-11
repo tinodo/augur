@@ -45,17 +45,48 @@
       "skus": [
         "Standard_LRS"
       ],
+      "sku_path": [
+        "sku"
+      ],
+      "sku_fields": [
+        "name"
+      ],
       "requires_identity": false,
       "minimum_tls_version": "TLS1_2",
+      "tls_versions": [
+        "TLS1_2"
+      ],
       "requires_https": true,
       "shared_key_access": false,
       "allow_blob_public_access": false,
-      "public_network_access": "Enabled"
+      "public_network_access": "Enabled",
+      "property_paths": {
+        "minimum_tls_version": [
+          "minimumTlsVersion"
+        ],
+        "requires_https": [
+          "supportsHttpsTrafficOnly"
+        ],
+        "shared_key_access": [
+          "allowSharedKeyAccess"
+        ],
+        "allow_blob_public_access": [
+          "allowBlobPublicAccess"
+        ],
+        "public_network_access": [
+          "publicNetworkAccess"
+        ]
+      }
     },
     "microsoft.storage/storageaccounts/blobservices/containers": {
       "kinds": [],
       "skus": [],
-      "public_access": "None"
+      "public_access": "None",
+      "property_paths": {
+        "public_access": [
+          "publicAccess"
+        ]
+      }
     },
     "microsoft.storage/storageaccounts/queueservices/queues": {
       "kinds": [],
@@ -74,8 +105,22 @@
       "skus": [
         "Basic"
       ],
+      "sku_path": [
+        "sku"
+      ],
+      "sku_fields": [
+        "name"
+      ],
       "disable_local_auth": true,
-      "public_network_access": "Enabled"
+      "public_network_access": "Enabled",
+      "property_paths": {
+        "disable_local_auth": [
+          "disableLocalAuth"
+        ],
+        "public_network_access": [
+          "publicNetworkAccess"
+        ]
+      }
     },
     "microsoft.eventgrid/systemtopics/eventsubscriptions": {
       "kinds": [],
@@ -87,20 +132,52 @@
     },
     "microsoft.web/serverfarms": {
       "kinds": [
-        "linux"
+        "functionapp"
       ],
       "skus": [
         "FC1"
-      ]
+      ],
+      "sku_path": [
+        "sku"
+      ],
+      "sku_fields": [
+        "name",
+        "tier"
+      ],
+      "sku_values": {
+        "tier": "FlexConsumption"
+      },
+      "required_properties": {
+        "reserved": true
+      }
     },
     "microsoft.web/sites": {
       "kinds": [
         "functionapp,linux"
       ],
       "skus": [],
+      "sku_path": [],
+      "sku_fields": [],
       "requires_identity": true,
       "minimum_tls_version": "1.2",
-      "public_network_access": "Enabled"
+      "tls_versions": [
+        "1.2",
+        "1.3"
+      ],
+      "requires_https": true,
+      "public_network_access": "Enabled",
+      "property_paths": {
+        "minimum_tls_version": [
+          "siteConfig",
+          "minTlsVersion"
+        ],
+        "requires_https": [
+          "httpsOnly"
+        ],
+        "public_network_access": [
+          "publicNetworkAccess"
+        ]
+      }
     },
     "microsoft.managedidentity/userassignedidentities": {
       "kinds": [],
@@ -111,13 +188,35 @@
       "skus": [
         "PerGB2018"
       ],
-      "public_network_access": "Enabled"
+      "sku_path": [
+        "properties",
+        "sku"
+      ],
+      "sku_fields": [
+        "name"
+      ],
+      "public_ingestion": "Enabled",
+      "public_query": "Enabled",
+      "property_paths": {
+        "public_ingestion": [
+          "publicNetworkAccessForIngestion"
+        ],
+        "public_query": [
+          "publicNetworkAccessForQuery"
+        ]
+      }
     },
     "microsoft.insights/components": {
       "kinds": [
         "web"
       ],
-      "skus": []
+      "skus": [],
+      "disable_local_auth": true,
+      "property_paths": {
+        "disable_local_auth": [
+          "DisableLocalAuth"
+        ]
+      }
     },
     "microsoft.insights/diagnosticsettings": {
       "kinds": [],
@@ -164,7 +263,6 @@
   ],
   "forbidden_credential_markers": [
     "secret",
-    "clientsecret",
     "password",
     "token",
     "connectionstring",
@@ -176,6 +274,13 @@
   "forbidden_exact_app_setting_names": [
     "azurewebjobsstorage",
     "azurewebjobsdashboard"
+  ],
+  "forbidden_credential_value_markers": [
+    "accountkey=",
+    "sharedaccesssignature=",
+    "password=",
+    "access_token=",
+    "bearer "
   ],
   "allowed_knowledge_kinds": [
     "resource_type_signal_catalog",

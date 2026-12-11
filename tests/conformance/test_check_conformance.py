@@ -68,6 +68,7 @@ class ConformanceTests(unittest.TestCase):
                     "identity_ref": "identity-brain",
                     "ownership_marker": "augur-brain",
                     "properties": {
+                        "httpsOnly": True,
                         "siteConfig": {
                             "minTlsVersion": "1.2"
                         },
@@ -290,6 +291,66 @@ class ConformanceTests(unittest.TestCase):
             }
         )
         self.assert_fails(container, "endpoint_policy")
+        container["resources"][-1]["properties"]["publicAccess"] = "None"
+        self.assertNotIn(
+            "endpoint_policy",
+            {
+                finding.code
+                for finding in self.findings(container)
+            },
+        )
+
+    def test_provider_specific_workspace_controls_pass(self) -> None:
+        inventory = self.inventory()
+        inventory["resources"].append(
+            {
+                "type": "Microsoft.OperationalInsights/workspaces",
+                "name": "augur-logs",
+                "package": "brain",
+                "lifecycle": "new",
+                "approved_existing_dependency": False,
+                "ownership_marker": "augur-logs",
+                "properties": {
+                    "publicNetworkAccessForIngestion": "Enabled",
+                    "publicNetworkAccessForQuery": "Enabled",
+                    "sku": {
+                        "Name": "PerGB2018"
+                    },
+                },
+            }
+        )
+        self.assertEqual(self.findings(inventory), [])
+        inventory["resources"][-1]["properties"][
+            "publicNetworkAccessForIngestion"
+        ] = "Disabled"
+        self.assert_fails(inventory, "endpoint_policy")
+
+    def test_flex_consumption_plan_shape_passes_exactly(self) -> None:
+        inventory = self.inventory()
+        inventory["resources"].append(
+            {
+                "type": "Microsoft.Web/serverfarms",
+                "name": "augur-flex",
+                "package": "brain",
+                "kind": "functionapp",
+                "lifecycle": "new",
+                "approved_existing_dependency": False,
+                "ownership_marker": "augur-flex",
+                "sku": {
+                    "name": "FC1",
+                    "tier": "FlexConsumption",
+                },
+                "properties": {
+                    "reserved": True,
+                },
+            }
+        )
+        self.assertEqual(self.findings(inventory), [])
+        inventory["resources"][-1]["properties"]["reserved"] = False
+        self.assert_fails(inventory, "resource_property")
+        inventory["resources"][-1]["properties"]["reserved"] = True
+        inventory["resources"][-1]["kind"] = "linux"
+        self.assert_fails(inventory, "resource_kind")
 
     def test_existing_dependency_requires_explicit_approval(self) -> None:
         existing = self.inventory()
@@ -341,6 +402,11 @@ class ConformanceTests(unittest.TestCase):
                     "minimumTlsVersion"
                 ] = invalid
                 self.assert_fails(inventory, "endpoint_policy")
+        inventory = self.inventory()
+        inventory["resources"][0]["properties"][
+            "minimumTlsVersion"
+        ] = "TLS1_3"
+        self.assert_fails(inventory, "endpoint_policy")
 
     def test_endpoint_controls_must_be_at_effective_paths(self) -> None:
         inventory = self.inventory()
@@ -548,6 +614,21 @@ class ConformanceTests(unittest.TestCase):
             ],
         }
         self.assert_fails(generic_secret, "stored_secret")
+        value_secret = self.inventory()
+        value_secret["resources"][1]["properties"]["siteConfig"] = {
+            "minTlsVersion": "1.2",
+            "appSettings": [
+                {
+                    "name": "DATABASE_URL",
+                    "value": (
+                        "postgres://synthetic:dummy-password"
+                        + chr(64)
+                        + "database.example"
+                    ),
+                }
+            ],
+        }
+        self.assert_fails(value_secret, "stored_secret")
 
     def test_unknown_modules_and_untrusted_steps_fail(self) -> None:
         unknown = self.inventory()
@@ -649,6 +730,13 @@ class ConformanceTests(unittest.TestCase):
             "SyntheticSource"
         )
         self.assertEqual(self.findings(factual), [])
+        synthetic_card = self.inventory()
+        synthetic_card["knowledge_records"][0]["signals"].append(
+            "synthetic_card"
+        )
+        self.assert_fails(
+            synthetic_card, "embedded_eval_data"
+        )
 
     def test_embedded_evaluation_inside_knowledge_list_fails(
         self,
@@ -717,12 +805,32 @@ class ConformanceTests(unittest.TestCase):
             ("identity-null", lambda value: value["resources"][0].__setitem__("identity_ref", None), "identity_reference"),
             ("tags-list", lambda value: value["resources"][0].__setitem__("tags", []), "resource_tags"),
             ("app-value-list", lambda value: value["resources"][1]["properties"].__setitem__("siteConfig", {"minTlsVersion": "1.2", "appSettings": [{"name": "safe-setting", "value": []}]}), "app_settings"),
+            ("existing-approval-int", lambda value: value["resources"][0].__setitem__("approved_existing_dependency", 1), "existing_dependency"),
         )
         for label, mutate, code in mutations:
             with self.subTest(label=label):
                 inventory = self.inventory()
                 mutate(inventory)
                 self.assert_fails(inventory, code)
+
+    def test_policy_constants_and_json_limits_are_structured_errors(
+        self,
+    ) -> None:
+        for field in ("environment_class", "network_profile"):
+            policy = copy.deepcopy(self.policy)
+            policy[field] = None
+            with self.assertRaises(checker.ConformanceError):
+                checker.validate_policy(policy)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "oversized-integer.json"
+            path.write_text(
+                '{"value":' + "1" * 5000 + "}",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(
+                checker.ConformanceError, "invalid JSON value"
+            ):
+                checker.load_json(path)
 
     def test_untrusted_step_source_fails_even_when_kind_is_allowed(
         self,
