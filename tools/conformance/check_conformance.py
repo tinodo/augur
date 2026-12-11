@@ -8,9 +8,11 @@ import hashlib
 import json
 import re
 import sys
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -121,6 +123,10 @@ def require_string(value: Any, path: str) -> str:
 
 def canonical_scalar(value: Any) -> str:
     return value.casefold() if isinstance(value, str) else str(value).casefold()
+
+
+def normalized_identifier(value: object) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value).casefold())
 
 
 def walk(value: Any, path: str = "$") -> Iterable[tuple[str, str, Any]]:
@@ -282,28 +288,73 @@ def scope_reference_matches_class(
     parts = [part.casefold() for part in raw_parts]
     if len(parts) < 2 or parts[0] != "subscriptions":
         return False
+    try:
+        uuid.UUID(parts[1])
+    except ValueError:
+        return False
     if scope_class == "subscription_read_only":
         return len(parts) == 2
-    if (
-        len(parts) < 4
-        or parts[2] != "resourcegroups"
-    ):
-        return False
-    if scope_class == "resource_group":
-        return len(parts) == 4
-    if scope_class == "resource":
+    if len(parts) >= 4 and parts[2] == "resourcegroups":
+        if scope_class == "resource_group":
+            return len(parts) == 4
+        if scope_class != "resource":
+            return False
         return (
             len(parts) >= 8
             and parts[4] == "providers"
             and (len(parts) - 6) % 2 == 0
         )
+    if scope_class == "resource":
+        return (
+            len(parts) >= 6
+            and parts[2] == "providers"
+            and (len(parts) - 4) % 2 == 0
+        )
     return False
 
 
 def canonical_identity_id(value: str) -> str:
-    if value.startswith("/"):
+    uuid_pattern = re.compile(
+        r"^[0-9a-fA-F]{8}-"
+        r"[0-9a-fA-F]{4}-"
+        r"[0-9a-fA-F]{4}-"
+        r"[0-9a-fA-F]{4}-"
+        r"[0-9a-fA-F]{12}$"
+    )
+    if value.startswith("/") or uuid_pattern.fullmatch(value):
         return value.casefold()
     return value
+
+
+def url_has_forbidden_credential(value: str) -> bool:
+    lowered = value.casefold()
+    if any(
+        marker in lowered
+        for marker in (
+            "accountkey=",
+            "sharedaccesssignature=",
+            "client" + "secret=",
+            "password=",
+            "access_token=",
+            "bearer ",
+        )
+    ):
+        return True
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return True
+    if parsed.username is not None or parsed.password is not None:
+        return True
+    query_parts = [
+        item.partition("=")[0].casefold()
+        for item in parsed.query.split("&")
+        if item
+    ]
+    return any(
+        key in {"sig", "se", "sp", "sv", "sastoken", "token"}
+        for key in query_parts
+    )
 
 
 def allowed_string_list(value: Any, path: str) -> set[str]:
@@ -419,6 +470,9 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
         "sku_values",
         "required_properties",
         "property_paths",
+        "publishing_credentials_allowed",
+        "required_parent_type",
+        "required_names",
     }
     for resource_type, item in resources.items():
         rule = require_dict(item, f"policy.resources.{resource_type}")
@@ -465,6 +519,34 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
                 rule["required_properties"],
                 f"policy.resources.{resource_type}.required_properties",
             )
+        if "required_parent_type" in rule:
+            require_string(
+                rule["required_parent_type"],
+                f"policy.resources.{resource_type}.required_parent_type",
+            )
+        if "required_names" in rule:
+            allowed_string_list(
+                rule["required_names"],
+                f"policy.resources.{resource_type}.required_names",
+            )
+        if (
+            ("required_parent_type" in rule)
+            != ("required_names" in rule)
+        ):
+            raise ConformanceError(
+                f"policy.resources.{resource_type}: "
+                "required parent type and names must be paired"
+            )
+        if "required_parent_type" in rule:
+            require_string(
+                rule["required_parent_type"],
+                f"policy.resources.{resource_type}.required_parent_type",
+            )
+        if "required_names" in rule:
+            allowed_string_list(
+                rule["required_names"],
+                f"policy.resources.{resource_type}.required_names",
+            )
         if "property_paths" in rule:
             paths = require_dict(
                 rule["property_paths"],
@@ -505,6 +587,7 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
             "public_access",
             "public_ingestion",
             "public_query",
+            "publishing_credentials_allowed",
         }
         property_paths = rule.get("property_paths", {})
         missing_paths = {
@@ -531,6 +614,7 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
             "shared_key_access",
             "allow_blob_public_access",
             "disable_local_auth",
+            "publishing_credentials_allowed",
         ):
             if key in rule and type(rule[key]) is not bool:
                 raise ConformanceError(
@@ -541,6 +625,8 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
             "minimum_tls_version",
             "public_network_access",
             "public_access",
+            "public_ingestion",
+            "public_query",
         ):
             if key in rule:
                 require_string(
@@ -597,6 +683,18 @@ def prefix_findings(
     if isinstance(tags, dict):
         for key, value in tags.items():
             normalized_tag = str(key).casefold()
+            tag_leaf = normalized_tag.rsplit("/", 1)[-1]
+            if tag_leaf.startswith("ap-") or any(
+                tag_leaf.startswith(prefix)
+                for prefix in other_prefixes
+            ):
+                findings.append(
+                    Finding(
+                        "legacy_or_wrong_prefix",
+                        f"{path}.tags.{key}",
+                        f"tag key uses a forbidden product prefix: {key!r}",
+                    )
+                )
             if (
                 "prefix" in str(key).casefold()
                 or "marker" in str(key).casefold()
@@ -612,7 +710,7 @@ def prefix_findings(
                 )
     name = resource.get("name")
     if isinstance(name, str):
-        marker = name.casefold()
+        marker = name.casefold().rsplit("/", 1)[-1]
         if marker.startswith("ap-") or any(
             marker.startswith(prefix) for prefix in other_prefixes
         ):
@@ -766,6 +864,7 @@ def check_resources(
     }
     seen_identity_packages: dict[str, set[str]] = {}
     products = require_dict(policy["products"], "policy.products")
+    accepted_resources: list[dict[str, Any]] = []
     for index, raw in enumerate(resources):
         path = f"$.resources[{index}]"
         if not isinstance(raw, dict):
@@ -821,6 +920,8 @@ def check_resources(
             "api_version",
             "location",
             "source_path",
+            "parent_ref",
+            "application_insights_ref",
         }
         if set(raw) - allowed_keys:
             findings.append(
@@ -836,6 +937,65 @@ def check_resources(
                     "resource_tags",
                     f"{path}.tags",
                     "tags must be an object when present",
+                )
+            )
+        if (
+            "application_insights_ref" in raw
+            and resource_type.casefold() != "microsoft.web/sites"
+        ):
+            findings.append(
+                Finding(
+                    "telemetry_authentication",
+                    f"{path}.application_insights_ref",
+                    "application_insights_ref is only valid on Function apps",
+                )
+            )
+        if "parent_ref" in raw and (
+            not isinstance(raw["parent_ref"], str)
+            or not raw["parent_ref"]
+        ):
+            findings.append(
+                Finding(
+                    "resource_parent",
+                    f"{path}.parent_ref",
+                    "parent_ref must be a non-empty string",
+                )
+            )
+        required_parent_type = rule.get("required_parent_type")
+        if required_parent_type is not None:
+            name = raw.get("name")
+            if (
+                not isinstance(name, str)
+                or name.casefold()
+                not in {
+                    str(item).casefold()
+                    for item in rule["required_names"]
+                }
+            ):
+                findings.append(
+                    Finding(
+                        "resource_name",
+                        f"{path}.name",
+                        f"name must be one of {rule['required_names']!r}",
+                    )
+                )
+            if (
+                not isinstance(raw.get("parent_ref"), str)
+                or not raw.get("parent_ref")
+            ):
+                findings.append(
+                    Finding(
+                        "resource_parent",
+                        f"{path}.parent_ref",
+                        f"{required_parent_type} parent_ref is required",
+                    )
+                )
+        elif "parent_ref" in raw:
+            findings.append(
+                Finding(
+                    "resource_parent",
+                    f"{path}.parent_ref",
+                    "parent_ref is not valid for this resource type",
                 )
             )
         package = raw.get("package")
@@ -1070,6 +1230,7 @@ def check_resources(
             "publicAccess": "public_access",
             "publicNetworkAccessForIngestion": "public_ingestion",
             "publicNetworkAccessForQuery": "public_query",
+            "allow": "publishing_credentials_allowed",
         }
         for property_name, rule_name in required.items():
             expected = rule.get(rule_name)
@@ -1088,7 +1249,7 @@ def check_resources(
             present, actual = property_at_path(
                 properties, expected_path
             )
-            aliases = {property_name}
+            aliases = {property_name, expected_path[-1]}
             if property_name == "minimumTlsVersion":
                 aliases.add("minTlsVersion")
             unexpected_locations = [
@@ -1169,6 +1330,9 @@ def check_resources(
                     )
                 )
                 continue
+            parsed_settings: list[
+                tuple[str, dict[str, Any]]
+            ] = []
             for setting_index, setting in enumerate(settings):
                 setting_path = f"{app_path}[{setting_index}]"
                 setting_fields = case_insensitive_fields(
@@ -1187,18 +1351,118 @@ def check_resources(
                         )
                     )
                     continue
+                parsed_settings.append(
+                    (setting_path, setting_fields)
+                )
+            normalized_names = [
+                setting_fields["name"]
+                .casefold()
+                .replace("_", "")
+                .replace("-", "")
+                for _, setting_fields in parsed_settings
+            ]
+            if len(normalized_names) != len(set(normalized_names)):
+                findings.append(
+                    Finding(
+                        "app_settings",
+                        app_path,
+                        "app setting names must be unique",
+                    )
+                )
+            normalized_settings = {
+                setting_fields["name"]
+                .casefold()
+                .replace("_", "")
+                .replace("-", ""): setting_fields["value"]
+                for _, setting_fields in parsed_settings
+            }
+            telemetry_auth = normalized_settings.get(
+                "applicationinsightsauthenticationstring", ""
+            )
+            telemetry_auth_valid = (
+                isinstance(telemetry_auth, str)
+                and "authorization=aad"
+                in telemetry_auth.casefold()
+                and "clientid="
+                in telemetry_auth.casefold()
+            )
+            telemetry_ref = raw.get("application_insights_ref")
+            telemetry_component_valid = False
+            if (
+                isinstance(telemetry_ref, str)
+                and isinstance(
+                    inventory.get("resources"), list
+                )
+            ):
+                for candidate in inventory["resources"]:
+                    if (
+                        not isinstance(candidate, dict)
+                        or str(
+                            candidate.get("type", "")
+                        ).casefold()
+                        != "microsoft.insights/components"
+                        or str(
+                            candidate.get("name", "")
+                        ).casefold()
+                        != telemetry_ref.casefold()
+                        or candidate.get("package") != package
+                    ):
+                        continue
+                    component_properties = candidate.get(
+                        "properties"
+                    )
+                    if isinstance(component_properties, dict):
+                        present, local_auth_disabled = property_at_path(
+                            component_properties,
+                            ("DisableLocalAuth",),
+                        )
+                        telemetry_component_valid = (
+                            present
+                            and local_auth_disabled is True
+                        )
+                    if telemetry_component_valid:
+                        break
+            telemetry_connection_valid = (
+                telemetry_component_valid
+                and isinstance(inventory.get("connections"), list)
+                and any(
+                    isinstance(connection, dict)
+                    and str(
+                        connection.get("target", "")
+                    ).casefold()
+                    == str(telemetry_ref).casefold()
+                    and connection.get("package") == package
+                    and connection.get("auth_mode")
+                    == "managed_identity"
+                    and connection.get("stored_secret") is False
+                    for connection in inventory["connections"]
+                )
+            )
+            for setting_path, setting_fields in parsed_settings:
                 normalized_name = (
                     setting_fields["name"]
                     .casefold()
                     .replace("_", "")
                     .replace("-", "")
                 )
-                if any(
-                    marker in normalized_name
-                    for marker in policy["forbidden_credential_markers"]
-                ) or normalized_name in policy[
-                    "forbidden_exact_app_setting_names"
-                ]:
+                aad_connection_locator = (
+                    normalized_name
+                    == "applicationinsightsconnectionstring"
+                    and telemetry_auth_valid
+                    and telemetry_connection_valid
+                )
+                if not aad_connection_locator and (
+                    any(
+                        marker in normalized_name
+                        for marker in policy[
+                            "forbidden_credential_markers"
+                        ]
+                    )
+                    or normalized_name
+                    in policy[
+                        "forbidden_exact_app_setting_names"
+                    ]
+                ):
                     findings.append(
                         Finding(
                             "stored_secret",
@@ -1210,16 +1474,13 @@ def check_resources(
                 if (
                     any(
                         marker in value_folded
-                        for marker in [
-                            *policy["forbidden_credential_value_markers"],
-                            "client" + "secret=",
+                        for marker in policy[
+                            "forbidden_credential_value_markers"
                         ]
                     )
-                    or re.search(
-                        r"://[^/\s:@]+:[^@\s]+@",
-                        setting_fields["value"],
+                    or url_has_forbidden_credential(
+                        setting_fields["value"]
                     )
-                    is not None
                 ):
                     findings.append(
                         Finding(
@@ -1228,6 +1489,23 @@ def check_resources(
                             "app setting contains an inline credential value",
                         )
                     )
+            if (
+                "applicationinsightsconnectionstring"
+                in normalized_names
+                and not (
+                    telemetry_auth_valid
+                    and telemetry_connection_valid
+                )
+            ):
+                findings.append(
+                    Finding(
+                        "telemetry_authentication",
+                        f"{path}.application_insights_ref",
+                        "Application Insights connection-string locator "
+                        "requires an exact Entra-authenticated component "
+                        "and managed-identity connection",
+                    )
+                )
         identity_ref = raw.get("identity_ref")
         if "identity_ref" in raw:
             if not isinstance(identity_ref, str) or not identity_ref:
@@ -1282,6 +1560,47 @@ def check_resources(
                 path,
             )
         )
+        accepted_resources.append(raw)
+    for child_type, child_rule in require_dict(
+        policy["resources"], "policy.resources"
+    ).items():
+        if "required_parent_type" not in child_rule:
+            continue
+        parent_type = child_rule["required_parent_type"].casefold()
+        required_names = {
+            str(name).casefold() for name in child_rule["required_names"]
+        }
+        parents = [
+            item
+            for item in accepted_resources
+            if isinstance(item.get("type"), str)
+            and item["type"].casefold() == parent_type
+            and isinstance(item.get("name"), str)
+        ]
+        children = [
+            item
+            for item in accepted_resources
+            if isinstance(item.get("type"), str)
+            and item["type"].casefold() == child_type.casefold()
+        ]
+        for parent in parents:
+            found = {
+                item["name"].casefold()
+                for item in children
+                if isinstance(item.get("name"), str)
+                and item.get("parent_ref") == parent["name"]
+                and item.get("package") == parent.get("package")
+            }
+            missing = required_names - found
+            if missing:
+                findings.append(
+                    Finding(
+                        "required_child_resource",
+                        "$.resources",
+                        f"{parent['name']} lacks {child_type} "
+                        f"children {sorted(missing)!r}",
+                    )
+                )
     for identity_ref, packages_using_identity in seen_identity_packages.items():
         if len(packages_using_identity) > 1:
             findings.append(
@@ -1503,6 +1822,31 @@ def check_connections(
                     "connection must use managed-identity authentication",
                 )
             )
+        target = value["target"]
+        if (
+            not isinstance(target, str)
+            or not target
+            or target != target.strip()
+            or (
+                target.casefold().startswith(("http:", "https:"))
+                and not target.casefold().startswith("https://")
+            )
+            or (
+                "://" in target
+                and (
+                    not target.casefold().startswith("https://")
+                    or url_has_forbidden_credential(target)
+                )
+            )
+        ):
+            findings.append(
+                Finding(
+                    "connection_target",
+                    f"{path}.target",
+                    "target must be a bounded symbolic name or "
+                    "credential-free HTTPS URL",
+                )
+            )
         principal = (
             principals.get(
                 canonical_identity_id(value["identity_ref"])
@@ -1675,7 +2019,7 @@ def check_knowledge_and_steps(
         allowed_kinds = set(policy["allowed_knowledge_kinds"])
         allowed_provenance = set(policy["allowed_knowledge_provenance"])
         forbidden = {
-            value.casefold().replace("_", "").replace("-", "")
+            normalized_identifier(value)
             for value in policy["forbidden_knowledge_properties"]
         }
         for index, record in enumerate(records):
@@ -1711,8 +2055,93 @@ def check_knowledge_and_steps(
                         "knowledge provenance is not an allowed factual source",
                     )
                 )
+            kind = record.get("kind")
+            expected_fields = (
+                {
+                    "resource_type_signal_catalog": {
+                        "id",
+                        "kind",
+                        "provenance",
+                        "resource_type",
+                        "signals",
+                    },
+                    "provider_contract_fact": {
+                        "id",
+                        "kind",
+                        "provenance",
+                        "resource_type",
+                        "facts",
+                    },
+                    "generic_operation": {
+                        "id",
+                        "kind",
+                        "provenance",
+                        "operation",
+                        "mutates",
+                    },
+                }.get(kind)
+                if isinstance(kind, str)
+                else None
+            )
+            if (
+                expected_fields is not None
+                and set(record) != expected_fields
+            ):
+                findings.append(
+                    Finding(
+                        "knowledge_fields",
+                        path,
+                        f"{kind} fields must be exactly "
+                        f"{sorted(expected_fields)!r}",
+                    )
+                )
+            if (
+                kind == "resource_type_signal_catalog"
+                and (
+                    not isinstance(record.get("signals"), list)
+                    or not all(
+                        isinstance(signal, str)
+                        for signal in record.get("signals", [])
+                    )
+                )
+            ):
+                findings.append(
+                    Finding(
+                        "knowledge_fields",
+                        f"{path}.signals",
+                        "signals must be a string array",
+                    )
+                )
+            if (
+                kind == "provider_contract_fact"
+                and not isinstance(record.get("facts"), dict)
+            ):
+                findings.append(
+                    Finding(
+                        "knowledge_fields",
+                        f"{path}.facts",
+                        "facts must be an object",
+                    )
+                )
+            if kind == "generic_operation":
+                if not isinstance(record.get("operation"), str):
+                    findings.append(
+                        Finding(
+                            "knowledge_fields",
+                            f"{path}.operation",
+                            "operation must be a string",
+                        )
+                    )
+                if type(record.get("mutates")) is not bool:
+                    findings.append(
+                        Finding(
+                            "knowledge_fields",
+                            f"{path}.mutates",
+                            "mutates must be a boolean",
+                        )
+                    )
             for child_path, key, value in walk(record, path):
-                normalized = str(key).casefold().replace("_", "").replace("-", "")
+                normalized = normalized_identifier(key)
                 if normalized in forbidden:
                     findings.append(
                         Finding(
@@ -1760,6 +2189,15 @@ def check_knowledge_and_steps(
                     )
                 )
                 continue
+            if set(step) != {"id", "kind", "trusted", "source"}:
+                findings.append(
+                    Finding(
+                        "step_fields",
+                        path,
+                        "deployment step fields must be id, kind, trusted "
+                        "and source",
+                    )
+                )
             if (
                 not isinstance(step.get("kind"), str)
                 or step.get("kind") not in allowed

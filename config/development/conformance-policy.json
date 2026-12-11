@@ -112,8 +112,15 @@
         "name"
       ],
       "disable_local_auth": true,
+      "minimum_tls_version": "1.2",
+      "tls_versions": [
+        "1.2"
+      ],
       "public_network_access": "Enabled",
       "property_paths": {
+        "minimum_tls_version": [
+          "minimumTlsVersionAllowed"
+        ],
         "disable_local_auth": [
           "disableLocalAuth"
         ],
@@ -176,6 +183,21 @@
         ],
         "public_network_access": [
           "publicNetworkAccess"
+        ]
+      }
+    },
+    "microsoft.web/sites/basicpublishingcredentialspolicies": {
+      "kinds": [],
+      "skus": [],
+      "required_parent_type": "microsoft.web/sites",
+      "required_names": [
+        "ftp",
+        "scm"
+      ],
+      "publishing_credentials_allowed": false,
+      "property_paths": {
+        "publishing_credentials_allowed": [
+          "allow"
         ]
       }
     },

@@ -75,6 +75,36 @@ class ConformanceTests(unittest.TestCase):
                         "publicNetworkAccess": "Enabled",
                     },
                 },
+                {
+                    "type": (
+                        "Microsoft.Web/sites/"
+                        "basicPublishingCredentialsPolicies"
+                    ),
+                    "name": "scm",
+                    "package": "brain",
+                    "lifecycle": "new",
+                    "approved_existing_dependency": False,
+                    "parent_ref": "augur-brain",
+                    "ownership_marker": "augur-scm-publishing",
+                    "properties": {
+                        "allow": False,
+                    },
+                },
+                {
+                    "type": (
+                        "Microsoft.Web/sites/"
+                        "basicPublishingCredentialsPolicies"
+                    ),
+                    "name": "ftp",
+                    "package": "brain",
+                    "lifecycle": "new",
+                    "approved_existing_dependency": False,
+                    "parent_ref": "augur-brain",
+                    "ownership_marker": "augur-ftp-publishing",
+                    "properties": {
+                        "allow": False,
+                    },
+                },
             ],
             "modules": [],
             "principals": [
@@ -325,6 +355,27 @@ class ConformanceTests(unittest.TestCase):
         ] = "Disabled"
         self.assert_fails(inventory, "endpoint_policy")
 
+    def test_basic_publishing_policies_are_complete_and_disabled(
+        self,
+    ) -> None:
+        inventory = self.inventory()
+        scm = next(
+            resource
+            for resource in inventory["resources"]
+            if resource.get("name") == "scm"
+        )
+        scm["properties"]["allow"] = True
+        self.assert_fails(inventory, "endpoint_policy")
+        scm["properties"]["allow"] = False
+        inventory["resources"] = [
+            resource
+            for resource in inventory["resources"]
+            if resource.get("name") != "ftp"
+        ]
+        self.assert_fails(
+            inventory, "required_child_resource"
+        )
+
     def test_flex_consumption_plan_shape_passes_exactly(self) -> None:
         inventory = self.inventory()
         inventory["resources"].append(
@@ -408,6 +459,27 @@ class ConformanceTests(unittest.TestCase):
         ] = "TLS1_3"
         self.assert_fails(inventory, "endpoint_policy")
 
+    def test_connection_targets_are_typed_https_and_credential_free(
+        self,
+    ) -> None:
+        for target in (
+            None,
+            "http://service.example",
+            "https://service.example?sig=synthetic",
+            "https://user:password" + chr(64) + "service.example",
+        ):
+            with self.subTest(target=target):
+                inventory = self.inventory()
+                inventory["connections"][0]["target"] = target
+                self.assert_fails(
+                    inventory, "connection_target"
+                )
+        inventory = self.inventory()
+        inventory["connections"][0]["target"] = (
+            "https://service.example/path"
+        )
+        self.assertEqual(self.findings(inventory), [])
+
     def test_endpoint_controls_must_be_at_effective_paths(self) -> None:
         inventory = self.inventory()
         shared_key = inventory["resources"][0]["properties"].pop(
@@ -418,6 +490,27 @@ class ConformanceTests(unittest.TestCase):
         }
         self.assert_fails(inventory, "endpoint_policy")
         self.assert_fails(inventory, "endpoint_policy_location")
+        inventory = self.inventory()
+        topic = {
+            "type": "Microsoft.EventGrid/topics",
+            "name": "augur-topic",
+            "package": "brain",
+            "lifecycle": "new",
+            "approved_existing_dependency": False,
+            "ownership_marker": "augur-topic",
+            "sku": {
+                "name": "Basic"
+            },
+            "properties": {
+                "disableLocalAuth": True,
+                "minimumTlsVersionAllowed": "1.2",
+                "publicNetworkAccess": "Enabled",
+            },
+        }
+        inventory["resources"].append(topic)
+        self.assertEqual(self.findings(inventory), [])
+        topic["properties"]["minimumTlsVersionAllowed"] = "1.0"
+        self.assert_fails(inventory, "endpoint_policy")
 
     def test_case_variant_endpoint_properties_cannot_bypass_policy(
         self,
@@ -466,7 +559,7 @@ class ConformanceTests(unittest.TestCase):
                 "kind": "user_assigned_managed_identity",
                 "approved": True,
                 "scope_class": "resource",
-                "scope_reference": "synthetic-rules-group",
+                "scope_reference": "synthetic:resource:rules-group",
             }
         )
         identity_shared["resources"].append(
@@ -480,14 +573,18 @@ class ConformanceTests(unittest.TestCase):
                 "identity_ref": "identity-shared",
                 "ownership_marker": "augur-hands",
                 "properties": {
-                    "minimumTlsVersion": "1.2",
+                    "httpsOnly": True,
+                    "siteConfig": {
+                        "minTlsVersion": "1.2"
+                    },
                     "publicNetworkAccess": "Enabled",
                 },
             }
         )
         identity_shared["resources"][1]["identity_ref"] = "identity-shared"
-        identity_shared["resources"][2]["identity_ref"] = "identity-shared"
-        identity_shared["resources"][2]["package"] = "hands"
+        hands = identity_shared["resources"][-1]
+        hands["identity_ref"] = "identity-shared"
+        hands["package"] = "hands"
         self.assert_fails(identity_shared, "shared_identity")
         outside = self.inventory()
         outside["principals"][0]["package"] = "feed-controller"
@@ -502,8 +599,11 @@ class ConformanceTests(unittest.TestCase):
 
     def test_scope_reference_must_match_its_declared_class(self) -> None:
         inventory = self.inventory()
+        subscription_id = (
+            "00000000-" + "0000-" + "0000-" + "0000-" + "000000000000"
+        )
         inventory["principals"][0]["scope_reference"] = (
-            "/subscriptions/fixture/resourceGroups/fixture"
+            f"/subscriptions/{subscription_id}/resourceGroups/fixture"
             "/providers/Microsoft.Storage/storageAccounts/fixture"
         )
         self.assert_fails(
@@ -525,6 +625,17 @@ class ConformanceTests(unittest.TestCase):
                 self.assert_fails(
                     malformed, "principal_scope_reference"
                 )
+        subscription_resource = self.inventory()
+        subscription_resource["principals"][0]["scope_class"] = (
+            "resource"
+        )
+        subscription_resource["principals"][0]["scope_reference"] = (
+            f"/subscriptions/{subscription_id}/providers/"
+            "Microsoft.ManagedIdentity/userAssignedIdentities/shared"
+        )
+        self.assertEqual(
+            self.findings(subscription_resource), []
+        )
 
     def test_identity_arm_ids_are_canonicalized_by_case(self) -> None:
         inventory = self.inventory()
@@ -570,6 +681,29 @@ class ConformanceTests(unittest.TestCase):
         self.assert_fails(inventory, "duplicate_principal")
         self.assert_fails(inventory, "shared_identity")
 
+    def test_bare_uuid_identities_are_canonicalized_by_case(self) -> None:
+        inventory = self.inventory()
+        identity = (
+            "a1b2c3d4"
+            + "-e5f6"
+            + "-4a7b"
+            + "-8c9d"
+            + "-0e1f2a3b4c5d"
+        )
+        inventory["principals"][0]["id"] = identity
+        inventory["principals"].append(
+            {
+                "id": identity.upper(),
+                "package": "hands",
+                "kind": "user_assigned_managed_identity",
+                "approved": True,
+                "scope_class": "resource",
+                "scope_reference": "synthetic:resource:rules-group",
+            }
+        )
+        inventory["resources"][1]["identity_ref"] = identity.upper()
+        self.assert_fails(inventory, "duplicate_principal")
+
     def test_app_settings_cannot_store_authentication_secrets(self) -> None:
         inventory = self.inventory()
         inventory["resources"][1]["properties"]["siteConfig"] = {
@@ -603,6 +737,55 @@ class ConformanceTests(unittest.TestCase):
             ],
         }
         self.assertEqual(self.findings(managed_host_storage), [])
+        aad_telemetry = self.inventory()
+        aad_telemetry["resources"][1][
+            "application_insights_ref"
+        ] = "augur-insights"
+        aad_telemetry["resources"][1]["properties"]["siteConfig"] = {
+            "minTlsVersion": "1.2",
+            "appSettings": [
+                {
+                    "name": "APPLICATIONINSIGHTS_CONNECTION_STRING",
+                    "value": "InstrumentationKey=synthetic",
+                },
+                {
+                    "name": "APPLICATIONINSIGHTS_AUTHENTICATION_STRING",
+                    "value": "ClientId=synthetic;Authorization=AAD",
+                },
+            ],
+        }
+        aad_telemetry["resources"].append(
+            {
+                "type": "Microsoft.Insights/components",
+                "name": "augur-insights",
+                "package": "brain",
+                "kind": "web",
+                "lifecycle": "new",
+                "approved_existing_dependency": False,
+                "ownership_marker": "augur-insights",
+                "properties": {
+                    "DisableLocalAuth": True,
+                },
+            }
+        )
+        aad_telemetry["connections"].append(
+            {
+                "id": "brain-insights",
+                "package": "brain",
+                "target": "augur-insights",
+                "auth_mode": "managed_identity",
+                "identity_ref": "identity-brain",
+                "stored_secret": False,
+                "tls": "TLS1_2",
+                "public_endpoint": True,
+                "authorized": True,
+            }
+        )
+        self.assertEqual(self.findings(aad_telemetry), [])
+        aad_telemetry["resources"][1]["properties"]["siteConfig"][
+            "appSettings"
+        ].pop()
+        self.assert_fails(aad_telemetry, "stored_secret")
         generic_secret = self.inventory()
         generic_secret["resources"][1]["properties"]["siteConfig"] = {
             "minTlsVersion": "1.2",
@@ -658,6 +841,9 @@ class ConformanceTests(unittest.TestCase):
         )
         self.assert_fails(step, "step_kind")
         self.assert_fails(step, "untrusted_step")
+        extra = self.inventory()
+        extra["deployment_steps"][0]["run"] = "unchecked"
+        self.assert_fails(extra, "step_fields")
 
     def test_factual_catalog_and_generic_operations_pass(self) -> None:
         inventory = self.inventory()
@@ -683,6 +869,10 @@ class ConformanceTests(unittest.TestCase):
             resource["name"] = resource["name"].replace(
                 "augur-", "herald-"
             )
+            if "parent_ref" in resource:
+                resource["parent_ref"] = resource["parent_ref"].replace(
+            "augur-", "herald-"
+                )
             resource["ownership_marker"] = resource[
                 "ownership_marker"
             ].replace("augur-", "herald-")
@@ -737,6 +927,11 @@ class ConformanceTests(unittest.TestCase):
         self.assert_fails(
             synthetic_card, "embedded_eval_data"
         )
+        canned = self.inventory()
+        canned["knowledge_records"][0]["facts"] = {
+            "preset threshold": None
+        }
+        self.assert_fails(canned, "forbidden_knowledge")
 
     def test_embedded_evaluation_inside_knowledge_list_fails(
         self,
@@ -769,6 +964,18 @@ class ConformanceTests(unittest.TestCase):
             "product"
         ] = "herald-automation"
         self.assert_fails(other_product_tag, "wrong_product_prefix")
+        bad_tag_key = self.inventory()
+        bad_tag_key["resources"][0]["tags"]["ap-managed"] = "true"
+        self.assert_fails(
+            bad_tag_key, "legacy_or_wrong_prefix"
+        )
+        qualified_name = self.inventory()
+        qualified_name["resources"][0]["name"] = (
+            "parent/ap-storage"
+        )
+        self.assert_fails(
+            qualified_name, "legacy_or_wrong_prefix"
+        )
         valid = self.inventory()
         valid["resources"][0]["ownership_marker"] = "augur-storage-v2"
         valid["resources"][0]["tags"]["product"] = "augur"
@@ -821,6 +1028,15 @@ class ConformanceTests(unittest.TestCase):
             policy[field] = None
             with self.assertRaises(checker.ConformanceError):
                 checker.validate_policy(policy)
+        policy = copy.deepcopy(self.policy)
+        policy["resources"][
+            "microsoft.operationalinsights/workspaces"
+        ]["public_ingestion"] = None
+        policy["resources"][
+            "microsoft.operationalinsights/workspaces"
+        ]["public_query"] = None
+        with self.assertRaises(checker.ConformanceError):
+            checker.validate_policy(policy)
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "oversized-integer.json"
             path.write_text(
