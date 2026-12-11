@@ -960,10 +960,14 @@ def _checkout_changes_materialized(
         env_extra=index_environment,
     )
     for raw_path in filter(None, ignored.split(b"\0")):
-        path, _ = decode_index_path(checkout, raw_path)
+        if raw_path.endswith(b"/"):
+            continue
+        basename = raw_path.rsplit(b"/", 1)[-1]
+        if os.name == "nt":
+            basename = basename.lower()
         if (
             raw_path not in index_entries
-            and is_git_attributes_path(path)
+            and basename == b".gitattributes"
         ):
             ignored_attribute_paths.add(raw_path)
     head_entries = pinned_tree_entries(checkout, expected_commit)

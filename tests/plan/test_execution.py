@@ -1147,6 +1147,20 @@ class CheckExecutionTests(unittest.TestCase):
             checker.checkout_changes(checkout),
         )
 
+    def test_checkout_ignores_nested_ignored_repositories(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        git_dir = Path(git(checkout, "rev-parse", "--git-dir"))
+        if not git_dir.is_absolute():
+            git_dir = checkout / git_dir
+        exclude = git_dir / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        with exclude.open("ab") as entries:
+            entries.write(b"\nnested/\n")
+        nested = checkout / "nested"
+        nested.mkdir()
+        git(nested, "init", "-b", "main")
+        self.assertEqual(checker.checkout_changes(checkout), [])
+
     def test_materialization_treats_bare_autocrlf_as_true(self) -> None:
         checkout = self.fixture.paths["autopilot"]
         subprocess.run(
