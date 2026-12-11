@@ -2792,6 +2792,19 @@ def valid_at(
     return signed <= as_of < expires
 
 
+def valid_scope_reference(scope_reference: object) -> bool:
+    if not isinstance(scope_reference, str):
+        return False
+    scope_windows = PureWindowsPath(scope_reference)
+    return not (
+        scope_windows.drive
+        or scope_windows.root
+        or scope_reference.startswith("/")
+        or "\\" in scope_reference
+        or ".." in PurePosixPath(scope_reference).parts
+    )
+
+
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -3424,13 +3437,18 @@ def ready_packages(
                 binding = records_for_repository[0].value[
                     "operation_binding"
                 ]
-                if verify_gate_scope(
-                    config,
-                    package,
-                    {"scope_reference": binding["scope_reference"]},
-                    active_approvals,
-                    verified_approval_ids,
-                    as_of,
+                if (
+                    not valid_scope_reference(
+                        binding.get("scope_reference")
+                    )
+                    or verify_gate_scope(
+                        config,
+                        package,
+                        {"scope_reference": binding["scope_reference"]},
+                        active_approvals,
+                        verified_approval_ids,
+                        as_of,
+                    )
                 ):
                     approval_conflict = True
             if approval_conflict:
@@ -3497,14 +3515,7 @@ def verify_ticket(
     if signer_bytes is None:
         signer_bytes = read_bytes(allowed_signers)
     scope_reference = ticket["scope_reference"]
-    scope_windows = PureWindowsPath(scope_reference)
-    if (
-        scope_windows.drive
-        or scope_windows.root
-        or scope_reference.startswith("/")
-        or "\\" in scope_reference
-        or ".." in PurePosixPath(scope_reference).parts
-    ):
+    if not valid_scope_reference(scope_reference):
         problems.append("scope reference must be an opaque relative reference")
     try:
         initial_checkouts = verify_checkouts(

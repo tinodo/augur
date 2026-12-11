@@ -3061,6 +3061,44 @@ class CheckExecutionTests(unittest.TestCase):
             ),
         )
 
+    def test_ready_package_rejects_scope_invalid_for_tickets(self) -> None:
+        self.fixture.pass_g0_and_wp012()
+        absolute_scope = "/absolute-scope"
+        gate_path = (
+            self.fixture.records_root / "gate-g0-passed.json"
+        )
+        gate = json.loads(gate_path.read_text(encoding="utf-8"))
+        gate["scope_references"] = [absolute_scope]
+        gate_path.write_text(json.dumps(gate), encoding="utf-8")
+        for repository in ("feed", "autopilot"):
+            path = self.fixture.operation_approval(
+                "WP-012", repository=repository
+            )
+            approval = json.loads(path.read_text(encoding="utf-8"))
+            approval["operation_binding"]["scope_reference"] = (
+                absolute_scope
+            )
+            path.write_text(json.dumps(approval), encoding="utf-8")
+        records = self.fixture.records()
+        states = {
+            ident: checker.NodeState("passed", [])
+            for ident in checker.catalog_nodes(self.fixture.config)
+        }
+        states["WP-012"] = checker.NodeState(
+            "not_started", ["ready for scoped approval"]
+        )
+        self.assertNotIn(
+            "WP-012",
+            checker.ready_packages(
+                self.fixture.config,
+                records,
+                states,
+                NOW,
+                self.fixture.verified_approval_ids(records),
+            ),
+        )
+        self.assertFalse(checker.valid_scope_reference(absolute_scope))
+
     def test_fixture_or_old_plan_cannot_pass_live_gate(self) -> None:
         self.fixture.pass_g0_and_wp012()
         self.fixture.evidence("WP-001", plan_version="1.3")
