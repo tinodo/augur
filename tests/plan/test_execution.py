@@ -1157,6 +1157,38 @@ class CheckExecutionTests(unittest.TestCase):
         )
         self.assertEqual(checker.checkout_changes(checkout), [])
 
+    @unittest.skipUnless(os.name == "nt", "Windows ignore policy regression")
+    def test_checkout_untracked_scan_uses_effective_ignorecase(self) -> None:
+        checkout = self.fixture.paths["autopilot"]
+        git(checkout, "config", "core.ignorecase", "true")
+        ignore = checkout / ".gitignore"
+        ignore.write_text("bin/\n", encoding="utf-8")
+        git(checkout, "add", "--", ".gitignore")
+        git(checkout, "commit", "-m", "ignore bin")
+        target = checkout / "BIN" / "probe.txt"
+        target.parent.mkdir()
+        target.write_text("untracked\n", encoding="utf-8")
+        environment = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.ignorecase",
+            "GIT_CONFIG_VALUE_0": "false",
+        }
+        with patch.dict(os.environ, environment, clear=False):
+            ordinary = git(
+                checkout,
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                binary=True,
+            )
+            self.assertIsInstance(ordinary, bytes)
+            self.assertIn(b"BIN/probe.txt", ordinary)
+            self.assertIn(
+                b"BIN/probe.txt",
+                checker.checkout_changes(checkout),
+            )
+
     def test_checkout_rejects_ignored_untracked_gitattributes(self) -> None:
         checkout = self.fixture.paths["autopilot"]
         selected = self.fixture.selected_paths[

@@ -977,9 +977,11 @@ def _checkout_changes_materialized(
             )
         index_entries[path] = mode, object_id
     validate_index_path_namespace(checkout, index_entries)
+    materialization_config = ordinary_materialization_config(checkout)
     ignored_attribute_paths: set[bytes] = set()
     ignored = run_git_bytes(
         checkout,
+        *materialization_config,
         "ls-files",
         "--others",
         "--ignored",
@@ -1050,7 +1052,6 @@ def _checkout_changes_materialized(
             "GIT_INDEX_FILE": str(pinned_index),
             "GIT_OBJECT_DIRECTORY": str(object_path),
         }
-        materialization_config = ordinary_materialization_config(checkout)
         attribute_output = run_git_bytes(
             snapshot,
             *materialization_config,
@@ -1180,6 +1181,7 @@ def _checkout_changes_materialized(
             None,
             run_git_bytes(
                 checkout,
+                *materialization_config,
                 "ls-files",
                 "--others",
                 "--exclude-standard",
@@ -1567,6 +1569,7 @@ def verify_checkouts(
         remotes = nul_delimited_lines(
             run_git_bytes(
                 checkout,
+                *materialization_config,
                 "config",
                 "-z",
                 "--get-all",
