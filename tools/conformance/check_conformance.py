@@ -409,7 +409,7 @@ def url_has_forbidden_credential(value: str) -> bool:
         )
     ):
         return True
-    for token in re.split(r"[&;]", value):
+    for token in re.split(r"[&;?#]", value):
         key = token.partition("=")[0].strip().casefold()
         if key in {
             "sig",
@@ -419,6 +419,7 @@ def url_has_forbidden_credential(value: str) -> bool:
             "sastoken",
             "token",
             "accountkey",
+            "sharedaccesskey",
             "sharedaccesssignature",
             "client" + "secret",
         }:
@@ -479,6 +480,50 @@ def valid_connection_target(value: Any) -> bool:
     ):
         return False
     return port is None or 1 <= port <= 65535
+
+
+def valid_entra_identifier(value: Any) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    if UUID_PATTERN.fullmatch(value):
+        return True
+    if value.casefold().startswith("api://"):
+        try:
+            parsed = urlsplit(value)
+        except ValueError:
+            return False
+        return (
+            parsed.scheme.casefold() == "api"
+            and parsed.netloc != ""
+            and not parsed.query
+            and not parsed.fragment
+        )
+    return valid_connection_target(value)
+
+
+def arm_id_matches_resource(
+    reference: str, resource_type: str, resource_name: str
+) -> bool:
+    segments = arm_provider_segments(reference)
+    if segments is None:
+        return False
+    type_parts = resource_type.casefold().split("/")
+    if len(type_parts) < 2 or len(segments) < 3:
+        return False
+    if segments[0] != type_parts[0]:
+        return False
+    for index, provider_type in enumerate(type_parts[1:]):
+        segment_index = 1 + index * 2
+        if (
+            segment_index >= len(segments)
+            or segments[segment_index] != provider_type
+        ):
+            return False
+    expected_length = 1 + 2 * len(type_parts[1:])
+    return (
+        len(segments) == expected_length
+        and segments[-1] == resource_name.casefold()
+    )
 
 
 def resource_public_exposure(resource: dict[str, Any]) -> bool:
@@ -636,6 +681,7 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
         "requires_delivery_identity",
         "delivery_identity_types",
         "delivery_endpoint_types",
+        "deployment_blob_endpoint_suffixes",
     }
     for resource_type, item in resources.items():
         rule = require_dict(item, f"policy.resources.{resource_type}")
@@ -701,6 +747,12 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
             allowed_string_list(
                 rule["delivery_endpoint_types"],
                 f"policy.resources.{resource_type}.delivery_endpoint_types",
+            )
+        if "deployment_blob_endpoint_suffixes" in rule:
+            allowed_string_list(
+                rule["deployment_blob_endpoint_suffixes"],
+                f"policy.resources.{resource_type}."
+                "deployment_blob_endpoint_suffixes",
             )
         if (
             ("required_parent_type" in rule)
@@ -1211,11 +1263,7 @@ def check_event_delivery_identity(
         if (
             isinstance(app_binding, str)
             and app_binding
-            and not (
-                UUID_PATTERN.fullmatch(app_binding)
-                or app_binding.casefold().startswith("api://")
-                or valid_connection_target(app_binding)
-            )
+            and not valid_entra_identifier(app_binding)
         ):
             findings.append(
                 Finding(
@@ -1551,6 +1599,20 @@ def check_resources(
                     "telemetry_authentication",
                     f"{path}.application_insights_ref",
                     "application_insights_ref is only valid on Function apps",
+                )
+            )
+        if (
+            "application_insights_ref" in raw
+            and (
+                not isinstance(raw["application_insights_ref"], str)
+                or not raw["application_insights_ref"].strip()
+            )
+        ):
+            findings.append(
+                Finding(
+                    "telemetry_authentication",
+                    f"{path}.application_insights_ref",
+                    "application_insights_ref must be a non-empty string",
                 )
             )
         if "parent_ref" in raw and (
@@ -2171,11 +2233,22 @@ def check_resources(
                     parsed_storage = urlsplit(
                         deployment_storage["value"]
                     )
+                    hostname = (
+                        parsed_storage.hostname.casefold()
+                        if parsed_storage.hostname is not None
+                        else ""
+                    )
+                    allowed_hosts = {
+                        f"{account_name.casefold()}.{suffix.casefold()}"
+                        for suffix in rule[
+                            "deployment_blob_endpoint_suffixes"
+                        ]
+                    }
                     if (
-                        parsed_storage.hostname is None
-                        or parsed_storage.hostname.casefold()
-                        .split(".", 1)[0]
-                        != account_name.casefold()
+                        hostname not in allowed_hosts
+                        or not parsed_storage.path.strip("/").split("/", 1)[
+                            0
+                        ]
                     ):
                         findings.append(
                             Finding(
@@ -2227,18 +2300,22 @@ def check_resources(
                                 "user-assigned identity",
                             )
                         )
-                elif (
-                    deployment_auth.get("type")
-                    != "SystemAssignedIdentity"
-                ):
-                    findings.append(
-                        Finding(
-                            "deployment_storage",
-                            f"{path}.properties.functionAppConfig.deployment."
-                            "storage.authentication",
-                            "deployment storage must use system-assigned identity",
+                else:
+                    if (
+                        deployment_auth.get("type")
+                        != "SystemAssignedIdentity"
+                        or "userAssignedIdentityResourceId"
+                        in deployment_auth
+                    ):
+                        findings.append(
+                            Finding(
+                                "deployment_storage",
+                                f"{path}.properties.functionAppConfig.deployment."
+                                "storage.authentication",
+                                "deployment storage must use "
+                                "system-assigned identity only",
+                            )
                         )
-                    )
             telemetry_auth = normalized_settings.get(
                 "applicationinsights_authentication_string", ""
             )
@@ -2250,19 +2327,23 @@ def check_resources(
                 == "aad"
                 and resource_principal is not None
             ):
+                auth_keys = set(auth_fields)
                 if (
                     resource_principal["kind"]
                     == "system_assigned_managed_identity"
                 ):
                     telemetry_auth_valid = (
-                        "clientid" not in auth_fields
+                        auth_keys <= {"authorization"}
                     )
                 elif (
                     resource_principal["kind"]
                     == "user_assigned_managed_identity"
                 ):
                     telemetry_auth_valid = (
-                        auth_fields.get("clientid", "").casefold()
+                        auth_keys <= {"authorization", "clientid"}
+                        and auth_fields.get(
+                            "clientid", ""
+                        ).casefold()
                         == str(
                             resource_principal.get("client_id", "")
                         ).casefold()
@@ -2381,8 +2462,19 @@ def check_resources(
                         locator_fields = parse_semicolon_settings(
                             locator_value
                         )
+                        locator_keys = (
+                            set(locator_fields)
+                            if isinstance(locator_fields, dict)
+                            else set()
+                        )
                         aad_connection_locator = (
                             isinstance(locator_fields, dict)
+                            and locator_keys
+                            <= {
+                                "instrumentationkey",
+                                "ingestionendpoint",
+                                "liveendpoint",
+                            }
                             and locator_fields.get("instrumentationkey")
                             == component_key
                         )

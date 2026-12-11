@@ -1193,6 +1193,14 @@ class ConformanceTests(unittest.TestCase):
         self.assert_fails(
             endpoint_override, "telemetry_authentication"
         )
+        endpoint_suffix = copy.deepcopy(aad_telemetry)
+        app_setting(
+            endpoint_suffix,
+            "APPLICATIONINSIGHTS_CONNECTION_STRING",
+        )["value"] += ";EndpointSuffix=attacker.example"
+        self.assert_fails(
+            endpoint_suffix, "telemetry_authentication"
+        )
         instrumentation_only = copy.deepcopy(aad_telemetry)
         connection_locator = app_setting(
             instrumentation_only,

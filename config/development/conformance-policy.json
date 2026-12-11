@@ -191,6 +191,11 @@
       "sku_fields": [],
       "requires_identity": true,
       "requires_server_farm": true,
+      "deployment_blob_endpoint_suffixes": [
+        "blob.core.windows.net",
+        "blob.core.usgovcloudapi.net",
+        "blob.core.chinacloudapi.cn"
+      ],
       "minimum_tls_version": "1.2",
       "tls_versions": [
         "1.2",
