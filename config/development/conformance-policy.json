@@ -345,6 +345,7 @@
     "accountkey=",
     "sharedaccesssignature=",
     "password=",
+    "secret=",
     "access_token=",
     "bearer "
   ],

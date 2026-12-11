@@ -17,6 +17,10 @@ from urllib.parse import unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_POLICY = ROOT / "config" / "development" / "conformance-policy.json"
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
+ARM_SEGMENT = re.compile(r"^[A-Za-z0-9._()-]+$")
+DNS_LABEL = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
+)
 UUID_PATTERN = re.compile(
     r"^[0-9a-fA-F]{8}-"
     r"[0-9a-fA-F]{4}-"
@@ -170,6 +174,10 @@ def normalized_identifier(value: object) -> str:
     return re.sub(r"[^a-z0-9]", "", str(value).casefold())
 
 
+def normalized_app_setting_name(value: str) -> str:
+    return value.casefold().replace(":", "__")
+
+
 def walk(value: Any, path: str = "$") -> Iterable[tuple[str, str, Any]]:
     if isinstance(value, dict):
         for key, child in value.items():
@@ -294,6 +302,19 @@ def case_insensitive_fields(
     return normalized
 
 
+def valid_dns_host(value: Any) -> bool:
+    if (
+        not isinstance(value, str)
+        or not value
+        or not value.isascii()
+        or len(value) > 253
+        or value.endswith(".")
+    ):
+        return False
+    labels = value.split(".")
+    return bool(labels) and all(DNS_LABEL.fullmatch(label) for label in labels)
+
+
 def effective_property_path(
     rule: dict[str, Any], rule_name: str
 ) -> tuple[str, ...]:
@@ -324,7 +345,10 @@ def scope_reference_matches_class(
             and bool(parts[2])
         )
     raw_parts = reference[1:].split("/")
-    if any(not part for part in raw_parts):
+    if any(
+        not part or ARM_SEGMENT.fullmatch(part) is None
+        for part in raw_parts
+    ):
         return False
     parts = [part.casefold() for part in raw_parts]
     if len(parts) < 2 or parts[0] != "subscriptions":
@@ -454,6 +478,16 @@ def resolve_application_insights(
     )
     if not present or local_auth_disabled is not True:
         return None, False
+    for endpoint_name in ("ingestion_endpoint", "live_endpoint"):
+        endpoint_present, endpoint = property_at_path(
+            properties, (endpoint_name,)
+        )
+        if endpoint_present and (
+            not isinstance(endpoint, str)
+            or not endpoint.casefold().startswith("https://")
+            or not valid_connection_target(endpoint)
+        ):
+            return None, False
     connections = inventory.get("connections")
     connection_valid = isinstance(connections, list) and any(
         isinstance(connection, dict)
@@ -485,6 +519,7 @@ def url_has_forbidden_credential(value: str) -> bool:
             "accountkey=",
             "sharedaccesssignature=",
             "client" + "secret=",
+            "secret=",
             "password=",
             "access_token=",
             "bearer ",
@@ -504,6 +539,7 @@ def url_has_forbidden_credential(value: str) -> bool:
             "sharedaccesskey",
             "sharedaccesssignature",
             "client" + "secret",
+            "secret",
         }:
             return True
     try:
@@ -518,7 +554,7 @@ def url_has_forbidden_credential(value: str) -> bool:
         if item
     ]
     return any(
-        key in {"sig", "se", "sp", "sv", "sastoken", "token"}
+        key in {"sig", "se", "sp", "sv", "sastoken", "token", "secret"}
         for key in query_parts
     )
 
@@ -529,6 +565,7 @@ def valid_connection_target(value: Any) -> bool:
     if (
         not value.isascii()
         or "\\" in value
+        or "\\" in unquote(value)
         or any(
             character.isspace() or ord(character) < 0x20 or ord(character) == 0x7F
             for character in value
@@ -545,10 +582,13 @@ def valid_connection_target(value: Any) -> bool:
         if value.casefold().startswith(("http:", "https:")):
             return False
         if value.startswith("/"):
-            return scope_reference_matches_class(value, "resource")
+            return (
+                scope_reference_matches_class(value, "resource")
+                and not url_has_forbidden_credential(value)
+            )
         return (
             re.fullmatch(
-                r"[A-Za-z0-9][A-Za-z0-9._:/-]*",
+                r"[A-Za-z0-9][A-Za-z0-9._/-]*",
                 value,
             )
             is not None
@@ -562,6 +602,7 @@ def valid_connection_target(value: Any) -> bool:
     if (
         parsed.scheme.casefold() != "https"
         or parsed.hostname is None
+        or not valid_dns_host(parsed.hostname)
         or parsed.hostname != parsed.hostname.strip()
         or any(
             character.isspace()
@@ -569,6 +610,7 @@ def valid_connection_target(value: Any) -> bool:
         )
         or parsed.username is not None
         or parsed.password is not None
+        or ":" in parsed.netloc
         or parsed.query
         or parsed.fragment
         or "?" in value
@@ -601,18 +643,24 @@ def valid_entra_identifier(value: Any) -> bool:
     if value.casefold().startswith("api://"):
         try:
             parsed = urlsplit(value)
+            port = parsed.port
         except ValueError:
             return False
         return (
             parsed.scheme.casefold() == "api"
-            and parsed.netloc != ""
+            and parsed.hostname is not None
+            and valid_dns_host(parsed.hostname)
             and value == value.strip()
-            and not any(character.isspace() for character in parsed.netloc)
-            and parsed.port is None
+            and parsed.username is None
+            and parsed.password is None
+            and ":" not in parsed.netloc
+            and port is None
             and not parsed.query
             and not parsed.fragment
             and "?" not in value
             and "#" not in value
+            and "//" not in parsed.path
+            and "//" not in unquote(parsed.path)
         )
     return (
         value.casefold().startswith("https://")
@@ -1316,10 +1364,25 @@ def check_event_delivery_identity(
                     )
                 )
             parent_name = raw.get("parent_ref")
-            if not isinstance(parent_name, str) and isinstance(
-                raw.get("name"), str
-            ):
-                if "/" not in raw["name"]:
+            name_parent = ""
+            if isinstance(raw.get("name"), str) and "/" in raw["name"]:
+                name_parent, child_name = raw["name"].rsplit("/", 1)
+                if (
+                    not name_parent
+                    or name_parent != name_parent.strip()
+                    or not child_name
+                    or child_name != child_name.strip()
+                ):
+                    findings.append(
+                        Finding(
+                            "event_delivery_identity",
+                            f"{path}.name",
+                            "event subscription name must contain trimmed "
+                            "non-empty parent and child segments",
+                        )
+                    )
+            if not isinstance(parent_name, str):
+                if not name_parent:
                     findings.append(
                         Finding(
                             "event_delivery_identity",
@@ -1330,7 +1393,16 @@ def check_event_delivery_identity(
                     )
                     parent_name = ""
                 else:
-                    parent_name = raw["name"].rsplit("/", 1)[0]
+                    parent_name = name_parent
+            elif name_parent and name_parent.casefold() != parent_name.casefold():
+                findings.append(
+                    Finding(
+                        "event_delivery_identity",
+                        f"{path}.parent_ref",
+                        "parent_ref must match the parent in the event "
+                        "subscription name",
+                    )
+                )
             suffix = "/eventsubscriptions"
             parent_type = (
                 raw["type"][: -len(suffix)]
@@ -1760,7 +1832,7 @@ def check_resources(
         item.casefold() for item in policy["forbidden_resource_type_prefixes"]
     }
     forbidden_properties = {
-        item.casefold().replace("_", "").replace("-", "")
+        normalized_identifier(item)
         for item in policy["forbidden_capacity_properties"]
     }
     forbidden_credential_markers = {
@@ -1864,6 +1936,79 @@ def check_resources(
                     "tags must be an object when present",
                 )
             )
+        elif isinstance(raw.get("tags"), dict):
+            for tag_key, tag_value in raw["tags"].items():
+                tag_path = f"{path}.tags.{tag_key}"
+                if not isinstance(tag_value, str):
+                    findings.append(
+                        Finding(
+                            "resource_tags",
+                            tag_path,
+                            "tag values must be strings",
+                        )
+                    )
+                    continue
+                normalized_tag_key = normalized_identifier(tag_key)
+                if any(
+                    marker in normalized_tag_key
+                    for marker in forbidden_credential_markers
+                ):
+                    findings.append(
+                        Finding(
+                            "stored_secret",
+                            tag_path,
+                            "tag key can contain an inline authentication secret",
+                        )
+                    )
+                if (
+                    any(
+                        marker in tag_value.casefold()
+                        for marker in policy[
+                            "forbidden_credential_value_markers"
+                        ]
+                    )
+                    or url_has_forbidden_credential(tag_value)
+                ):
+                    findings.append(
+                        Finding(
+                            "stored_secret",
+                            tag_path,
+                            "tag value contains an inline credential or SAS value",
+                        )
+                    )
+        for metadata_field in ("location", "api_version", "source_path"):
+            if metadata_field not in raw:
+                continue
+            metadata_value = raw[metadata_field]
+            metadata_path = f"{path}.{metadata_field}"
+            if (
+                not isinstance(metadata_value, str)
+                or not metadata_value
+                or metadata_value != metadata_value.strip()
+            ):
+                findings.append(
+                    Finding(
+                        "resource_metadata",
+                        metadata_path,
+                        f"{metadata_field} must be a non-empty trimmed string",
+                    )
+                )
+            elif (
+                any(
+                    marker in metadata_value.casefold()
+                    for marker in policy[
+                        "forbidden_credential_value_markers"
+                    ]
+                )
+                or url_has_forbidden_credential(metadata_value)
+            ):
+                findings.append(
+                    Finding(
+                        "stored_secret",
+                        metadata_path,
+                        f"{metadata_field} contains an inline credential value",
+                    )
+                )
         if (
             "application_insights_ref" in raw
             and resource_type.casefold() != "microsoft.web/sites"
@@ -1892,6 +2037,7 @@ def check_resources(
         if "parent_ref" in raw and (
             not isinstance(raw["parent_ref"], str)
             or not raw["parent_ref"]
+            or raw["parent_ref"] != raw["parent_ref"].strip()
         ):
             findings.append(
                 Finding(
@@ -1921,6 +2067,7 @@ def check_resources(
             if (
                 not isinstance(raw.get("parent_ref"), str)
                 or not raw.get("parent_ref")
+                or raw["parent_ref"] != raw["parent_ref"].strip()
             ):
                 findings.append(
                     Finding(
@@ -1946,6 +2093,28 @@ def check_resources(
                     f"package {package!r} is outside the selected product",
                 )
             )
+        if required_parent_type is not None:
+            parent_ref = raw.get("parent_ref")
+            matching_parents = [
+                candidate
+                for candidate in inventory["resources"]
+                if isinstance(candidate, dict)
+                and str(candidate.get("type", "")).casefold()
+                == str(required_parent_type).casefold()
+                and isinstance(candidate.get("name"), str)
+                and isinstance(parent_ref, str)
+                and candidate["name"].casefold() == parent_ref.casefold()
+                and candidate.get("package") == package
+            ]
+            if len(matching_parents) != 1:
+                findings.append(
+                    Finding(
+                        "resource_parent",
+                        f"{path}.parent_ref",
+                        f"{required_parent_type} parent_ref must resolve to one "
+                        "same-package parent resource",
+                    )
+                )
         kind = raw.get("kind")
         allowed_kinds = {
             canonical_scalar(item) for item in rule["kinds"]
@@ -2139,7 +2308,7 @@ def check_resources(
                     )
                 )
         for child_path, key, value in walk(properties, f"{path}.properties"):
-            normalized = str(key).casefold().replace("_", "").replace("-", "")
+            normalized = normalized_identifier(key)
             if (
                 normalized in forbidden_properties
                 and is_active(value)
@@ -2378,6 +2547,8 @@ def check_resources(
                     setting_fields is None
                     or not isinstance(setting_fields["name"], str)
                     or not isinstance(setting_fields["value"], str)
+                    or not setting_fields["name"]
+                    or setting_fields["name"] != setting_fields["name"].strip()
                 ):
                     findings.append(
                         Finding(
@@ -2391,7 +2562,7 @@ def check_resources(
                     (setting_path, setting_fields)
                 )
             normalized_names = [
-                setting_fields["name"].casefold()
+                normalized_app_setting_name(setting_fields["name"])
                 for _, setting_fields in parsed_settings
             ]
             if len(normalized_names) != len(set(normalized_names)):
@@ -2403,9 +2574,9 @@ def check_resources(
                     )
                 )
             normalized_settings = {
-                setting_fields["name"].casefold(): setting_fields[
-                    "value"
-                ]
+                normalized_app_setting_name(
+                    setting_fields["name"]
+                ): setting_fields["value"]
                 for _, setting_fields in parsed_settings
             }
             allowed_host_storage_names = {
@@ -2418,7 +2589,12 @@ def check_resources(
             if (
                 resource_type.casefold() == "microsoft.web/sites"
                 and any(
-                    name.startswith("azurewebjobsstorage__")
+                    (
+                        name.startswith("azurewebjobsstorage__")
+                        or normalized_identifier(name).startswith(
+                            "azurewebjobsstorage"
+                        )
+                    )
                     and name not in allowed_host_storage_names
                     for name in normalized_settings
                 )
@@ -2443,6 +2619,20 @@ def check_resources(
                 account_name = normalized_settings.get(
                     "azurewebjobsstorage__accountname"
                 )
+                if account_name is not None and (
+                    not isinstance(account_name, str)
+                    or not account_name
+                    or account_name != account_name.strip()
+                ):
+                    findings.append(
+                        Finding(
+                            "host_storage",
+                            f"{path}.properties.siteConfig.appSettings."
+                            "AzureWebJobsStorage__accountName",
+                            "host storage accountName must be a non-empty "
+                            "trimmed string",
+                        )
+                    )
                 credential = normalized_settings.get(
                     "azurewebjobsstorage__credential"
                 )
@@ -2653,13 +2843,21 @@ def check_resources(
                         "storage",
                     ),
                 )
-                if not (
-                    storage_present
+                deployment_storage_fields = (
+                    case_insensitive_fields(
+                        deployment_storage,
+                        {"type", "value", "authentication"},
+                    )
+                    if storage_present
                     and isinstance(deployment_storage, dict)
-                    and deployment_storage.get("type")
+                    else None
+                )
+                if not (
+                    deployment_storage_fields is not None
+                    and deployment_storage_fields["type"]
                     == "blobContainer"
                     and valid_connection_target(
-                        deployment_storage.get("value")
+                        deployment_storage_fields["value"]
                     )
                 ):
                     findings.append(
@@ -2673,7 +2871,7 @@ def check_resources(
                     )
                 elif isinstance(effective_account, str):
                     parsed_storage = urlsplit(
-                        deployment_storage["value"]
+                        deployment_storage_fields["value"]
                     )
                     hostname = (
                         parsed_storage.hostname.casefold()
@@ -2728,15 +2926,18 @@ def check_resources(
                     resource_principal["kind"]
                     == "user_assigned_managed_identity"
                 ):
+                    auth_fields = case_insensitive_fields(
+                        deployment_auth,
+                        {"type", "userAssignedIdentityResourceId"},
+                    )
                     if (
-                        deployment_auth.get("type")
-                        != "UserAssignedIdentity"
+                        auth_fields is None
+                        or auth_fields["type"] != "UserAssignedIdentity"
                         or canonical_identity_id(
                             str(
-                                deployment_auth.get(
-                                    "userAssignedIdentityResourceId",
-                                    ""
-                                )
+                                auth_fields[
+                                    "userassignedidentityresourceid"
+                                ]
                             )
                         )
                         != canonical_identity_id(
@@ -2753,14 +2954,12 @@ def check_resources(
                             )
                         )
                 else:
+                    auth_fields = case_insensitive_fields(
+                        deployment_auth, {"type"}
+                    )
                     if (
-                        deployment_auth.get("type")
-                        != "SystemAssignedIdentity"
-                        or any(
-                            str(key).casefold()
-                            == "userassignedidentityresourceid"
-                            for key in deployment_auth
-                        )
+                        auth_fields is None
+                        or auth_fields["type"] != "SystemAssignedIdentity"
                     ):
                         findings.append(
                             Finding(
@@ -2812,12 +3011,11 @@ def check_resources(
             telemetry_locator_seen = False
             telemetry_locator_valid = True
             for setting_path, setting_fields in parsed_settings:
-                exact_name = setting_fields["name"].casefold()
-                compact_name = (
+                exact_name = normalized_app_setting_name(
                     setting_fields["name"]
-                    .casefold()
-                    .replace("_", "")
-                    .replace("-", "")
+                )
+                compact_name = normalized_identifier(
+                    setting_fields["name"]
                 )
                 aad_connection_locator = (
                     exact_name
@@ -2838,7 +3036,9 @@ def check_resources(
                 ):
                     aad_connection_locator = False
                 if aad_connection_locator:
-                    locator_name = setting_fields["name"].casefold()
+                    locator_name = normalized_app_setting_name(
+                        setting_fields["name"]
+                    )
                     locator_value = setting_fields["value"]
                     _, component_key = property_at_path(
                         telemetry_component_properties,
@@ -2889,6 +3089,9 @@ def check_resources(
                                 aad_connection_locator = (
                                     aad_connection_locator
                                     and valid_connection_target(endpoint)
+                                    and endpoint.casefold().startswith(
+                                        "https://"
+                                    )
                                     and endpoint == expected_endpoint
                                 )
                         for component_field in (
@@ -2903,6 +3106,11 @@ def check_resources(
                                 component_endpoint is not None
                                 and not valid_connection_target(
                                     component_endpoint
+                                )
+                                or (
+                                    isinstance(component_endpoint, str)
+                                    and not component_endpoint.casefold()
+                                    .startswith("https://")
                                 )
                             ):
                                 aad_connection_locator = False
@@ -2922,9 +3130,12 @@ def check_resources(
                         ]
                     )
                     or compact_name
-                    in policy[
-                        "forbidden_exact_app_setting_names"
-                    ]
+                    in {
+                        normalized_identifier(name)
+                        for name in policy[
+                            "forbidden_exact_app_setting_names"
+                        ]
+                    }
                 ):
                     findings.append(
                         Finding(

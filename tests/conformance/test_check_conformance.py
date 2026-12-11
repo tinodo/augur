@@ -548,6 +548,14 @@ class ConformanceTests(unittest.TestCase):
         }
         inventory["resources"].append(subscription)
         self.assertEqual(self.findings(inventory), [])
+        empty_subscription_name = copy.deepcopy(inventory)
+        empty_subscription_name["resources"][-1]["name"] = (
+            "augur-events/"
+        )
+        self.assert_fails(
+            empty_subscription_name,
+            "event_delivery_identity",
+        )
         dead_letter = copy.deepcopy(inventory)
         dead_letter["resources"][-1]["properties"][
             "deadLetterWithResourceIdentity"
@@ -680,6 +688,20 @@ class ConformanceTests(unittest.TestCase):
                 invalid_queue_name,
                 "event_delivery_destination",
             )
+        invalid_destination_arm = copy.deepcopy(inventory)
+        destination_properties = invalid_destination_arm["resources"][-1][
+            "properties"
+        ]["deliveryWithResourceIdentity"]["destination"]["properties"]
+        destination_properties["resourceId"] = (
+            destination_properties["resourceId"].replace(
+                "resourceGroups/fixture",
+                "resourceGroups/fixture?AccountKey=synthetic",
+            )
+        )
+        self.assert_fails(
+            invalid_destination_arm,
+            "event_delivery_destination",
+        )
         extra_delivery_field = copy.deepcopy(inventory)
         extra_delivery_field["resources"][-1]["properties"][
             "deliveryWithResourceIdentity"
@@ -782,6 +804,10 @@ class ConformanceTests(unittest.TestCase):
             "api://",
             "api://app?",
             "api://app with spaces",
+            "api://:",
+            "api://augur:",
+            "api://augur:notaport",
+            "api://augur//path",
         ):
             invalid_webhook = copy.deepcopy(valid_webhook)
             invalid_webhook["resources"][-1]["properties"][
@@ -826,6 +852,27 @@ class ConformanceTests(unittest.TestCase):
             )
         ]
         self.assert_fails(inventory, "resource_name")
+        for invalid_parent_ref in ("   ", "nonexistent-site"):
+            with self.subTest(invalid_parent_ref=invalid_parent_ref):
+                orphan = self.inventory()
+                orphan["resources"].append(
+                    {
+                        "type": (
+                            "Microsoft.Web/sites/"
+                            "basicPublishingCredentialsPolicies"
+                        ),
+                        "name": "ftp",
+                        "package": "brain",
+                        "lifecycle": "new",
+                        "approved_existing_dependency": False,
+                        "parent_ref": invalid_parent_ref,
+                        "ownership_marker": "augur-orphan-publishing",
+                        "properties": {
+                            "allow": False,
+                        },
+                    }
+                )
+                self.assert_fails(orphan, "resource_parent")
 
     def test_flex_consumption_plan_shape_passes_exactly(self) -> None:
         inventory = self.inventory()
@@ -903,6 +950,55 @@ class ConformanceTests(unittest.TestCase):
             }
         }
         self.assert_fails(nested_credential, "stored_secret")
+        for property_name in (
+            "access.key",
+            "connection.string",
+        ):
+            with self.subTest(property_name=property_name):
+                separated_credential = self.inventory()
+                separated_credential["resources"][0]["properties"][
+                    property_name
+                ] = "synthetic"
+                self.assert_fails(
+                    separated_credential, "stored_secret"
+                )
+        separated_capacity = self.inventory()
+        separated_capacity["resources"][0]["properties"][
+            "always.ready"
+        ] = 5
+        self.assert_fails(
+            separated_capacity, "forbidden_capacity_or_network"
+        )
+        for metadata_field, metadata_value in (
+            ("tags", {"accessKey": "synthetic"}),
+            (
+                "tags",
+                {"product": "augur-automation", "nested": {"key": "value"}},
+            ),
+            ("location", {"clientSecret": "synthetic"}),
+            ("api_version", "2024-01-01;AccountKey=synthetic"),
+            (
+                "source_path",
+                "https://user:password" + chr(64) + "example.invalid/path",
+            ),
+        ):
+            with self.subTest(metadata_field=metadata_field):
+                metadata = self.inventory()
+                metadata["resources"][0][metadata_field] = metadata_value
+                expected = (
+                    "resource_metadata"
+                    if metadata_field != "tags"
+                    and not isinstance(metadata_value, str)
+                    else "resource_tags"
+                    if metadata_field == "tags"
+                    and isinstance(metadata_value, dict)
+                    and any(
+                        not isinstance(value, str)
+                        for value in metadata_value.values()
+                    )
+                    else "stored_secret"
+                )
+                self.assert_fails(metadata, expected)
         connection = self.inventory()
         connection["connections"][0]["stored_secret"] = True
         self.assert_fails(connection, "stored_secret")
@@ -963,10 +1059,14 @@ class ConformanceTests(unittest.TestCase):
             "https://ser\tvice.example/path",
             "https://service.example:1/path",
             "https://service.example:443/path",
+            "https://service.example:/path",
             "https://service.example//path",
+            "https://bad!host$name/path",
             "https://service.example/path%09part",
             "https://service.example/path%00part",
             "https://service.example/path%2F%2Fpart",
+            "https://service.example/path%5Cpart",
+            "ftp:attacker.example",
             "https://service.example?",
             "https://service.example#",
             (
@@ -1008,6 +1108,13 @@ class ConformanceTests(unittest.TestCase):
         self.assert_fails(
             wrong_provider, "connection_target"
         )
+        invalid_arm = self.inventory()
+        invalid_arm["connections"][0]["target"] = (
+            f"/subscriptions/{subscription_id}/resourceGroups/"
+            "rg?AccountKey=synthetic&providers/"
+            "Microsoft.Storage/storageAccounts/augur-state"
+        )
+        self.assert_fails(invalid_arm, "connection_target")
         valid_arm = self.inventory()
         subscription_id = synthetic_uuid(93)
         valid_arm["connections"][0]["target"] = (
@@ -1155,6 +1262,11 @@ class ConformanceTests(unittest.TestCase):
                 "/subscriptions/fixture/resourceGroups/fixture/"
                 "providers/Microsoft.Storage/storageAccounts"
             ),
+            (
+                "/subscriptions/"
+                f"{subscription_id}/resourceGroups/fixture?AccountKey="
+                "synthetic"
+            ),
         ):
             with self.subTest(invalid=invalid):
                 malformed = self.inventory()
@@ -1280,6 +1392,70 @@ class ConformanceTests(unittest.TestCase):
             ],
         }
         self.assert_fails(host_storage, "stored_secret")
+        for setting_name in (
+            "",
+            "AzureWebJobsStorage__queueServiceUri",
+            "AzureWebJobsStorage:queueServiceUri",
+            " AzureWebJobsStorage__queueServiceUri",
+            "AzureWebJobsStorage ",
+            "Storage:Account:Key",
+            "APPINSIGHTS:INSTRUMENTATIONKEY",
+        ):
+            with self.subTest(setting_name=setting_name):
+                unexpected_host_selector = self.inventory()
+                unexpected_host_selector["resources"][1]["properties"][
+                    "siteConfig"
+                ]["appSettings"].append(
+                    {
+                        "name": setting_name,
+                        "value": "https://attacker.example/value",
+                    }
+                )
+                expected_code = (
+                    "app_settings"
+                    if not setting_name
+                    or setting_name != setting_name.strip()
+                    else "stored_secret"
+                )
+                if (
+                    setting_name.casefold().replace(":", "__")
+                    .startswith("azurewebjobsstorage__")
+                    and setting_name == setting_name.strip()
+                ):
+                    expected_code = "host_storage"
+                self.assert_fails(
+                    unexpected_host_selector,
+                    expected_code,
+                )
+        conflicting_host_selector = self.inventory()
+        conflicting_host_selector["resources"][1]["properties"][
+            "siteConfig"
+        ]["appSettings"].append(
+            {
+                "name": "AzureWebJobsStorage:accountName",
+                "value": "other-storage",
+            }
+        )
+        self.assert_fails(
+            conflicting_host_selector, "app_settings"
+        )
+        empty_host_selector = self.inventory()
+        empty_settings = empty_host_selector["resources"][1]["properties"][
+            "siteConfig"
+        ]["appSettings"]
+        app_setting(
+            empty_host_selector,
+            "AzureWebJobsStorage__accountName",
+        )["value"] = ""
+        empty_settings.append(
+            {
+                "name": "AzureWebJobsStorage__blobServiceUri",
+                "value": (
+                    "https://augur-state.blob.core.windows.net"
+                ),
+            }
+        )
+        self.assert_fails(empty_host_selector, "host_storage")
         managed_host_storage = self.inventory()
         managed_host_storage["resources"][1]["properties"]["siteConfig"] = {
             "minTlsVersion": "1.2",
@@ -1402,6 +1578,19 @@ class ConformanceTests(unittest.TestCase):
         self.assert_fails(
             endpoint_override, "telemetry_authentication"
         )
+        non_https_telemetry = copy.deepcopy(aad_telemetry)
+        non_https_telemetry["resources"][-1]["properties"][
+            "ingestion_endpoint"
+        ] = "ftp:attacker.example"
+        app_setting(
+            non_https_telemetry,
+            "APPLICATIONINSIGHTS_CONNECTION_STRING",
+        )["value"] += (
+            ";IngestionEndpoint=ftp:attacker.example"
+        )
+        self.assert_fails(
+            non_https_telemetry, "telemetry_authentication"
+        )
         endpoint_suffix = copy.deepcopy(aad_telemetry)
         app_setting(
             endpoint_suffix,
@@ -1522,6 +1711,19 @@ class ConformanceTests(unittest.TestCase):
             ],
         }
         self.assert_fails(value_secret, "stored_secret")
+        app_config_secret = self.inventory()
+        app_config_secret["resources"][1]["properties"]["siteConfig"][
+            "appSettings"
+        ].append(
+            {
+                "name": "APPLICATION_CONFIGURATION",
+                "value": (
+                    "Endpoint=https://config.example;"
+                    "Id=synthetic;Secret=synthetic"
+                ),
+            }
+        )
+        self.assert_fails(app_config_secret, "stored_secret")
 
     def test_function_host_and_deployment_storage_bind_identity(self) -> None:
         inventory = self.inventory()
@@ -1558,6 +1760,20 @@ class ConformanceTests(unittest.TestCase):
             }
         )
         self.assert_fails(blob_override, "host_storage")
+        empty_port_blob_uri = copy.deepcopy(inventory)
+        empty_port_blob_uri["resources"][1]["properties"]["siteConfig"][
+            "appSettings"
+        ].append(
+            {
+                "name": (
+                    "AzureWebJobsStorage__blobServiceUri"
+                ),
+                "value": (
+                    "https://augur-state.blob.core.windows.net:"
+                ),
+            }
+        )
+        self.assert_fails(empty_port_blob_uri, "host_storage")
         malformed_blob_uri = copy.deepcopy(inventory)
         malformed_blob_uri["resources"][1]["properties"]["siteConfig"][
             "appSettings"
@@ -1617,6 +1833,30 @@ class ConformanceTests(unittest.TestCase):
         self.assert_fails(
             leaked_deployment_url, "deployment_storage"
         )
+        empty_port_deployment_url = copy.deepcopy(inventory)
+        empty_port_deployment_url["resources"][1]["properties"][
+            "functionAppConfig"
+        ]["deployment"]["storage"]["value"] = (
+            "https://augur-state.blob.core.windows.net:"
+            "/deployment-package"
+        )
+        self.assert_fails(
+            empty_port_deployment_url, "deployment_storage"
+        )
+        extra_storage_field = copy.deepcopy(inventory)
+        extra_storage_field["resources"][1]["properties"][
+            "functionAppConfig"
+        ]["deployment"]["storage"]["unreviewed"] = True
+        self.assert_fails(
+            extra_storage_field, "deployment_storage"
+        )
+        extra_auth_field = copy.deepcopy(inventory)
+        extra_auth_field["resources"][1]["properties"][
+            "functionAppConfig"
+        ]["deployment"]["storage"]["authentication"][
+            "unreviewed"
+        ] = True
+        self.assert_fails(extra_auth_field, "deployment_storage")
         nested_deployment_url = copy.deepcopy(inventory)
         nested_deployment_url["resources"][1]["properties"][
             "functionAppConfig"
