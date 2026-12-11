@@ -1075,6 +1075,7 @@ class ConformanceTests(unittest.TestCase):
             "api://augur/sig=raw",
             "api://augur/app[0]",
             "api://augur/sv=2024",
+            "api://augur/shared_access_signature=raw",
         ):
             invalid_webhook = copy.deepcopy(valid_webhook)
             invalid_webhook["resources"][-1]["properties"][
@@ -1529,6 +1530,7 @@ class ConformanceTests(unittest.TestCase):
             "https://service.example/ApiKey=raw",
             "https://service.example/token=raw/sig=raw",
             "https://service.example/api_key=raw",
+            "https://service.example/shared_access_signature=raw",
             "https://service.example/sv=2024",
             "https://service.example/se=2026",
             "https://service.example/sp=rw",
@@ -1662,6 +1664,26 @@ class ConformanceTests(unittest.TestCase):
             "https://another.example",
         ]
         self.assertEqual(self.findings(inventory), [])
+        benign_short_tokens = self.inventory()
+        benign_short_tokens["resources"][0]["tags"]["region"] = "eu-se"
+        benign_short_tokens["resources"][0]["source_path"] = (
+            "infra/se/main.bicep"
+        )
+        benign_short_tokens["resources"][1]["properties"][
+            "siteConfig"
+        ]["appSettings"].append(
+            {
+                "name": "LOG_LEVEL_SV",
+                "value": "info",
+            }
+        )
+        benign_short_tokens["knowledge_records"][0]["signals"].append(
+            "sp_latency"
+        )
+        benign_short_tokens["connections"][0]["target"] = (
+            "https://service.example/v1/sp/status"
+        )
+        self.assertEqual(self.findings(benign_short_tokens), [])
 
     def test_new_unapproved_principal_and_broad_scope_fail(self) -> None:
         unapproved = self.inventory()
@@ -1894,6 +1916,17 @@ class ConformanceTests(unittest.TestCase):
         for invalid_resource_id in (
             (
                 f"/subscriptions/{subscription_id}/resourceGroups/rg/"
+                "providers/Microsoft.Storage/providers/"
+                "Microsoft.Authorization/locks/augur-lock"
+            ),
+            (
+                f"/subscriptions/{subscription_id}/resourceGroups/rg/"
+                "providers/Microsoft.Storage/storageAccounts/"
+                "augur-state/providers/Microsoft.Authorization/"
+                "providers/Microsoft.Insights/locks/diagnostic"
+            ),
+            (
+                f"/subscriptions/{subscription_id}/resourceGroups/rg/"
                 "providers/a.-/type/name"
             ),
             (
@@ -2105,6 +2138,30 @@ class ConformanceTests(unittest.TestCase):
         self.assert_fails(
             direct_instrumentation_key, "stored_secret"
         )
+        for shared_access_field in (
+            "storageSharedAccessSignature",
+            "shared_access_signature",
+        ):
+            with self.subTest(shared_access_field=shared_access_field):
+                shared_signature = self.inventory()
+                shared_signature["resources"][0]["properties"][
+                    shared_access_field
+                ] = "raw"
+                self.assert_fails(
+                    shared_signature, "stored_secret"
+                )
+        shared_signature_setting = self.inventory()
+        shared_signature_setting["resources"][1]["properties"][
+            "siteConfig"
+        ]["appSettings"].append(
+            {
+                "name": "Storage:SharedAccessSignature",
+                "value": "raw",
+            }
+        )
+        self.assert_fails(
+            shared_signature_setting, "stored_secret"
+        )
         conflicting_host_selector = self.inventory()
         conflicting_host_selector["resources"][1]["properties"][
             "siteConfig"
@@ -2218,6 +2275,14 @@ class ConformanceTests(unittest.TestCase):
             }
         )
         self.assertEqual(self.findings(aad_telemetry), [])
+        arm_telemetry_target = copy.deepcopy(aad_telemetry)
+        arm_telemetry_target["connections"][-1]["target"] = (
+            f"/subscriptions/{synthetic_uuid(106)}/resourceGroups/rg/"
+            "providers/Microsoft.Insights/components/augur-insights"
+        )
+        self.assertEqual(
+            self.findings(arm_telemetry_target), []
+        )
         bad_setting_name = copy.deepcopy(aad_telemetry)
         app_setting(
             bad_setting_name,
@@ -2247,6 +2312,16 @@ class ConformanceTests(unittest.TestCase):
         ] = "identity-telemetry-other"
         self.assert_fails(
             wrong_connection_identity,
+            "telemetry_authentication",
+        )
+        malformed_instrumentation_reference = copy.deepcopy(
+            aad_telemetry
+        )
+        malformed_instrumentation_reference["resources"][-1][
+            "properties"
+        ]["instrumentation_key_ref"] = {"nested": "value"}
+        self.assert_fails(
+            malformed_instrumentation_reference,
             "telemetry_authentication",
         )
         invalid_reference = copy.deepcopy(aad_telemetry)

@@ -391,23 +391,31 @@ def valid_arm_provider_chain(parts: list[str]) -> bool:
     ):
         return False
     index = 1
+    pairs_in_provider = 0
     while index < len(parts):
         if parts[index].casefold() == "providers":
             if (
+                pairs_in_provider == 0
+                or
                 index + 3 >= len(parts)
                 or ARM_PROVIDER_NAMESPACE.fullmatch(parts[index + 1])
                 is None
             ):
                 return False
             index += 2
+            pairs_in_provider = 0
+            continue
         if (
+            parts[index].casefold() == "providers"
+            or
             index + 1 >= len(parts)
             or ARM_RESOURCE_TYPE.fullmatch(parts[index]) is None
             or not parts[index + 1]
         ):
             return False
         index += 2
-    return True
+        pairs_in_provider += 1
+    return pairs_in_provider > 0
 
 
 def scope_reference_matches_class(
@@ -541,8 +549,9 @@ def resolve_application_insights(
     resources = inventory.get("resources")
     if not isinstance(resources, list):
         return None, False
-    component: dict[str, Any] | None = None
-    for candidate in resources:
+    components = [
+        candidate
+        for candidate in resources
         if (
             isinstance(candidate, dict)
             and str(candidate.get("type", "")).casefold()
@@ -550,11 +559,11 @@ def resolve_application_insights(
             and str(candidate.get("name", "")).casefold()
             == reference.casefold()
             and candidate.get("package") == package
-        ):
-            component = candidate
-            break
-    if component is None:
+        )
+    ]
+    if len(components) != 1:
         return None, False
+    component = components[0]
     properties = component.get("properties")
     if not isinstance(properties, dict):
         return None, False
@@ -576,8 +585,15 @@ def resolve_application_insights(
     connections = inventory.get("connections")
     connection_valid = isinstance(connections, list) and any(
         isinstance(connection, dict)
-        and str(connection.get("target", "")).casefold()
-        == reference.casefold()
+        and isinstance(connection.get("target"), str)
+        and (
+            connection["target"].casefold() == reference.casefold()
+            or arm_id_matches_resource(
+                connection["target"],
+                "Microsoft.Insights/components",
+                resolved_resource_instance_names(component),
+            )
+        )
         and connection.get("package") == package
         and connection.get("auth_mode") == "managed_identity"
         and connection.get("stored_secret") is False
@@ -622,8 +638,9 @@ def url_has_forbidden_credential(value: str) -> bool:
         ):
             return True
         for token in re.split(r"[&;?#]", candidate):
-            key = token.partition("=")[0].strip().casefold()
-            if key in {
+            key, separator, _ = token.partition("=")
+            key = key.strip().casefold()
+            if separator and key in {
                 "sig",
                 "se",
                 "sp",
@@ -652,13 +669,23 @@ def url_has_forbidden_credential(value: str) -> bool:
             "instrumentationkey",
             "password",
             "sas",
-            "se",
             "secret",
-            "sp",
             "sharedkey",
             "sig",
-            "sv",
             "token",
+            "sharedaccesskey",
+            "sharedaccesssignature",
+        }
+        sas_path_keys = {
+            "sig",
+            "se",
+            "sp",
+            "sv",
+            "ss",
+            "srt",
+            "sr",
+            "st",
+            "spr",
         }
         if any(
             marker in re.findall(r"[a-z0-9]+", segment.casefold())
@@ -679,8 +706,17 @@ def url_has_forbidden_credential(value: str) -> bool:
                 "password",
                 "sastoken",
                 "sharedkey",
+                "sharedaccesssignature",
             }
             for segment in parsed.path.split("/")
+            if segment
+        ):
+            return True
+        if any(
+            separator
+            and key.casefold() in sas_path_keys
+            for segment in parsed.path.split("/")
+            for key, separator, _ in [segment.partition("=")]
             if segment
         ):
             return True
@@ -2697,6 +2733,25 @@ def check_resources(
             )
             properties = {}
         if resource_type.casefold() == "microsoft.insights/components":
+            instrumentation_present, instrumentation_reference = (
+                property_at_path(
+                    properties, ("instrumentation_key_ref",)
+                )
+            )
+            if instrumentation_present and (
+                not isinstance(instrumentation_reference, str)
+                or not instrumentation_reference
+                or instrumentation_reference
+                != instrumentation_reference.strip()
+            ):
+                findings.append(
+                    Finding(
+                        "telemetry_authentication",
+                        f"{path}.properties.instrumentation_key_ref",
+                        "Application Insights instrumentation reference "
+                        "must be a non-empty trimmed string",
+                    )
+                )
             for endpoint_name in (
                 "ingestion_endpoint",
                 "live_endpoint",

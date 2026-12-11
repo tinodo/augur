@@ -343,6 +343,7 @@
     "apikey",
     "accesskey",
     "instrumentationkey",
+    "sharedaccesssignature",
     "clientsecret",
     "sharedkey",
     "accountkey",
