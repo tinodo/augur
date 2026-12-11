@@ -375,6 +375,18 @@ class ConformanceTests(unittest.TestCase):
         self.assert_fails(
             inventory, "required_child_resource"
         )
+        inventory = self.inventory()
+        inventory["resources"][1]["name"] = None
+        inventory["resources"] = [
+            resource
+            for resource in inventory["resources"]
+            if resource["type"].casefold()
+            != (
+                "microsoft.web/sites/"
+                "basicpublishingcredentialspolicies"
+            )
+        ]
+        self.assert_fails(inventory, "resource_name")
 
     def test_flex_consumption_plan_shape_passes_exactly(self) -> None:
         inventory = self.inventory()
@@ -467,6 +479,18 @@ class ConformanceTests(unittest.TestCase):
             "http://service.example",
             "https://service.example?sig=synthetic",
             "https://user:password" + chr(64) + "service.example",
+            (
+                "DefaultEndpointsProtocol=https;"
+                "AccountName=augurstate;"
+                "AccountKey=synthetic;"
+                "EndpointSuffix=core.windows.net"
+            ),
+            (
+                "SharedAccessSignature="
+                "sv=2024-05-04"
+                "&ss=bfqt"
+                "&sig=synthetic"
+            ),
         ):
             with self.subTest(target=target):
                 inventory = self.inventory()
@@ -969,12 +993,26 @@ class ConformanceTests(unittest.TestCase):
         self.assert_fails(
             bad_tag_key, "legacy_or_wrong_prefix"
         )
+        qualified_tag_key = self.inventory()
+        qualified_tag_key["resources"][0]["tags"][
+            "ap-managed/owner"
+        ] = "true"
+        self.assert_fails(
+            qualified_tag_key, "legacy_or_wrong_prefix"
+        )
         qualified_name = self.inventory()
         qualified_name["resources"][0]["name"] = (
-            "parent/ap-storage"
+            "ap-storage/default/state"
         )
         self.assert_fails(
             qualified_name, "legacy_or_wrong_prefix"
+        )
+        cross_product_name = self.inventory()
+        cross_product_name["resources"][0]["name"] = (
+            "herald-storage/default/state"
+        )
+        self.assert_fails(
+            cross_product_name, "legacy_or_wrong_prefix"
         )
         valid = self.inventory()
         valid["resources"][0]["ownership_marker"] = "augur-storage-v2"

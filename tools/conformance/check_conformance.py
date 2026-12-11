@@ -683,10 +683,14 @@ def prefix_findings(
     if isinstance(tags, dict):
         for key, value in tags.items():
             normalized_tag = str(key).casefold()
-            tag_leaf = normalized_tag.rsplit("/", 1)[-1]
-            if tag_leaf.startswith("ap-") or any(
-                tag_leaf.startswith(prefix)
-                for prefix in other_prefixes
+            tag_segments = normalized_tag.split("/")
+            if any(
+                segment.startswith("ap-")
+                or any(
+                    segment.startswith(prefix)
+                    for prefix in other_prefixes
+                )
+                for segment in tag_segments
             ):
                 findings.append(
                     Finding(
@@ -710,9 +714,14 @@ def prefix_findings(
                 )
     name = resource.get("name")
     if isinstance(name, str):
-        marker = name.casefold().rsplit("/", 1)[-1]
-        if marker.startswith("ap-") or any(
-            marker.startswith(prefix) for prefix in other_prefixes
+        marker_segments = name.casefold().split("/")
+        if any(
+            segment.startswith("ap-")
+            or any(
+                segment.startswith(prefix)
+                for prefix in other_prefixes
+            )
+            for segment in marker_segments
         ):
             findings.append(
                 Finding(
@@ -882,6 +891,15 @@ def check_resources(
                 )
             )
             continue
+        name = raw.get("name")
+        if not isinstance(name, str) or not name.strip():
+            findings.append(
+                Finding(
+                    "resource_name",
+                    f"{path}.name",
+                    "resource name must be a non-empty string",
+                )
+            )
         folded_type = resource_type.casefold()
         if any(
             folded_type == prefix or folded_type.startswith(prefix + "/")
@@ -1837,6 +1855,18 @@ def check_connections(
                     not target.casefold().startswith("https://")
                     or url_has_forbidden_credential(target)
                 )
+            )
+            or (
+                "://" not in target
+                and url_has_forbidden_credential(target)
+            )
+            or (
+                "://" not in target
+                and re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9._:/-]*",
+                    target,
+                )
+                is None
             )
         ):
             findings.append(
