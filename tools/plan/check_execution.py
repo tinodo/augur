@@ -3395,6 +3395,19 @@ def ready_packages(
                 > 1
             ):
                 approval_conflict = True
+            if not approval_conflict and records_for_repository:
+                binding = records_for_repository[0].value[
+                    "operation_binding"
+                ]
+                if verify_gate_scope(
+                    config,
+                    package,
+                    {"scope_reference": binding["scope_reference"]},
+                    active_approvals,
+                    verified_approval_ids,
+                    as_of,
+                ):
+                    approval_conflict = True
             if approval_conflict:
                 break
         if approval_conflict:

@@ -2954,6 +2954,37 @@ class CheckExecutionTests(unittest.TestCase):
         )
         self.assertNotIn("WP-010", ready)
 
+    def test_ready_package_must_have_gate_admitted_operation_scope(self) -> None:
+        self.fixture.pass_g1()
+        approval_path = self.fixture.owner_approval(
+            "O02", "WP-007", repository="autopilot"
+        )
+        approval = json.loads(
+            approval_path.read_text(encoding="utf-8")
+        )
+        approval["operation_binding"]["scope_reference"] = (
+            "scope-not-admitted-by-g1"
+        )
+        approval_path.write_text(
+            json.dumps(approval), encoding="utf-8"
+        )
+        records = self.fixture.records()
+        states = {
+            ident: checker.NodeState("passed", [])
+            for ident in checker.catalog_nodes(self.fixture.config)
+        }
+        states["WP-007"] = checker.NodeState(
+            "not_started", ["ready for scoped approval"]
+        )
+        ready = checker.ready_packages(
+            self.fixture.config,
+            records,
+            states,
+            NOW,
+            self.fixture.verified_approval_ids(records),
+        )
+        self.assertNotIn("WP-007", ready)
+
     def test_fixture_or_old_plan_cannot_pass_live_gate(self) -> None:
         self.fixture.pass_g0_and_wp012()
         self.fixture.evidence("WP-001", plan_version="1.3")
