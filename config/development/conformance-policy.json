@@ -131,11 +131,35 @@
     },
     "microsoft.eventgrid/systemtopics/eventsubscriptions": {
       "kinds": [],
-      "skus": []
+      "skus": [],
+      "requires_delivery_identity": true,
+      "delivery_identity_types": [
+        "UserAssigned"
+      ],
+      "delivery_endpoint_types": [
+        "StorageQueue",
+        "ServiceBusQueue",
+        "ServiceBusTopic",
+        "EventHub",
+        "AzureFunction",
+        "WebHook"
+      ]
     },
     "microsoft.eventgrid/topics/eventsubscriptions": {
       "kinds": [],
-      "skus": []
+      "skus": [],
+      "requires_delivery_identity": true,
+      "delivery_identity_types": [
+        "UserAssigned"
+      ],
+      "delivery_endpoint_types": [
+        "StorageQueue",
+        "ServiceBusQueue",
+        "ServiceBusTopic",
+        "EventHub",
+        "AzureFunction",
+        "WebHook"
+      ]
     },
     "microsoft.web/serverfarms": {
       "kinds": [
@@ -166,17 +190,26 @@
       "sku_path": [],
       "sku_fields": [],
       "requires_identity": true,
+      "requires_server_farm": true,
       "minimum_tls_version": "1.2",
       "tls_versions": [
         "1.2",
         "1.3"
       ],
+      "scm_tls_version": "1.2",
       "requires_https": true,
       "public_network_access": "Enabled",
       "property_paths": {
         "minimum_tls_version": [
           "siteConfig",
           "minTlsVersion"
+        ],
+        "scm_tls_version": [
+          "siteConfig",
+          "scmMinTlsVersion"
+        ],
+        "server_farm": [
+          "serverFarmId"
         ],
         "requires_https": [
           "httpsOnly"
@@ -219,7 +252,12 @@
       ],
       "public_ingestion": "Enabled",
       "public_query": "Enabled",
+      "disable_local_auth": true,
       "property_paths": {
+        "disable_local_auth": [
+          "features",
+          "disableLocalAuth"
+        ],
         "public_ingestion": [
           "publicNetworkAccessForIngestion"
         ],
@@ -295,7 +333,8 @@
   ],
   "forbidden_exact_app_setting_names": [
     "azurewebjobsstorage",
-    "azurewebjobsdashboard"
+    "azurewebjobsdashboard",
+    "appinsightsinstrumentationkey"
   ],
   "forbidden_credential_value_markers": [
     "accountkey=",

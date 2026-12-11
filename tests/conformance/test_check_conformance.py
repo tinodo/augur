@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -16,6 +17,46 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "conformance"))
 import check_conformance as checker  # noqa: E402
+
+
+def synthetic_uuid(value: int) -> str:
+    return str(uuid.UUID(int=value))
+
+
+def host_storage_settings(
+    *, account_name: str = "augur-state", client_id: str | None = None
+) -> list[dict[str, str]]:
+    settings = [
+        {
+            "name": "AzureWebJobsStorage__accountName",
+            "value": account_name,
+        },
+        {
+            "name": "AzureWebJobsStorage__credential",
+            "value": "managedidentity",
+        },
+    ]
+    if client_id is not None:
+        settings.append(
+            {
+                "name": "AzureWebJobsStorage__clientId",
+                "value": client_id,
+            }
+        )
+    return settings
+
+
+def app_setting(
+    inventory: dict[str, object], name: str
+) -> dict[str, str]:
+    settings = inventory["resources"][1]["properties"]["siteConfig"][
+        "appSettings"
+    ]
+    return next(
+        setting
+        for setting in settings
+        if setting["name"].casefold() == name.casefold()
+    )
 
 
 class ConformanceTests(unittest.TestCase):
@@ -70,8 +111,30 @@ class ConformanceTests(unittest.TestCase):
                     "properties": {
                         "httpsOnly": True,
                         "siteConfig": {
-                            "minTlsVersion": "1.2"
+                            "minTlsVersion": "1.2",
+                            "scmMinTlsVersion": "1.2",
+                            "appSettings": host_storage_settings(
+                                client_id=synthetic_uuid(1)
+                            ),
                         },
+                        "functionAppConfig": {
+                            "deployment": {
+                                "storage": {
+                                    "type": "blobContainer",
+                                    "value": (
+                                        "https://augur-state.blob.core.windows.net/"
+                                        "deployment-package"
+                                    ),
+                                    "authentication": {
+                                        "type": "UserAssignedIdentity",
+                                        "userAssignedIdentityResourceId": (
+                                            "identity-brain"
+                                        ),
+                                    }
+                                }
+                            }
+                        },
+                        "serverFarmId": "augur-flex",
                         "publicNetworkAccess": "Enabled",
                     },
                 },
@@ -105,6 +168,22 @@ class ConformanceTests(unittest.TestCase):
                         "allow": False,
                     },
                 },
+                {
+                    "type": "Microsoft.Web/serverfarms",
+                    "name": "augur-flex",
+                    "package": "brain",
+                    "kind": "functionapp",
+                    "sku": {
+                        "name": "FC1",
+                        "tier": "FlexConsumption",
+                    },
+                    "lifecycle": "new",
+                    "approved_existing_dependency": False,
+                    "ownership_marker": "augur-flex",
+                    "properties": {
+                        "reserved": True,
+                    },
+                },
             ],
             "modules": [],
             "principals": [
@@ -112,6 +191,7 @@ class ConformanceTests(unittest.TestCase):
                     "id": "identity-brain",
                     "package": "brain",
                     "kind": "user_assigned_managed_identity",
+                    "client_id": synthetic_uuid(1),
                     "approved": True,
                     "scope_class": "resource_group",
                     "scope_reference": (
@@ -341,6 +421,9 @@ class ConformanceTests(unittest.TestCase):
                 "approved_existing_dependency": False,
                 "ownership_marker": "augur-logs",
                 "properties": {
+                    "features": {
+                        "disableLocalAuth": True,
+                    },
                     "publicNetworkAccessForIngestion": "Enabled",
                     "publicNetworkAccessForQuery": "Enabled",
                     "sku": {
@@ -354,6 +437,231 @@ class ConformanceTests(unittest.TestCase):
             "publicNetworkAccessForIngestion"
         ] = "Disabled"
         self.assert_fails(inventory, "endpoint_policy")
+        inventory["resources"][-1]["properties"][
+            "publicNetworkAccessForIngestion"
+        ] = "Enabled"
+        inventory["resources"][-1]["properties"]["features"][
+            "disableLocalAuth"
+        ] = False
+        self.assert_fails(inventory, "endpoint_policy")
+
+    def test_duplicate_client_uuids_cannot_cross_packages(self) -> None:
+        inventory = self.inventory()
+        client_id = synthetic_uuid(22)
+        inventory["principals"][0]["client_id"] = client_id
+        inventory["principals"].append(
+            {
+                "id": "identity-other",
+                "package": "hands",
+                "kind": "user_assigned_managed_identity",
+                "client_id": client_id.upper(),
+                "approved": True,
+                "scope_class": "resource",
+                "scope_reference": "synthetic:resource:rules",
+            }
+        )
+        self.assert_fails(inventory, "shared_identity")
+
+    def test_event_grid_delivery_requires_managed_identity(self) -> None:
+        inventory = self.inventory()
+        subscription_id = (
+            "00000000-" + "0000-" + "0000-" + "0000-" + "000000000000"
+        )
+        inventory["resources"].append(
+            {
+                "type": "Microsoft.EventGrid/topics",
+                "name": "augur-events",
+                "package": "brain",
+                "lifecycle": "new",
+                "approved_existing_dependency": False,
+                "identity_ref": "identity-brain",
+                "ownership_marker": "augur-events",
+                "sku": {
+                    "name": "Basic"
+                },
+                "properties": {
+                    "disableLocalAuth": True,
+                    "minimumTlsVersionAllowed": "1.2",
+                    "publicNetworkAccess": "Enabled",
+                },
+            }
+        )
+        subscription = {
+            "type": "Microsoft.EventGrid/topics/eventSubscriptions",
+            "name": "augur-events/subscription",
+            "package": "brain",
+            "lifecycle": "new",
+            "approved_existing_dependency": False,
+            "ownership_marker": "augur-subscription",
+            "properties": {
+                "deliveryWithResourceIdentity": {
+                    "identity": {
+                        "type": "UserAssigned",
+                        "userAssignedIdentity": "identity-brain",
+                    },
+                    "destination": {
+                        "endpointType": "StorageQueue",
+                        "properties": {
+                            "resourceId": (
+                                f"/subscriptions/{subscription_id}/"
+                                "resourceGroups/fixture/providers/"
+                                "Microsoft.Storage/storageAccounts/fixture"
+                            ),
+                            "queueName": "state",
+                        },
+                    },
+                }
+            },
+        }
+        inventory["resources"].append(subscription)
+        self.assertEqual(self.findings(inventory), [])
+        dead_letter = copy.deepcopy(inventory)
+        dead_letter["resources"][-1]["properties"][
+            "deadLetterWithResourceIdentity"
+        ] = {
+            "identity": {
+                "type": "UserAssigned",
+                "userAssignedIdentity": "identity-brain",
+            },
+            "destination": {
+                "endpointType": "StorageBlob",
+                "properties": {
+                    "resourceId": (
+                        f"/subscriptions/{subscription_id}/"
+                        "resourceGroups/fixture/providers/"
+                        "Microsoft.Storage/storageAccounts/fixture"
+                    ),
+                    "blobContainerName": "event-dead-letter",
+                },
+            },
+        }
+        self.assertEqual(self.findings(dead_letter), [])
+        dead_letter["resources"][-1]["properties"][
+            "deadLetterWithResourceIdentity"
+        ]["destination"]["properties"].pop("blobContainerName")
+        self.assert_fails(
+            dead_letter, "event_delivery_destination"
+        )
+        direct_dead = copy.deepcopy(inventory)
+        direct_dead["resources"][-1]["properties"][
+            "deadLetterDestination"
+        ] = {
+            "endpointType": "StorageBlob",
+            "properties": {
+                "resourceId": (
+                    f"/subscriptions/{subscription_id}/"
+                    "resourceGroups/fixture/providers/"
+                    "Microsoft.Storage/storageAccounts/fixture"
+                ),
+                "blobContainerName": "event-dead-letter",
+            },
+        }
+        self.assert_fails(
+            direct_dead, "event_delivery"
+        )
+        unauthenticated = copy.deepcopy(inventory)
+        delivery = unauthenticated["resources"][-1]["properties"].pop(
+            "deliveryWithResourceIdentity"
+        )
+        unauthenticated["resources"][-1]["properties"][
+            "destination"
+        ] = delivery["destination"]
+        self.assert_fails(
+            unauthenticated, "event_delivery"
+        )
+        case_variant_direct = copy.deepcopy(inventory)
+        case_delivery = case_variant_direct["resources"][-1][
+            "properties"
+        ].pop("deliveryWithResourceIdentity")
+        case_variant_direct["resources"][-1]["properties"][
+            "Destination"
+        ] = case_delivery["destination"]
+        case_variant_direct["resources"][-1]["properties"][
+            "deliveryWithResourceIdentity"
+        ] = case_delivery
+        self.assert_fails(
+            case_variant_direct, "event_delivery"
+        )
+        wrong_identity = copy.deepcopy(inventory)
+        wrong_identity["resources"][-1]["properties"][
+            "deliveryWithResourceIdentity"
+        ]["identity"]["userAssignedIdentity"] = "unknown-identity"
+        self.assert_fails(
+            wrong_identity, "event_delivery_identity"
+        )
+        missing_queue = copy.deepcopy(inventory)
+        missing_queue["resources"][-1]["properties"][
+            "deliveryWithResourceIdentity"
+        ]["destination"]["properties"].pop("queueName")
+        self.assert_fails(
+            missing_queue, "event_delivery_destination"
+        )
+        wrong_destination_type = copy.deepcopy(inventory)
+        wrong_destination_type["resources"][-1]["properties"][
+            "deliveryWithResourceIdentity"
+        ]["destination"]["properties"]["resourceId"] = (
+            f"/subscriptions/{subscription_id}/"
+            "resourceGroups/fixture/providers/"
+            "Microsoft.Compute/virtualMachines/fixture"
+        )
+        self.assert_fails(
+            wrong_destination_type, "event_delivery_destination"
+        )
+        unattached_identity = copy.deepcopy(inventory)
+        unattached_identity["resources"][
+            -2
+        ].pop("identity_ref")
+        self.assert_fails(
+            unattached_identity, "event_delivery_identity"
+        )
+        wrong_kind = copy.deepcopy(inventory)
+        wrong_kind["principals"].append(
+            {
+                "id": "system-delivery",
+                "package": "brain",
+                "kind": "system_assigned_managed_identity",
+                "approved": True,
+                "scope_class": "resource",
+                "scope_reference": (
+                    "synthetic:resource:system-delivery"
+                ),
+            }
+        )
+        wrong_kind["resources"][-1]["properties"][
+            "deliveryWithResourceIdentity"
+        ]["identity"]["userAssignedIdentity"] = "system-delivery"
+        self.assert_fails(
+            wrong_kind, "event_delivery_identity"
+        )
+        webhook = copy.deepcopy(inventory)
+        webhook["resources"][-1]["properties"][
+            "deliveryWithResourceIdentity"
+        ]["destination"] = {
+            "endpointType": "WebHook",
+            "properties": {
+                "endpointUrl": "http:/insecure.example/hook",
+                "minimumTlsVersionAllowed": "1.2",
+                "azureActiveDirectoryApplicationIdOrUri": "",
+                "azureActiveDirectoryTenantId": "",
+            },
+        }
+        self.assert_fails(
+            webhook, "event_delivery_destination"
+        )
+        valid_webhook = copy.deepcopy(webhook)
+        valid_webhook["resources"][-1]["properties"][
+            "deliveryWithResourceIdentity"
+        ]["destination"]["properties"] = {
+            "endpointUrl": "https://service.example/hook",
+            "minimumTlsVersionAllowed": "1.2",
+            "azureActiveDirectoryApplicationIdOrUri": (
+                "api://augur"
+            ),
+            "azureActiveDirectoryTenantId": synthetic_uuid(77),
+        }
+        self.assertEqual(
+            self.findings(valid_webhook), []
+        )
 
     def test_basic_publishing_policies_are_complete_and_disabled(
         self,
@@ -390,30 +698,23 @@ class ConformanceTests(unittest.TestCase):
 
     def test_flex_consumption_plan_shape_passes_exactly(self) -> None:
         inventory = self.inventory()
-        inventory["resources"].append(
-            {
-                "type": "Microsoft.Web/serverfarms",
-                "name": "augur-flex",
-                "package": "brain",
-                "kind": "functionapp",
-                "lifecycle": "new",
-                "approved_existing_dependency": False,
-                "ownership_marker": "augur-flex",
-                "sku": {
-                    "name": "FC1",
-                    "tier": "FlexConsumption",
-                },
-                "properties": {
-                    "reserved": True,
-                },
-            }
+        plan = next(
+            resource
+            for resource in inventory["resources"]
+            if resource["type"].casefold()
+            == "microsoft.web/serverfarms"
         )
         self.assertEqual(self.findings(inventory), [])
-        inventory["resources"][-1]["properties"]["reserved"] = False
+        plan["properties"]["reserved"] = False
         self.assert_fails(inventory, "resource_property")
-        inventory["resources"][-1]["properties"]["reserved"] = True
-        inventory["resources"][-1]["kind"] = "linux"
+        plan["properties"]["reserved"] = True
+        plan["kind"] = "linux"
         self.assert_fails(inventory, "resource_kind")
+        plan["kind"] = "functionapp"
+        inventory["resources"][1]["properties"][
+            "serverFarmId"
+        ] = "missing-plan"
+        self.assert_fails(inventory, "server_farm")
 
     def test_existing_dependency_requires_explicit_approval(self) -> None:
         existing = self.inventory()
@@ -455,7 +756,11 @@ class ConformanceTests(unittest.TestCase):
         self.assert_fails(nested_tls, "endpoint_policy")
         nested_pass = self.inventory()
         nested_pass["resources"][1]["properties"]["siteConfig"] = {
-            "minTlsVersion": "1.3"
+            "minTlsVersion": "1.3",
+            "scmMinTlsVersion": "1.2",
+            "appSettings": host_storage_settings(
+                client_id=synthetic_uuid(1)
+            ),
         }
         self.assertEqual(self.findings(nested_pass), [])
         for invalid in ("NaN", "inf", "TLSNaN"):
@@ -470,6 +775,11 @@ class ConformanceTests(unittest.TestCase):
             "minimumTlsVersion"
         ] = "TLS1_3"
         self.assert_fails(inventory, "endpoint_policy")
+        inventory = self.inventory()
+        inventory["resources"][1]["properties"]["siteConfig"][
+            "scmMinTlsVersion"
+        ] = "1.0"
+        self.assert_fails(inventory, "endpoint_policy")
 
     def test_connection_targets_are_typed_https_and_credential_free(
         self,
@@ -477,8 +787,14 @@ class ConformanceTests(unittest.TestCase):
         for target in (
             None,
             "http://service.example",
+            "https://",
             "https://service.example?sig=synthetic",
             "https://user:password" + chr(64) + "service.example",
+            "https://service.example:not-a-port/path",
+            "https:/service.example/path",
+            "https://service .example/path",
+            "https://service.example?",
+            "https://service.example#",
             (
                 "DefaultEndpointsProtocol=https;"
                 "AccountName=augurstate;"
@@ -503,6 +819,12 @@ class ConformanceTests(unittest.TestCase):
             "https://service.example/path"
         )
         self.assertEqual(self.findings(inventory), [])
+        inventory = self.inventory()
+        inventory["connections"][0]["public_endpoint"] = False
+        inventory["connections"][0]["authorized"] = False
+        self.assert_fails(
+            inventory, "connection_public_exposure"
+        )
 
     def test_endpoint_controls_must_be_at_effective_paths(self) -> None:
         inventory = self.inventory()
@@ -581,6 +903,7 @@ class ConformanceTests(unittest.TestCase):
                 "id": "identity-shared",
                 "package": "brain",
                 "kind": "user_assigned_managed_identity",
+                "client_id": synthetic_uuid(2),
                 "approved": True,
                 "scope_class": "resource",
                 "scope_reference": "synthetic:resource:rules-group",
@@ -677,6 +1000,7 @@ class ConformanceTests(unittest.TestCase):
                 "id": identity.casefold(),
                 "package": "hands",
                 "kind": "user_assigned_managed_identity",
+                "client_id": synthetic_uuid(3),
                 "approved": True,
                 "scope_class": "resource_group",
                 "scope_reference": (
@@ -720,6 +1044,7 @@ class ConformanceTests(unittest.TestCase):
                 "id": identity.upper(),
                 "package": "hands",
                 "kind": "user_assigned_managed_identity",
+                "client_id": synthetic_uuid(4),
                 "approved": True,
                 "scope_class": "resource",
                 "scope_reference": "synthetic:resource:rules-group",
@@ -742,7 +1067,10 @@ class ConformanceTests(unittest.TestCase):
         host_storage = self.inventory()
         host_storage["resources"][1]["properties"]["siteConfig"] = {
             "minTlsVersion": "1.2",
-            "appSettings": [
+            "scmMinTlsVersion": "1.2",
+            "appSettings": host_storage_settings(
+                client_id=synthetic_uuid(1)
+            ) + [
                 {
                     "name": "AzureWebJobsStorage",
                     "value": "synthetic-account-key-connection-string",
@@ -753,12 +1081,10 @@ class ConformanceTests(unittest.TestCase):
         managed_host_storage = self.inventory()
         managed_host_storage["resources"][1]["properties"]["siteConfig"] = {
             "minTlsVersion": "1.2",
-            "appSettings": [
-                {
-                    "Name": "AzureWebJobsStorage__accountName",
-                    "Value": "augur-storage",
-                }
-            ],
+            "scmMinTlsVersion": "1.2",
+            "appSettings": host_storage_settings(
+                client_id=synthetic_uuid(1)
+            ),
         }
         self.assertEqual(self.findings(managed_host_storage), [])
         aad_telemetry = self.inventory()
@@ -767,14 +1093,23 @@ class ConformanceTests(unittest.TestCase):
         ] = "augur-insights"
         aad_telemetry["resources"][1]["properties"]["siteConfig"] = {
             "minTlsVersion": "1.2",
-            "appSettings": [
+            "scmMinTlsVersion": "1.2",
+            "appSettings": host_storage_settings(
+                client_id=synthetic_uuid(1)
+            ) + [
                 {
                     "name": "APPLICATIONINSIGHTS_CONNECTION_STRING",
                     "value": "InstrumentationKey=synthetic",
                 },
                 {
                     "name": "APPLICATIONINSIGHTS_AUTHENTICATION_STRING",
-                    "value": "ClientId=synthetic;Authorization=AAD",
+                    "value": (
+                        "ClientId="
+                        + aad_telemetry["principals"][0][
+                            "client_id"
+                        ]
+                        + ";Authorization=AAD"
+                    ),
                 },
             ],
         }
@@ -789,6 +1124,10 @@ class ConformanceTests(unittest.TestCase):
                 "ownership_marker": "augur-insights",
                 "properties": {
                     "DisableLocalAuth": True,
+                    "publicNetworkAccess": "Enabled",
+                    "instrumentation_key_ref": "synthetic",
+                    "ingestion_endpoint": "https://inference.example",
+                    "live_endpoint": "https://live.example",
                 },
             }
         )
@@ -806,13 +1145,135 @@ class ConformanceTests(unittest.TestCase):
             }
         )
         self.assertEqual(self.findings(aad_telemetry), [])
+        bad_setting_name = copy.deepcopy(aad_telemetry)
+        app_setting(
+            bad_setting_name,
+            "APPLICATIONINSIGHTS_AUTHENTICATION_STRING",
+        )["name"] = (
+            "APPLICATIONINSIGHTSAUTHENTICATION_STRING"
+        )
+        self.assert_fails(
+            bad_setting_name, "telemetry_authentication"
+        )
+        wrong_connection_identity = copy.deepcopy(aad_telemetry)
+        wrong_connection_identity["principals"].append(
+            {
+                "id": "identity-telemetry-other",
+                "package": "brain",
+                "kind": "user_assigned_managed_identity",
+                "client_id": synthetic_uuid(66),
+                "approved": True,
+                "scope_class": "resource",
+                "scope_reference": (
+                    "synthetic:resource:telemetry"
+                ),
+            }
+        )
+        wrong_connection_identity["connections"][-1][
+            "identity_ref"
+        ] = "identity-telemetry-other"
+        self.assert_fails(
+            wrong_connection_identity,
+            "telemetry_authentication",
+        )
+        local_auth_component = copy.deepcopy(aad_telemetry)
+        local_auth_component["resources"][-1]["properties"][
+            "DisableLocalAuth"
+        ] = False
+        self.assert_fails(
+            local_auth_component, "telemetry_authentication"
+        )
+        endpoint_override = copy.deepcopy(aad_telemetry)
+        app_setting(
+            endpoint_override,
+            "APPLICATIONINSIGHTS_CONNECTION_STRING",
+        )["value"] += (
+            ";IngestionEndpoint=https://different.example"
+        )
+        self.assert_fails(
+            endpoint_override, "telemetry_authentication"
+        )
+        instrumentation_only = copy.deepcopy(aad_telemetry)
+        connection_locator = app_setting(
+            instrumentation_only,
+            "APPLICATIONINSIGHTS_CONNECTION_STRING",
+        )
+        connection_locator["name"] = "APPINSIGHTS_INSTRUMENTATIONKEY"
+        connection_locator["value"] = "synthetic"
+        self.assertEqual(
+            self.findings(instrumentation_only), []
+        )
+        instrumentation_only["resources"][1]["properties"]["siteConfig"][
+            "appSettings"
+        ].remove(
+            app_setting(
+                instrumentation_only,
+                "APPLICATIONINSIGHTS_AUTHENTICATION_STRING",
+            )
+        )
+        self.assert_fails(
+            instrumentation_only, "stored_secret"
+        )
+        system_telemetry = copy.deepcopy(aad_telemetry)
+        system_telemetry["principals"][0]["kind"] = (
+            "system_assigned_managed_identity"
+        )
+        system_telemetry["principals"][0].pop("client_id")
+        app_setting(
+            system_telemetry,
+            "APPLICATIONINSIGHTS_AUTHENTICATION_STRING",
+        )["value"] = "Authorization=AAD"
+        system_telemetry["resources"][1]["properties"]["siteConfig"][
+            "appSettings"
+        ] = [
+            setting
+            for setting in system_telemetry["resources"][1][
+                "properties"
+            ]["siteConfig"]["appSettings"]
+            if setting["name"].casefold()
+            != "azurewebjobsstorage__clientid"
+        ]
+        system_deployment = system_telemetry["resources"][1][
+            "properties"
+        ]["functionAppConfig"]["deployment"]["storage"][
+            "authentication"
+        ]
+        system_deployment["type"] = "SystemAssignedIdentity"
+        system_deployment.pop("userAssignedIdentityResourceId")
+        self.assertEqual(self.findings(system_telemetry), [])
+        empty_client = copy.deepcopy(aad_telemetry)
+        app_setting(
+            empty_client,
+            "APPLICATIONINSIGHTS_AUTHENTICATION_STRING",
+        )["value"] = "ClientId=;Authorization=AAD"
+        self.assert_fails(
+            empty_client, "telemetry_authentication"
+        )
+        duplicate_auth = copy.deepcopy(aad_telemetry)
+        app_setting(
+            duplicate_auth,
+            "APPLICATIONINSIGHTS_AUTHENTICATION_STRING",
+        )["value"] = (
+            f"ClientId={synthetic_uuid(999)};"
+            f"ClientId={aad_telemetry['principals'][0]['client_id']};"
+            "Authorization=AAD"
+        )
+        self.assert_fails(
+            duplicate_auth, "telemetry_authentication"
+        )
         aad_telemetry["resources"][1]["properties"]["siteConfig"][
             "appSettings"
-        ].pop()
+        ].remove(
+            app_setting(
+                aad_telemetry,
+                "APPLICATIONINSIGHTS_AUTHENTICATION_STRING",
+            )
+        )
         self.assert_fails(aad_telemetry, "stored_secret")
         generic_secret = self.inventory()
         generic_secret["resources"][1]["properties"]["siteConfig"] = {
             "minTlsVersion": "1.2",
+            "scmMinTlsVersion": "1.2",
             "appSettings": [
                 {
                     "name": "DATABASE_SECRET",
@@ -824,6 +1285,7 @@ class ConformanceTests(unittest.TestCase):
         value_secret = self.inventory()
         value_secret["resources"][1]["properties"]["siteConfig"] = {
             "minTlsVersion": "1.2",
+            "scmMinTlsVersion": "1.2",
             "appSettings": [
                 {
                     "name": "DATABASE_URL",
@@ -836,6 +1298,38 @@ class ConformanceTests(unittest.TestCase):
             ],
         }
         self.assert_fails(value_secret, "stored_secret")
+
+    def test_function_host_and_deployment_storage_bind_identity(self) -> None:
+        inventory = self.inventory()
+        wrong_client = copy.deepcopy(inventory)
+        app_setting(
+            wrong_client, "AzureWebJobsStorage__clientId"
+        )["value"] = synthetic_uuid(999)
+        self.assert_fails(wrong_client, "host_storage")
+        wrong_account = copy.deepcopy(inventory)
+        app_setting(
+            wrong_account, "AzureWebJobsStorage__accountName"
+        )["value"] = "other-storage"
+        self.assert_fails(wrong_account, "host_storage")
+        wrong_deployment = copy.deepcopy(inventory)
+        wrong_deployment["resources"][1]["properties"][
+            "functionAppConfig"
+        ]["deployment"]["storage"]["authentication"][
+            "userAssignedIdentityResourceId"
+        ] = "identity-other"
+        self.assert_fails(
+            wrong_deployment, "deployment_storage"
+        )
+        leaked_deployment_url = copy.deepcopy(inventory)
+        leaked_deployment_url["resources"][1]["properties"][
+            "functionAppConfig"
+        ]["deployment"]["storage"]["value"] = (
+            "https://augur-state.blob.core.windows.net/package"
+            "?sv=2024-05-04&sig=synthetic"
+        )
+        self.assert_fails(
+            leaked_deployment_url, "deployment_storage"
+        )
 
     def test_unknown_modules_and_untrusted_steps_fail(self) -> None:
         unknown = self.inventory()
@@ -897,6 +1391,29 @@ class ConformanceTests(unittest.TestCase):
                 resource["parent_ref"] = resource["parent_ref"].replace(
             "augur-", "herald-"
                 )
+            server_farm_id = resource.get("properties", {}).get(
+                "serverFarmId"
+            )
+            if isinstance(server_farm_id, str):
+                resource["properties"]["serverFarmId"] = (
+            server_farm_id.replace("augur-", "herald-")
+                )
+            for setting in resource.get("properties", {}).get(
+                "siteConfig", {}
+            ).get("appSettings", []):
+                if isinstance(setting.get("value"), str):
+                    setting["value"] = setting["value"].replace(
+                        "augur-", "herald-"
+                    )
+            deployment_value = resource.get("properties", {}).get(
+                "functionAppConfig", {}
+            ).get("deployment", {}).get("storage", {}).get("value")
+            if isinstance(deployment_value, str):
+                resource["properties"]["functionAppConfig"][
+                    "deployment"
+                ]["storage"]["value"] = deployment_value.replace(
+                    "augur-", "herald-"
+                )
             resource["ownership_marker"] = resource[
                 "ownership_marker"
             ].replace("augur-", "herald-")
@@ -909,6 +1426,10 @@ class ConformanceTests(unittest.TestCase):
             principal["package"] = "feed-controller"
         for connection in inventory["connections"]:
             connection["package"] = "feed-controller"
+            if isinstance(connection.get("target"), str):
+                connection["target"] = connection["target"].replace(
+                    "augur-", "herald-"
+                )
         self.assertEqual(self.findings(inventory), [])
 
     def test_static_mapping_threshold_and_embedded_evaluation_fail(self) -> None:
@@ -980,6 +1501,9 @@ class ConformanceTests(unittest.TestCase):
                     ),
                     [finding.as_dict() for finding in findings],
                 )
+        padded_name = self.inventory()
+        padded_name["resources"][0]["name"] = " ap-state"
+        self.assert_fails(padded_name, "resource_name")
         legacy_name = self.inventory()
         legacy_name["resources"][0]["name"] = "ap-storage"
         self.assert_fails(legacy_name, "legacy_or_wrong_prefix")
@@ -999,6 +1523,13 @@ class ConformanceTests(unittest.TestCase):
         ] = "true"
         self.assert_fails(
             qualified_tag_key, "legacy_or_wrong_prefix"
+        )
+        padded_tag_key = self.inventory()
+        padded_tag_key["resources"][0]["tags"][
+            " ap-owner"
+        ] = "true"
+        self.assert_fails(
+            padded_tag_key, "legacy_or_wrong_prefix"
         )
         qualified_name = self.inventory()
         qualified_name["resources"][0]["name"] = (
@@ -1038,7 +1569,10 @@ class ConformanceTests(unittest.TestCase):
             ("resource-package", lambda value: value["resources"][1].__setitem__("package", []), "package_boundary"),
             ("module-digest", lambda value: value["modules"].append({"name": "fixture", "version": "1", "sha256": [], "approved": True}), "module_digest"),
             ("knowledge-kind", lambda value: value["knowledge_records"][0].__setitem__("kind", []), "knowledge_kind"),
+            ("knowledge-id", lambda value: value["knowledge_records"][0].__setitem__("id", None), "knowledge_fields"),
+            ("knowledge-resource", lambda value: value["knowledge_records"][0].__setitem__("resource_type", []), "knowledge_fields"),
             ("step-kind", lambda value: value["deployment_steps"][0].__setitem__("kind", []), "step_kind"),
+            ("step-id", lambda value: value["deployment_steps"][0].__setitem__("id", {}), "step_fields"),
             ("schema-bool", lambda value: value.__setitem__("schema_version", True), "schema_version"),
             ("network-bool", lambda value: value["network"].__setitem__("private_endpoints", False), "nonzero_network_meter"),
             ("lifecycle-list", lambda value: value["resources"][0].__setitem__("lifecycle", []), "resource_lifecycle"),
@@ -1073,6 +1607,12 @@ class ConformanceTests(unittest.TestCase):
         policy["resources"][
             "microsoft.operationalinsights/workspaces"
         ]["public_query"] = None
+        with self.assertRaises(checker.ConformanceError):
+            checker.validate_policy(policy)
+        policy = copy.deepcopy(self.policy)
+        policy["resources"][
+            "microsoft.eventgrid/topics/eventsubscriptions"
+        ]["requires_delivery_identity"] = None
         with self.assertRaises(checker.ConformanceError):
             checker.validate_policy(policy)
         with tempfile.TemporaryDirectory() as temporary:

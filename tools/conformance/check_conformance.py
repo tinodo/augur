@@ -18,6 +18,13 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_POLICY = ROOT / "config" / "development" / "conformance-policy.json"
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
+UUID_PATTERN = re.compile(
+    r"^[0-9a-fA-F]{8}-"
+    r"[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{12}$"
+)
 ROOT_KEYS = {
     "schema_version",
     "plan_version",
@@ -313,15 +320,77 @@ def scope_reference_matches_class(
     return False
 
 
+def arm_provider_segments(reference: str) -> list[str] | None:
+    if not scope_reference_matches_class(reference, "resource"):
+        return None
+    parts = reference.strip("/").split("/")
+    lowered = [part.casefold() for part in parts]
+    try:
+        provider_index = lowered.index("providers")
+    except ValueError:
+        return None
+    return lowered[provider_index + 1 :]
+
+
+def destination_resource_matches_endpoint(
+    resource_id: str, endpoint_type: object
+) -> bool:
+    segments = arm_provider_segments(resource_id)
+    if segments is None:
+        return False
+    contracts = {
+        "StorageQueue": (
+            "microsoft.storage",
+            "storageaccounts",
+        ),
+        "StorageBlob": (
+            "microsoft.storage",
+            "storageaccounts",
+        ),
+        "ServiceBusQueue": (
+            "microsoft.servicebus",
+            "namespaces",
+            "queues",
+        ),
+        "ServiceBusTopic": (
+            "microsoft.servicebus",
+            "namespaces",
+            "topics",
+        ),
+        "EventHub": (
+            "microsoft.eventhub",
+            "namespaces",
+            "eventhubs",
+        ),
+        "AzureFunction": (
+            "microsoft.web",
+            "sites",
+            "functions",
+        ),
+    }
+    expected = contracts.get(endpoint_type)
+    if expected is None:
+        return False
+    if endpoint_type in {"StorageQueue", "StorageBlob"}:
+        return len(segments) == 3 and (
+            segments[0],
+            segments[1],
+        ) == expected
+    if endpoint_type in {"AzureFunction"}:
+        return len(segments) == 5 and (
+            segments[0],
+            segments[1],
+            segments[3],
+        ) == expected
+    return len(segments) == 5 and (
+        segments[0],
+        segments[1],
+        segments[3],
+    ) == expected
+
+
 def canonical_identity_id(value: str) -> str:
-    uuid_pattern = re.compile(
-        r"^[0-9a-fA-F]{8}-"
-        r"[0-9a-fA-F]{4}-"
-        r"[0-9a-fA-F]{4}-"
-        r"[0-9a-fA-F]{4}-"
-        r"[0-9a-fA-F]{12}$"
-    )
-    if value.startswith("/") or uuid_pattern.fullmatch(value):
+    if value.startswith("/") or UUID_PATTERN.fullmatch(value):
         return value.casefold()
     return value
 
@@ -340,6 +409,20 @@ def url_has_forbidden_credential(value: str) -> bool:
         )
     ):
         return True
+    for token in re.split(r"[&;]", value):
+        key = token.partition("=")[0].strip().casefold()
+        if key in {
+            "sig",
+            "se",
+            "sp",
+            "sv",
+            "sastoken",
+            "token",
+            "accountkey",
+            "sharedaccesssignature",
+            "client" + "secret",
+        }:
+            return True
     try:
         parsed = urlsplit(value)
     except ValueError:
@@ -355,6 +438,81 @@ def url_has_forbidden_credential(value: str) -> bool:
         key in {"sig", "se", "sp", "sv", "sastoken", "token"}
         for key in query_parts
     )
+
+
+def valid_connection_target(value: Any) -> bool:
+    if not isinstance(value, str) or not value or value != value.strip():
+        return False
+    if "://" not in value:
+        if value.casefold().startswith(("http:", "https:")):
+            return False
+        if value.startswith("/"):
+            return scope_reference_matches_class(value, "resource")
+        return (
+            re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9._:/-]*",
+                value,
+            )
+            is not None
+            and not url_has_forbidden_credential(value)
+        )
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return False
+    if (
+        parsed.scheme.casefold() != "https"
+        or parsed.hostname is None
+        or parsed.hostname != parsed.hostname.strip()
+        or any(
+            character.isspace()
+            for character in parsed.hostname
+        )
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or "?" in value
+        or "#" in value
+        or url_has_forbidden_credential(value)
+    ):
+        return False
+    return port is None or 1 <= port <= 65535
+
+
+def resource_public_exposure(resource: dict[str, Any]) -> bool:
+    properties = resource.get("properties")
+    if not isinstance(properties, dict):
+        return False
+    for _, key, value in walk(properties, "$"):
+        if str(key).casefold() in {
+            "publicnetworkaccess",
+            "publicnetworkaccessforingestion",
+            "publicnetworkaccessforquery",
+        } and isinstance(value, str):
+            if value.casefold() == "enabled":
+                return True
+    return False
+
+
+def parse_semicolon_settings(
+    value: object,
+) -> dict[str, str] | None:
+    if not isinstance(value, str):
+        return None
+    parsed: dict[str, str] = {}
+    for item in value.split(";"):
+        if not item.strip():
+            return None
+        key, separator, child = item.partition("=")
+        if not separator or not key.strip():
+            return None
+        normalized = key.strip().casefold()
+        if normalized in parsed:
+            return None
+        parsed[normalized] = child.strip()
+    return parsed
 
 
 def allowed_string_list(value: Any, path: str) -> set[str]:
@@ -455,7 +613,9 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
         "kinds",
         "skus",
         "requires_identity",
+        "requires_server_farm",
         "minimum_tls_version",
+        "scm_tls_version",
         "tls_versions",
         "requires_https",
         "shared_key_access",
@@ -473,6 +633,9 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
         "publishing_credentials_allowed",
         "required_parent_type",
         "required_names",
+        "requires_delivery_identity",
+        "delivery_identity_types",
+        "delivery_endpoint_types",
     }
     for resource_type, item in resources.items():
         rule = require_dict(item, f"policy.resources.{resource_type}")
@@ -529,6 +692,16 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
                 rule["required_names"],
                 f"policy.resources.{resource_type}.required_names",
             )
+        if "delivery_identity_types" in rule:
+            allowed_string_list(
+                rule["delivery_identity_types"],
+                f"policy.resources.{resource_type}.delivery_identity_types",
+            )
+        if "delivery_endpoint_types" in rule:
+            allowed_string_list(
+                rule["delivery_endpoint_types"],
+                f"policy.resources.{resource_type}.delivery_endpoint_types",
+            )
         if (
             ("required_parent_type" in rule)
             != ("required_names" in rule)
@@ -579,6 +752,7 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
             )
         property_controls = {
             "minimum_tls_version",
+            "scm_tls_version",
             "requires_https",
             "shared_key_access",
             "allow_blob_public_access",
@@ -601,12 +775,28 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
                 f"property paths {sorted(missing_paths)!r}"
             )
         if (
-            "minimum_tls_version" in rule
+            rule.get("requires_server_farm")
+            and "server_farm" not in property_paths
+        ):
+            raise ConformanceError(
+                f"policy.resources.{resource_type}: missing effective "
+                "server farm path"
+            )
+        if (
+            {"minimum_tls_version", "scm_tls_version"} & set(rule)
             and "tls_versions" not in rule
         ):
             raise ConformanceError(
                 f"policy.resources.{resource_type}: minimum_tls_version "
                 "needs provider-specific tls_versions"
+            )
+        if rule.get("requires_delivery_identity") and (
+            not rule.get("delivery_identity_types")
+            or not rule.get("delivery_endpoint_types")
+        ):
+            raise ConformanceError(
+                f"policy.resources.{resource_type}: delivery identity "
+                "requires identity and endpoint allowlists"
             )
         for key in (
             "requires_identity",
@@ -615,6 +805,8 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
             "allow_blob_public_access",
             "disable_local_auth",
             "publishing_credentials_allowed",
+            "requires_delivery_identity",
+            "requires_server_farm",
         ):
             if key in rule and type(rule[key]) is not bool:
                 raise ConformanceError(
@@ -623,6 +815,7 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
                 )
         for key in (
             "minimum_tls_version",
+            "scm_tls_version",
             "public_network_access",
             "public_access",
             "public_ingestion",
@@ -683,7 +876,18 @@ def prefix_findings(
     if isinstance(tags, dict):
         for key, value in tags.items():
             normalized_tag = str(key).casefold()
-            tag_segments = normalized_tag.split("/")
+            if str(key) != str(key).strip():
+                findings.append(
+                    Finding(
+                        "legacy_or_wrong_prefix",
+                        f"{path}.tags.{key}",
+                        "tag key cannot have surrounding whitespace",
+                    )
+                )
+            tag_segments = [
+                segment.strip()
+                for segment in normalized_tag.split("/")
+            ]
             if any(
                 segment.startswith("ap-")
                 or any(
@@ -714,7 +918,10 @@ def prefix_findings(
                 )
     name = resource.get("name")
     if isinstance(name, str):
-        marker_segments = name.casefold().split("/")
+        marker_segments = [
+            segment.strip()
+            for segment in name.casefold().split("/")
+        ]
         if any(
             segment.startswith("ap-")
             or any(
@@ -763,6 +970,376 @@ def resource_rule(
         if allowed_type.casefold() == resource_type.casefold():
             return require_dict(value, f"policy.resources.{allowed_type}")
     return None
+
+
+def check_event_delivery_identity(
+    raw: dict[str, Any],
+    inventory: dict[str, Any],
+    rule: dict[str, Any],
+    package: str,
+    principals: dict[str, dict[str, Any]],
+    path: str,
+) -> tuple[list[Finding], set[str]]:
+    findings: list[Finding] = []
+    identity_ids: set[str] = set()
+    properties = raw.get("properties")
+    if not isinstance(properties, dict):
+        return [
+            Finding(
+                "event_delivery",
+                f"{path}.properties",
+                "event subscription properties are required",
+            )
+        ], identity_ids
+    direct_destination, _ = property_at_path(
+        properties, ("destination",)
+    )
+    if direct_destination:
+        findings.append(
+            Finding(
+                "event_delivery",
+                f"{path}.properties.destination",
+                "direct destination delivery is not authenticated by resource identity",
+            )
+        )
+    present, delivery = property_at_path(
+        properties, ("deliveryWithResourceIdentity",)
+    )
+    if not present or not isinstance(delivery, dict):
+        findings.append(
+            Finding(
+                "event_delivery",
+                f"{path}.properties.deliveryWithResourceIdentity",
+                "managed-identity event delivery is required",
+            )
+        )
+        return findings, identity_ids
+    identity = delivery.get("identity")
+    destination = delivery.get("destination")
+    if not isinstance(identity, dict):
+        findings.append(
+            Finding(
+                "event_delivery_identity",
+                f"{path}.properties.deliveryWithResourceIdentity.identity",
+                "delivery identity must be an object",
+            )
+        )
+    else:
+        identity_type = identity.get("type")
+        if identity_type not in rule["delivery_identity_types"]:
+            findings.append(
+                Finding(
+                    "event_delivery_identity",
+                    f"{path}.properties.deliveryWithResourceIdentity.identity.type",
+                    f"identity type {identity_type!r} is not allowed",
+                )
+            )
+        user_assigned = identity.get("userAssignedIdentity")
+        if (
+            identity_type == "UserAssigned"
+            and (
+                not isinstance(user_assigned, str)
+                or not user_assigned
+            )
+        ):
+            findings.append(
+                Finding(
+                    "event_delivery_identity",
+                    f"{path}.properties.deliveryWithResourceIdentity.identity."
+                    "userAssignedIdentity",
+                    "user-assigned identity reference is required",
+                )
+            )
+        elif isinstance(user_assigned, str):
+            identity_id = canonical_identity_id(user_assigned)
+            principal = principals.get(identity_id)
+            if principal is None:
+                findings.append(
+                    Finding(
+                        "event_delivery_identity",
+                        f"{path}.properties.deliveryWithResourceIdentity.identity."
+                        "userAssignedIdentity",
+                        "identity reference is not an approved principal",
+                    )
+                )
+            elif principal["package"] != package:
+                findings.append(
+                    Finding(
+                        "event_delivery_identity",
+                        f"{path}.properties.deliveryWithResourceIdentity.identity."
+                        "userAssignedIdentity",
+                        "delivery identity crosses package boundaries",
+                    )
+                )
+            elif principal["kind"] != "user_assigned_managed_identity":
+                findings.append(
+                    Finding(
+                        "event_delivery_identity",
+                        f"{path}.properties.deliveryWithResourceIdentity.identity."
+                        "userAssignedIdentity",
+                        "referenced principal must be user-assigned",
+                    )
+                )
+            else:
+                identity_ids.add(identity_id)
+            if raw.get("identity_ref") is not None and (
+                canonical_identity_id(str(raw["identity_ref"]))
+                != identity_id
+            ):
+                findings.append(
+                    Finding(
+                        "event_delivery_identity",
+                        f"{path}.identity_ref",
+                        "resource and delivery identity references differ",
+                    )
+                )
+            parent_name = raw.get("parent_ref")
+            if not isinstance(parent_name, str) and isinstance(
+                raw.get("name"), str
+            ):
+                parent_name = raw["name"].rsplit("/", 1)[0]
+            suffix = "/eventsubscriptions"
+            parent_type = (
+                raw["type"][: -len(suffix)]
+                if raw["type"].casefold().endswith(suffix)
+                else raw["type"]
+            )
+            parent_rows = [
+                candidate
+                for candidate in inventory["resources"]
+                if isinstance(candidate, dict)
+                and str(candidate.get("type", "")).casefold()
+                == parent_type.casefold()
+                and isinstance(candidate.get("name"), str)
+                and candidate["name"].casefold()
+                == str(parent_name).casefold()
+                and candidate.get("package") == package
+            ]
+            if len(parent_rows) != 1 or (
+                not isinstance(
+                    parent_rows[0].get("identity_ref"), str
+                )
+                or canonical_identity_id(
+                    parent_rows[0]["identity_ref"]
+                )
+                != identity_id
+            ):
+                findings.append(
+                    Finding(
+                        "event_delivery_identity",
+                        f"{path}.properties.deliveryWithResourceIdentity."
+                        "identity.userAssignedIdentity",
+                        "the parent topic must attach the same approved "
+                        "delivery identity",
+                    )
+                )
+    if not isinstance(destination, dict):
+        findings.append(
+            Finding(
+                "event_delivery_destination",
+                f"{path}.properties.deliveryWithResourceIdentity.destination",
+                "authenticated delivery destination is required",
+            )
+        )
+        return findings, identity_ids
+    endpoint_type = destination.get("endpointType")
+    if endpoint_type not in rule["delivery_endpoint_types"]:
+        findings.append(
+            Finding(
+                "event_delivery_destination",
+                f"{path}.properties.deliveryWithResourceIdentity.destination."
+                "endpointType",
+                f"endpoint type {endpoint_type!r} is not allowed",
+            )
+        )
+    destination_properties = destination.get("properties")
+    if not isinstance(destination_properties, dict):
+        findings.append(
+            Finding(
+                "event_delivery_destination",
+                f"{path}.properties.deliveryWithResourceIdentity.destination."
+                "properties",
+                "destination properties are required",
+            )
+        )
+        return findings, identity_ids
+    if endpoint_type == "WebHook":
+        endpoint_url = destination_properties.get("endpointUrl")
+        if not (
+            isinstance(endpoint_url, str)
+            and endpoint_url.casefold().startswith("https://")
+            and valid_connection_target(endpoint_url)
+        ):
+            findings.append(
+                Finding(
+                    "event_delivery_destination",
+                    f"{path}.properties.deliveryWithResourceIdentity.destination."
+                    "properties.endpointUrl",
+                    "webhook endpoint must be credential-free HTTPS",
+                )
+            )
+        tls = destination_properties.get("minimumTlsVersionAllowed")
+        if tls != "1.2":
+            findings.append(
+                Finding(
+                    "event_delivery_destination",
+                    f"{path}.properties.deliveryWithResourceIdentity.destination."
+                    "properties.minimumTlsVersionAllowed",
+                    "webhook TLS minimum must be 1.2",
+                )
+            )
+        for key in (
+            "azureActiveDirectoryApplicationIdOrUri",
+            "azureActiveDirectoryTenantId",
+        ):
+            binding = destination_properties.get(key)
+            if (
+                not isinstance(binding, str)
+                or not binding.strip()
+            ):
+                findings.append(
+                    Finding(
+                        "event_delivery_destination",
+                        f"{path}.properties.deliveryWithResourceIdentity.destination."
+                        f"properties.{key}",
+                        "Entra application and tenant binding is required",
+                    )
+                )
+        app_binding = destination_properties.get(
+            "azureActiveDirectoryApplicationIdOrUri"
+        )
+        if (
+            isinstance(app_binding, str)
+            and app_binding
+            and not (
+                UUID_PATTERN.fullmatch(app_binding)
+                or app_binding.casefold().startswith("api://")
+                or valid_connection_target(app_binding)
+            )
+        ):
+            findings.append(
+                Finding(
+                    "event_delivery_destination",
+                    f"{path}.properties.deliveryWithResourceIdentity.destination."
+                    "properties.azureActiveDirectoryApplicationIdOrUri",
+                    "Entra application binding must be a UUID or URI",
+                )
+            )
+        tenant = destination_properties.get(
+            "azureActiveDirectoryTenantId"
+        )
+        if (
+            isinstance(tenant, str)
+            and UUID_PATTERN.fullmatch(tenant) is None
+        ):
+            findings.append(
+                Finding(
+                    "event_delivery_destination",
+                    f"{path}.properties.deliveryWithResourceIdentity.destination."
+                    "properties.azureActiveDirectoryTenantId",
+                    "tenant binding must be a UUID",
+                )
+            )
+    else:
+        resource_id = destination_properties.get("resourceId")
+        if not (
+            isinstance(resource_id, str)
+            and destination_resource_matches_endpoint(
+                resource_id, endpoint_type
+            )
+        ):
+            findings.append(
+                Finding(
+                    "event_delivery_destination",
+                    f"{path}.properties.deliveryWithResourceIdentity.destination."
+                    "properties.resourceId",
+                    "destination resourceId does not match the endpoint "
+                    "provider contract",
+                )
+            )
+        if (
+            endpoint_type == "StorageQueue"
+            and (
+                not isinstance(
+                    destination_properties.get("queueName"), str
+                )
+                or not destination_properties["queueName"].strip()
+            )
+        ):
+            findings.append(
+                Finding(
+                    "event_delivery_destination",
+                    f"{path}.properties.deliveryWithResourceIdentity.destination."
+                    "properties.queueName",
+                    "StorageQueue destination requires a queue name",
+                )
+            )
+    direct_dead, _ = property_at_path(
+        properties, ("deadLetterDestination",)
+    )
+    if direct_dead:
+        findings.append(
+            Finding(
+                "event_delivery",
+                f"{path}.properties.deadLetterDestination",
+                "direct dead-letter delivery is not authenticated",
+            )
+        )
+    dead_present, dead_delivery = property_at_path(
+        properties, ("deadLetterWithResourceIdentity",)
+    )
+    if dead_present:
+        if not isinstance(dead_delivery, dict):
+            findings.append(
+                Finding(
+                    "event_delivery",
+                    f"{path}.properties.deadLetterWithResourceIdentity",
+                    "dead-letter delivery identity must be an object",
+                )
+            )
+        else:
+            dead_rule = dict(rule)
+            dead_rule["delivery_endpoint_types"] = ["StorageBlob"]
+            dead_raw = {
+                **raw,
+                "properties": {
+                    "deliveryWithResourceIdentity": dead_delivery
+                },
+            }
+            dead_findings, dead_identities = check_event_delivery_identity(
+                dead_raw,
+                inventory,
+                dead_rule,
+                package,
+                principals,
+                f"{path}.deadLetter",
+            )
+            findings.extend(dead_findings)
+            identity_ids.update(dead_identities)
+            dead_destination = dead_delivery.get("destination")
+            if isinstance(dead_destination, dict):
+                dead_properties = dead_destination.get("properties")
+                if (
+                    dead_destination.get("endpointType")
+                    == "StorageBlob"
+                    and (
+                        not isinstance(dead_properties, dict)
+                        or not isinstance(
+                            dead_properties.get("blobContainerName"),
+                            str,
+                        )
+                        or not dead_properties["blobContainerName"]
+                    )
+                ):
+                    findings.append(
+                        Finding(
+                            "event_delivery_destination",
+                            f"{path}.properties.deadLetterWithResourceIdentity."
+                            "destination.properties.blobContainerName",
+                            "dead-letter StorageBlob requires a container",
+                        )
+                    )
+    return findings, identity_ids
 
 
 def check_root(
@@ -898,6 +1475,14 @@ def check_resources(
                     "resource_name",
                     f"{path}.name",
                     "resource name must be a non-empty string",
+                )
+            )
+        elif name != name.strip():
+            findings.append(
+                Finding(
+                    "resource_name",
+                    f"{path}.name",
+                    "resource name cannot have surrounding whitespace",
                 )
             )
         folded_type = resource_type.casefold()
@@ -1238,8 +1823,25 @@ def check_resources(
                         f"{key} can contain an inline authentication secret",
                     )
                 )
+            if isinstance(value, str) and (
+                any(
+                    marker in value.casefold()
+                    for marker in policy[
+                        "forbidden_credential_value_markers"
+                    ]
+                )
+                or url_has_forbidden_credential(value)
+            ):
+                findings.append(
+                    Finding(
+                        "stored_secret",
+                        child_path,
+                        "property contains an inline credential or SAS value",
+                    )
+                )
         required = {
             "minimumTlsVersion": "minimum_tls_version",
+            "scmMinTlsVersion": "scm_tls_version",
             "supportsHttpsTrafficOnly": "requires_https",
             "allowSharedKeyAccess": "shared_key_access",
             "allowBlobPublicAccess": "allow_blob_public_access",
@@ -1268,7 +1870,7 @@ def check_resources(
                 properties, expected_path
             )
             aliases = {property_name, expected_path[-1]}
-            if property_name == "minimumTlsVersion":
+            if rule_name == "minimum_tls_version":
                 aliases.add("minTlsVersion")
             unexpected_locations = [
                 actual_path
@@ -1298,7 +1900,10 @@ def check_resources(
                     )
                 )
                 continue
-            if property_name == "minimumTlsVersion":
+            if rule_name in {
+                "minimum_tls_version",
+                "scm_tls_version",
+            }:
                 accepted = {
                     str(value).casefold()
                     for value in rule.get("tls_versions", [])
@@ -1335,8 +1940,62 @@ def check_resources(
                         f"must equal {expected!r}",
                     )
                 )
+        all_app_settings = property_occurrences(
+            properties, {"appSettings"}
+        )
+        effective_app_path = ("siteConfig", "appSettings")
+        exact_app_settings = [
+            value
+            for actual_path, value in all_app_settings
+            if tuple(
+                part.casefold() for part in actual_path
+            )
+            == tuple(
+                part.casefold() for part in effective_app_path
+            )
+        ]
+        unexpected_app_settings = [
+            actual_path
+            for actual_path, _ in all_app_settings
+            if tuple(
+                part.casefold() for part in actual_path
+            )
+            != tuple(
+                part.casefold() for part in effective_app_path
+            )
+        ]
+        if (
+            resource_type.casefold() == "microsoft.web/sites"
+            and unexpected_app_settings
+        ):
+            findings.append(
+                Finding(
+                    "app_settings",
+                    ".".join(
+                        (
+                            path,
+                            "properties",
+                            *unexpected_app_settings[0],
+                        )
+                    ),
+                    "appSettings is allowed only at the effective "
+                    "siteConfig.appSettings path",
+                )
+            )
+        if (
+            resource_type.casefold() == "microsoft.web/sites"
+            and not exact_app_settings
+        ):
+            findings.append(
+                Finding(
+                    "host_storage",
+                    f"{path}.properties.siteConfig.appSettings",
+                    "Function apps require managed-identity host storage "
+                    "settings",
+                )
+            )
         for app_index, settings in enumerate(
-            recursive_matching_values(properties, "appSettings")
+            exact_app_settings
         ):
             app_path = f"{path}.properties.appSettings[{app_index}]"
             if not isinstance(settings, list):
@@ -1373,10 +2032,7 @@ def check_resources(
                     (setting_path, setting_fields)
                 )
             normalized_names = [
-                setting_fields["name"]
-                .casefold()
-                .replace("_", "")
-                .replace("-", "")
+                setting_fields["name"].casefold()
                 for _, setting_fields in parsed_settings
             ]
             if len(normalized_names) != len(set(normalized_names)):
@@ -1388,24 +2044,232 @@ def check_resources(
                     )
                 )
             normalized_settings = {
-                setting_fields["name"]
-                .casefold()
-                .replace("_", "")
-                .replace("-", ""): setting_fields["value"]
+                setting_fields["name"].casefold(): setting_fields[
+                    "value"
+                ]
                 for _, setting_fields in parsed_settings
             }
+            resource_principal = (
+                principals.get(
+                    canonical_identity_id(raw["identity_ref"])
+                )
+                if isinstance(raw.get("identity_ref"), str)
+                else None
+            )
+            if resource_type.casefold() == "microsoft.web/sites":
+                account_name = normalized_settings.get(
+                    "azurewebjobsstorage__accountname"
+                )
+                credential = normalized_settings.get(
+                    "azurewebjobsstorage__credential"
+                )
+                client_id_setting = normalized_settings.get(
+                    "azurewebjobsstorage__clientid"
+                )
+                storage_matches = [
+                    resource
+                    for resource in inventory["resources"]
+                    if isinstance(resource, dict)
+                    and str(resource.get("type", "")).casefold()
+                    == "microsoft.storage/storageaccounts"
+                    and resource.get("package") == package
+                    and isinstance(resource.get("name"), str)
+                    and resource["name"].casefold()
+                    == str(account_name).casefold()
+                ]
+                if (
+                    not isinstance(account_name, str)
+                    or len(storage_matches) != 1
+                ):
+                    findings.append(
+                        Finding(
+                            "host_storage",
+                            f"{path}.properties.siteConfig.appSettings."
+                            "AzureWebJobsStorage__accountName",
+                            "host storage account must resolve to one "
+                            "same-package storage account",
+                        )
+                    )
+                if (
+                    not isinstance(credential, str)
+                    or credential.casefold() != "managedidentity"
+                ):
+                    findings.append(
+                        Finding(
+                            "host_storage",
+                            f"{path}.properties.siteConfig.appSettings."
+                            "AzureWebJobsStorage__credential",
+                            "host storage credential must be managedidentity",
+                        )
+                    )
+                if resource_principal is not None:
+                    if (
+                        resource_principal["kind"]
+                        == "user_assigned_managed_identity"
+                    ):
+                        if (
+                            not isinstance(client_id_setting, str)
+                            or client_id_setting.casefold()
+                            != str(
+                                resource_principal.get("client_id", "")
+                            ).casefold()
+                        ):
+                            findings.append(
+                                Finding(
+                                    "host_storage",
+                                    f"{path}.properties.siteConfig.appSettings."
+                                    "AzureWebJobsStorage__clientId",
+                                    "client ID must match the approved "
+                                    "user-assigned principal",
+                                )
+                            )
+                    elif client_id_setting is not None:
+                        findings.append(
+                            Finding(
+                                "host_storage",
+                                f"{path}.properties.siteConfig.appSettings."
+                                "AzureWebJobsStorage__clientId",
+                                "system-assigned identity must omit clientId",
+                            )
+                        )
+                deployment_present, deployment_auth = property_at_path(
+                    properties,
+                    (
+                        "functionAppConfig",
+                        "deployment",
+                        "storage",
+                        "authentication",
+                    ),
+                )
+                storage_present, deployment_storage = property_at_path(
+                    properties,
+                    (
+                        "functionAppConfig",
+                        "deployment",
+                        "storage",
+                    ),
+                )
+                if not (
+                    storage_present
+                    and isinstance(deployment_storage, dict)
+                    and deployment_storage.get("type")
+                    == "blobContainer"
+                    and valid_connection_target(
+                        deployment_storage.get("value")
+                    )
+                ):
+                    findings.append(
+                        Finding(
+                            "deployment_storage",
+                            f"{path}.properties.functionAppConfig.deployment."
+                            "storage",
+                            "deployment storage must use a "
+                            "credential-free HTTPS blob-container URL",
+                        )
+                    )
+                elif isinstance(account_name, str):
+                    parsed_storage = urlsplit(
+                        deployment_storage["value"]
+                    )
+                    if (
+                        parsed_storage.hostname is None
+                        or parsed_storage.hostname.casefold()
+                        .split(".", 1)[0]
+                        != account_name.casefold()
+                    ):
+                        findings.append(
+                            Finding(
+                                "deployment_storage",
+                                f"{path}.properties.functionAppConfig.deployment."
+                                "storage.value",
+                                "deployment storage URL must use the selected "
+                                "host storage account",
+                            )
+                        )
+                if not (
+                    deployment_present
+                    and isinstance(deployment_auth, dict)
+                    and resource_principal is not None
+                ):
+                    findings.append(
+                        Finding(
+                            "deployment_storage",
+                            f"{path}.properties.functionAppConfig.deployment."
+                            "storage.authentication",
+                            "deployment storage authentication is required",
+                        )
+                    )
+                elif (
+                    resource_principal["kind"]
+                    == "user_assigned_managed_identity"
+                ):
+                    if (
+                        deployment_auth.get("type")
+                        != "UserAssignedIdentity"
+                        or canonical_identity_id(
+                            str(
+                                deployment_auth.get(
+                                    "userAssignedIdentityResourceId",
+                                    ""
+                                )
+                            )
+                        )
+                        != canonical_identity_id(
+                            str(raw.get("identity_ref", ""))
+                        )
+                    ):
+                        findings.append(
+                            Finding(
+                                "deployment_storage",
+                                f"{path}.properties.functionAppConfig.deployment."
+                                "storage.authentication",
+                                "deployment storage must use the approved "
+                                "user-assigned identity",
+                            )
+                        )
+                elif (
+                    deployment_auth.get("type")
+                    != "SystemAssignedIdentity"
+                ):
+                    findings.append(
+                        Finding(
+                            "deployment_storage",
+                            f"{path}.properties.functionAppConfig.deployment."
+                            "storage.authentication",
+                            "deployment storage must use system-assigned identity",
+                        )
+                    )
             telemetry_auth = normalized_settings.get(
-                "applicationinsightsauthenticationstring", ""
+                "applicationinsights_authentication_string", ""
             )
-            telemetry_auth_valid = (
-                isinstance(telemetry_auth, str)
-                and "authorization=aad"
-                in telemetry_auth.casefold()
-                and "clientid="
-                in telemetry_auth.casefold()
-            )
+            auth_fields = parse_semicolon_settings(telemetry_auth)
+            telemetry_auth_valid = False
+            if (
+                isinstance(auth_fields, dict)
+                and auth_fields.get("authorization", "").casefold()
+                == "aad"
+                and resource_principal is not None
+            ):
+                if (
+                    resource_principal["kind"]
+                    == "system_assigned_managed_identity"
+                ):
+                    telemetry_auth_valid = (
+                        "clientid" not in auth_fields
+                    )
+                elif (
+                    resource_principal["kind"]
+                    == "user_assigned_managed_identity"
+                ):
+                    telemetry_auth_valid = (
+                        auth_fields.get("clientid", "").casefold()
+                        == str(
+                            resource_principal.get("client_id", "")
+                        ).casefold()
+                    )
             telemetry_ref = raw.get("application_insights_ref")
             telemetry_component_valid = False
+            telemetry_component_properties: dict[str, Any] | None = None
             if (
                 isinstance(telemetry_ref, str)
                 and isinstance(
@@ -1438,6 +2302,11 @@ def check_resources(
                             present
                             and local_auth_disabled is True
                         )
+                        telemetry_component_properties = (
+                            component_properties
+                            if telemetry_component_valid
+                            else None
+                        )
                     if telemetry_component_valid:
                         break
             telemetry_connection_valid = (
@@ -1453,30 +2322,119 @@ def check_resources(
                     and connection.get("auth_mode")
                     == "managed_identity"
                     and connection.get("stored_secret") is False
+                    and isinstance(
+                        connection.get("identity_ref"), str
+                    )
+                    and isinstance(raw.get("identity_ref"), str)
+                    and canonical_identity_id(
+                        connection["identity_ref"]
+                    )
+                    == canonical_identity_id(raw["identity_ref"])
                     for connection in inventory["connections"]
                 )
             )
+            telemetry_locator_seen = False
+            telemetry_locator_valid = True
             for setting_path, setting_fields in parsed_settings:
-                normalized_name = (
+                exact_name = setting_fields["name"].casefold()
+                compact_name = (
                     setting_fields["name"]
                     .casefold()
                     .replace("_", "")
                     .replace("-", "")
                 )
                 aad_connection_locator = (
-                    normalized_name
-                    == "applicationinsightsconnectionstring"
+                    exact_name
+                    in {
+                        "applicationinsights_connection_string",
+                        "appinsights_instrumentationkey",
+                    }
                     and telemetry_auth_valid
                     and telemetry_connection_valid
                 )
+                if exact_name in {
+                    "applicationinsights_connection_string",
+                    "appinsights_instrumentationkey",
+                }:
+                    telemetry_locator_seen = True
+                if aad_connection_locator and (
+                    telemetry_component_properties is None
+                ):
+                    aad_connection_locator = False
+                if aad_connection_locator:
+                    locator_name = setting_fields["name"].casefold()
+                    locator_value = setting_fields["value"]
+                    _, component_key = property_at_path(
+                        telemetry_component_properties,
+                        ("instrumentation_key_ref",),
+                    )
+                    if (
+                        not isinstance(component_key, str)
+                        or not component_key
+                    ):
+                        aad_connection_locator = False
+                    elif locator_name == "appinsights_instrumentationkey":
+                        aad_connection_locator = (
+                            locator_value == component_key
+                        )
+                    else:
+                        locator_fields = parse_semicolon_settings(
+                            locator_value
+                        )
+                        aad_connection_locator = (
+                            isinstance(locator_fields, dict)
+                            and locator_fields.get("instrumentationkey")
+                            == component_key
+                        )
+                        for locator_field, component_field in (
+                            ("ingestionendpoint", "ingestion_endpoint"),
+                            ("liveendpoint", "live_endpoint"),
+                        ):
+                            if (
+                                isinstance(locator_fields, dict)
+                                and locator_field in locator_fields
+                            ):
+                                endpoint = locator_fields[locator_field]
+                                _, expected_endpoint = property_at_path(
+                                    telemetry_component_properties,
+                                    (component_field,),
+                                )
+                                aad_connection_locator = (
+                                    aad_connection_locator
+                                    and valid_connection_target(endpoint)
+                                    and endpoint == expected_endpoint
+                                )
+                        for component_field in (
+                            "ingestion_endpoint",
+                            "live_endpoint",
+                        ):
+                            _, component_endpoint = property_at_path(
+                                telemetry_component_properties,
+                                (component_field,),
+                            )
+                            if (
+                                component_endpoint is not None
+                                and not valid_connection_target(
+                                    component_endpoint
+                                )
+                            ):
+                                aad_connection_locator = False
+                if exact_name in {
+                    "applicationinsights_connection_string",
+                    "appinsights_instrumentationkey",
+                }:
+                    telemetry_locator_valid = (
+                        telemetry_locator_valid
+                        and aad_connection_locator
+                    )
                 if not aad_connection_locator and (
                     any(
-                        marker in normalized_name
+                        marker in compact_name
                         for marker in policy[
                             "forbidden_credential_markers"
                         ]
                     )
-                    or normalized_name
+                    or compact_name
                     in policy[
                         "forbidden_exact_app_setting_names"
                     ]
@@ -1508,11 +2466,11 @@ def check_resources(
                         )
                     )
             if (
-                "applicationinsightsconnectionstring"
-                in normalized_names
+                telemetry_locator_seen
                 and not (
                     telemetry_auth_valid
                     and telemetry_connection_valid
+                    and telemetry_locator_valid
                 )
             ):
                 findings.append(
@@ -1569,6 +2527,62 @@ def check_resources(
                     "resource requires an approved package identity",
                 )
             )
+        if rule.get("requires_server_farm"):
+            farm_path = tuple(
+                rule["property_paths"]["server_farm"]
+            )
+            present, farm_reference = property_at_path(
+                properties, farm_path
+            )
+            matching_farms: list[dict[str, Any]] = []
+            if isinstance(farm_reference, str) and farm_reference:
+                farm_name = farm_reference.rstrip("/").rsplit("/", 1)[-1]
+                matching_farms = [
+                    candidate
+                    for candidate in require_list(
+                        inventory.get("resources"),
+                        "$.resources",
+                    )
+                    if isinstance(candidate, dict)
+                    and str(
+                        candidate.get("type", "")
+                    ).casefold()
+                    == "microsoft.web/serverfarms"
+                    and str(candidate.get("name", "")).casefold()
+                    == farm_name.casefold()
+                    and candidate.get("package") == package
+                ]
+            if (
+                not present
+                or not isinstance(farm_reference, str)
+                or not farm_reference
+                or len(matching_farms) != 1
+            ):
+                findings.append(
+                    Finding(
+                        "server_farm",
+                        f"{path}.properties.{'.'.join(farm_path)}",
+                        "Function app must reference exactly one approved "
+                        "same-package Flex server farm",
+                    )
+                )
+        if rule.get("requires_delivery_identity"):
+            delivery_findings, delivery_identities = (
+                check_event_delivery_identity(
+                    raw,
+                    inventory,
+                    rule,
+                    package,
+                    principals,
+                    path,
+                )
+            )
+            findings.extend(delivery_findings)
+            for delivery_identity in delivery_identities:
+                if isinstance(package, str):
+                    seen_identity_packages.setdefault(
+                        delivery_identity, set()
+                    ).add(package)
         findings.extend(
             prefix_findings(
                 inventory["product"],
@@ -1653,6 +2667,7 @@ def check_principals(
     allowed_kinds = set(policy["principal_kinds"])
     allowed_scopes = set(policy["principal_scope_classes"])
     principals: dict[str, dict[str, Any]] = {}
+    client_id_packages: dict[str, set[str]] = {}
     for index, value in enumerate(rows):
         path = f"$.principals[{index}]"
         if not isinstance(value, dict):
@@ -1668,12 +2683,29 @@ def check_principals(
             "scope_class",
             "scope_reference",
         }
-        if set(value) != required:
+        principal_kind = value.get("kind")
+        if (
+            not isinstance(principal_kind, str)
+            or principal_kind not in allowed_kinds
+        ):
+            findings.append(
+                Finding(
+                    "principal_kind",
+                    f"{path}.kind",
+                    "principal kind is not managed identity only",
+                )
+            )
+            expected_keys = required | {"client_id"}
+        elif principal_kind == "user_assigned_managed_identity":
+            expected_keys = required | {"client_id"}
+        else:
+            expected_keys = required
+        if set(value) != expected_keys:
             findings.append(
                 Finding(
                     "principal_keys",
                     path,
-                    f"principal keys must be {sorted(required)!r}",
+                    f"principal keys must be {sorted(expected_keys)!r}",
                 )
             )
             continue
@@ -1705,23 +2737,52 @@ def check_principals(
                 )
             )
         principals[canonical_id] = value
+        if value.get("kind") == "user_assigned_managed_identity":
+            client_id = value["client_id"]
+            if (
+                not isinstance(client_id, str)
+                or UUID_PATTERN.fullmatch(client_id) is None
+            ):
+                findings.append(
+                    Finding(
+                        "principal_client_id",
+                        f"{path}.client_id",
+                        "user-assigned client_id must be a UUID",
+                    )
+                )
+            if (
+                isinstance(client_id, str)
+                and UUID_PATTERN.fullmatch(client_id)
+                and isinstance(value.get("package"), str)
+            ):
+                canonical_client_id = client_id.casefold()
+                if canonical_client_id in client_id_packages:
+                    findings.append(
+                        Finding(
+                            "duplicate_principal",
+                            f"{path}.client_id",
+                            "client UUID is reused by another principal",
+                        )
+                    )
+                packages_for_client = client_id_packages.setdefault(
+                    canonical_client_id, set()
+                )
+                packages_for_client.add(value["package"])
+                if len(packages_for_client) > 1:
+                    findings.append(
+                        Finding(
+                            "shared_identity",
+                            f"{path}.client_id",
+                            f"client UUID is used by multiple packages "
+                            f"{sorted(packages_for_client)!r}",
+                        )
+                    )
         if value["approved"] is not True:
             findings.append(
                 Finding(
                     "unapproved_principal",
                     f"{path}.approved",
                     "new or changed principals must be explicitly approved",
-                )
-            )
-        if (
-            not isinstance(value["kind"], str)
-            or value["kind"] not in allowed_kinds
-        ):
-            findings.append(
-                Finding(
-                    "principal_kind",
-                    f"{path}.kind",
-                    "principal kind is not managed identity only",
                 )
             )
         if (
@@ -1841,40 +2902,72 @@ def check_connections(
                 )
             )
         target = value["target"]
-        if (
-            not isinstance(target, str)
-            or not target
-            or target != target.strip()
-            or (
-                target.casefold().startswith(("http:", "https:"))
-                and not target.casefold().startswith("https://")
-            )
-            or (
-                "://" in target
-                and (
-                    not target.casefold().startswith("https://")
-                    or url_has_forbidden_credential(target)
-                )
-            )
-            or (
-                "://" not in target
-                and url_has_forbidden_credential(target)
-            )
-            or (
-                "://" not in target
-                and re.fullmatch(
-                    r"[A-Za-z0-9][A-Za-z0-9._:/-]*",
-                    target,
-                )
-                is None
-            )
-        ):
+        target_valid = valid_connection_target(target)
+        if not target_valid:
             findings.append(
                 Finding(
                     "connection_target",
                     f"{path}.target",
                     "target must be a bounded symbolic name or "
                     "credential-free HTTPS URL",
+                )
+            )
+        resolved_targets = []
+        resources = inventory.get("resources")
+        if not isinstance(resources, list):
+            resources = []
+        if isinstance(target, str) and "://" not in target:
+            resource_name = (
+                target.rstrip("/").rsplit("/", 1)[-1]
+                if target.startswith("/")
+                else target
+            )
+            resolved_targets = [
+                resource
+                for resource in resources
+                if isinstance(resource, dict)
+                and isinstance(resource.get("name"), str)
+                and resource["name"].casefold()
+                == resource_name.casefold()
+            ]
+            if len(resolved_targets) != 1:
+                findings.append(
+                    Finding(
+                        "connection_target",
+                        f"{path}.target",
+                        "symbolic target must resolve to exactly one "
+                        "approved resource",
+                    )
+                )
+        effective_public = (
+            bool(isinstance(target, str) and "://" in target)
+            if not resolved_targets
+            else resource_public_exposure(resolved_targets[0])
+        )
+        if target_valid and effective_public:
+            if (
+                value.get("public_endpoint") is not True
+                or value.get("authorized") is not True
+            ):
+                findings.append(
+                    Finding(
+                        "connection_public_exposure",
+                        path,
+                        "a public target requires public_endpoint=true "
+                        "and authorized=true",
+                    )
+                )
+        elif (
+            target_valid
+            and resolved_targets
+            and value.get("public_endpoint") is True
+        ):
+            findings.append(
+                Finding(
+                    "connection_public_exposure",
+                    path,
+                    "connection claims public exposure but the resolved "
+                    "resource is not public",
                 )
             )
         principal = (
@@ -2126,6 +3219,35 @@ def check_knowledge_and_steps(
                     )
                 )
             if (
+                not isinstance(record.get("id"), str)
+                or not record.get("id")
+            ):
+                findings.append(
+                    Finding(
+                        "knowledge_fields",
+                        f"{path}.id",
+                        "knowledge id must be a non-empty string",
+                    )
+                )
+            if (
+                isinstance(kind, str)
+                and kind in {
+                    "resource_type_signal_catalog",
+                    "provider_contract_fact",
+                }
+                and (
+                    not isinstance(record.get("resource_type"), str)
+                    or not record.get("resource_type")
+                )
+            ):
+                findings.append(
+                    Finding(
+                        "knowledge_fields",
+                        f"{path}.resource_type",
+                        "resource_type must be a non-empty string",
+                    )
+                )
+            if (
                 kind == "resource_type_signal_catalog"
                 and (
                     not isinstance(record.get("signals"), list)
@@ -2226,6 +3348,17 @@ def check_knowledge_and_steps(
                         path,
                         "deployment step fields must be id, kind, trusted "
                         "and source",
+                    )
+                )
+            if (
+                not isinstance(step.get("id"), str)
+                or not step.get("id")
+            ):
+                findings.append(
+                    Finding(
+                        "step_fields",
+                        f"{path}.id",
+                        "step id must be a non-empty string",
                     )
                 )
             if (
