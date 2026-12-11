@@ -329,6 +329,39 @@ class ConformanceTests(unittest.TestCase):
         )
         self.assert_fails(hidden_kind, "resource_kind")
 
+    def test_non_printable_ascii_aliases_cannot_replace_controls(
+        self,
+    ) -> None:
+        for alias in ("property", "kind", "sku", "setting"):
+            with self.subTest(alias=alias):
+                inventory = self.inventory()
+                if alias == "property":
+                    properties = inventory["resources"][0]["properties"]
+                    properties.pop("allowSharedKeyAccess")
+                    properties[
+                        "allowShared" + chr(0x212A) + "eyAccess"
+                    ] = False
+                elif alias == "kind":
+                    inventory["resources"][0]["kind"] = (
+                        chr(0x017F) + "torageV2"
+                    )
+                elif alias == "sku":
+                    inventory["resources"][0]["sku"]["Name"] = (
+                        chr(0x017F) + "tandard_LRS"
+                    )
+                else:
+                    app_setting(
+                        inventory,
+                        "AzureWebJobsStorage__accountName",
+                    )["name"] = (
+                        "AzureWebJob"
+                        + chr(0x017F)
+                        + "Storage__accountName"
+                    )
+                self.assert_fails(
+                    inventory, "non_printable_ascii"
+                )
+
     def test_effective_and_summary_skus_cannot_conflict(self) -> None:
         nested = self.inventory()
         nested["resources"][0]["properties"]["sku"] = {
@@ -638,6 +671,28 @@ class ConformanceTests(unittest.TestCase):
         self.assert_fails(
             missing_queue, "event_delivery_destination"
         )
+        for invalid_queue in ("Q!! BAD", "  x  ", "ab", "a--b"):
+            invalid_queue_name = copy.deepcopy(inventory)
+            invalid_queue_name["resources"][-1]["properties"][
+                "deliveryWithResourceIdentity"
+            ]["destination"]["properties"]["queueName"] = invalid_queue
+            self.assert_fails(
+                invalid_queue_name,
+                "event_delivery_destination",
+            )
+        extra_delivery_field = copy.deepcopy(inventory)
+        extra_delivery_field["resources"][-1]["properties"][
+            "deliveryWithResourceIdentity"
+        ]["unreviewed"] = True
+        self.assert_fails(extra_delivery_field, "event_delivery")
+        extra_destination_field = copy.deepcopy(inventory)
+        extra_destination_field["resources"][-1]["properties"][
+            "deliveryWithResourceIdentity"
+        ]["destination"]["properties"]["unreviewed"] = True
+        self.assert_fails(
+            extra_destination_field,
+            "event_delivery_destination",
+        )
         wrong_destination_type = copy.deepcopy(inventory)
         wrong_destination_type["resources"][-1]["properties"][
             "deliveryWithResourceIdentity"
@@ -822,6 +877,32 @@ class ConformanceTests(unittest.TestCase):
         secret = self.inventory()
         secret["resources"][0]["properties"]["connectionString"] = "stored"
         self.assert_fails(secret, "stored_secret")
+        for credential_key in (
+            "publishingPassword",
+            "accessKey",
+            "accountKey",
+            "apiKey",
+            "clientSecret",
+            "sasToken",
+        ):
+            with self.subTest(credential_key=credential_key):
+                credential_property = self.inventory()
+                credential_property["resources"][0]["properties"][
+                    credential_key
+                ] = "synthetic-credential"
+                self.assert_fails(
+                    credential_property, "stored_secret"
+                )
+        nested_credential = self.inventory()
+        nested_credential["resources"][1]["properties"]["siteConfig"][
+            "azureStorageAccounts"
+        ] = {
+            "share": {
+                "type": "AzureFiles",
+                "accessKey": "synthetic-credential",
+            }
+        }
+        self.assert_fails(nested_credential, "stored_secret")
         connection = self.inventory()
         connection["connections"][0]["stored_secret"] = True
         self.assert_fails(connection, "stored_secret")
@@ -878,6 +959,14 @@ class ConformanceTests(unittest.TestCase):
             "https://service.example:not-a-port/path",
             "https:/service.example/path",
             "https://service .example/path",
+            "https://service.example/path with space",
+            "https://ser\tvice.example/path",
+            "https://service.example:1/path",
+            "https://service.example:443/path",
+            "https://service.example//path",
+            "https://service.example/path%09part",
+            "https://service.example/path%00part",
+            "https://service.example/path%2F%2Fpart",
             "https://service.example?",
             "https://service.example#",
             (
@@ -1483,6 +1572,26 @@ class ConformanceTests(unittest.TestCase):
         self.assert_fails(
             malformed_blob_uri, "host_storage"
         )
+        for selector in (
+            "queueServiceUri",
+            "tableServiceUri",
+            "serviceUri",
+        ):
+            with self.subTest(selector=selector):
+                extra_selector = copy.deepcopy(inventory)
+                extra_selector["resources"][1]["properties"]["siteConfig"][
+                    "appSettings"
+                ].append(
+                    {
+                        "name": (
+                            "AzureWebJobsStorage__" + selector
+                        ),
+                        "value": (
+                            "https://augur-state.blob.core.windows.net"
+                        ),
+                    }
+                )
+                self.assert_fails(extra_selector, "host_storage")
         conflicting_identity = copy.deepcopy(inventory)
         conflicting_identity["resources"][1]["properties"][
             "siteConfig"

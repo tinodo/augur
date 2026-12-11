@@ -330,6 +330,8 @@
     "token",
     "connectionstring",
     "apikey",
+    "accesskey",
+    "clientsecret",
     "sharedkey",
     "accountkey",
     "sas"

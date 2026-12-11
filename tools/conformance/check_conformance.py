@@ -11,7 +11,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -125,6 +125,41 @@ def require_string(value: Any, path: str) -> str:
     if not isinstance(value, str) or not value:
         raise ConformanceError(f"{path}: expected a non-empty string")
     return value
+
+
+def invalid_json_text_findings(
+    value: Any, path: str = "$"
+) -> list[Finding]:
+    findings: list[Finding] = []
+    if isinstance(value, dict):
+        for key, child in value.items():
+            key_text = str(key)
+            child_path = f"{path}.{key_text}"
+            if any(not 0x20 <= ord(character) <= 0x7E for character in key_text):
+                findings.append(
+                    Finding(
+                        "non_printable_ascii",
+                        child_path,
+                        "JSON keys must contain printable ASCII only",
+                    )
+                )
+            findings.extend(invalid_json_text_findings(child, child_path))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            findings.extend(
+                invalid_json_text_findings(child, f"{path}[{index}]")
+            )
+    elif isinstance(value, str) and any(
+        not 0x20 <= ord(character) <= 0x7E for character in value
+    ):
+        findings.append(
+            Finding(
+                "non_printable_ascii",
+                path,
+                "JSON values must contain printable ASCII only",
+            )
+        )
+    return findings
 
 
 def canonical_scalar(value: Any) -> str:
@@ -491,6 +526,21 @@ def url_has_forbidden_credential(value: str) -> bool:
 def valid_connection_target(value: Any) -> bool:
     if not isinstance(value, str) or not value or value != value.strip():
         return False
+    if (
+        not value.isascii()
+        or "\\" in value
+        or any(
+            character.isspace() or ord(character) < 0x20 or ord(character) == 0x7F
+            for character in value
+        )
+        or any(
+            character.isspace()
+            or ord(character) < 0x20
+            or ord(character) == 0x7F
+            for character in unquote(value)
+        )
+    ):
+        return False
     if "://" not in value:
         if value.casefold().startswith(("http:", "https:")):
             return False
@@ -524,13 +574,27 @@ def valid_connection_target(value: Any) -> bool:
         or "?" in value
         or "#" in value
         or url_has_forbidden_credential(value)
+        or "//" in parsed.path
+        or "//" in unquote(parsed.path)
     ):
         return False
-    return port is None or 1 <= port <= 65535
+    return port is None
 
 
 def valid_entra_identifier(value: Any) -> bool:
-    if not isinstance(value, str) or not value.strip():
+    if (
+        not isinstance(value, str)
+        or not value
+        or not value.isascii()
+        or "\\" in value
+        or any(character.isspace() for character in value)
+        or any(
+            character.isspace()
+            or ord(character) < 0x20
+            or ord(character) == 0x7F
+            for character in unquote(value)
+        )
+    ):
         return False
     if UUID_PATTERN.fullmatch(value):
         return True
@@ -544,6 +608,7 @@ def valid_entra_identifier(value: Any) -> bool:
             and parsed.netloc != ""
             and value == value.strip()
             and not any(character.isspace() for character in parsed.netloc)
+            and parsed.port is None
             and not parsed.query
             and not parsed.fragment
             and "?" not in value
@@ -649,6 +714,10 @@ def product_policy(
 
 def validate_policy(policy_value: Any) -> dict[str, Any]:
     policy = require_dict(policy_value, "policy")
+    if invalid_json_text_findings(policy, "policy"):
+        raise ConformanceError(
+            "policy: keys and values must contain printable ASCII only"
+        )
     required = {
         "schema_version",
         "plan_version",
@@ -1142,8 +1211,20 @@ def check_event_delivery_identity(
             )
         )
         return findings, identity_ids
-    identity = delivery.get("identity")
-    destination = delivery.get("destination")
+    delivery_fields = case_insensitive_fields(
+        delivery, {"identity", "destination"}
+    )
+    if delivery_fields is None:
+        findings.append(
+            Finding(
+                "event_delivery",
+                f"{path}.properties.deliveryWithResourceIdentity",
+                "managed delivery fields must be exactly identity and destination",
+            )
+        )
+        return findings, identity_ids
+    identity = delivery_fields["identity"]
+    destination = delivery_fields["destination"]
     if not isinstance(identity, dict):
         findings.append(
             Finding(
@@ -1153,7 +1234,20 @@ def check_event_delivery_identity(
             )
         )
     else:
-        identity_type = identity.get("type")
+        identity_fields = case_insensitive_fields(
+            identity, {"type", "userAssignedIdentity"}
+        )
+        if identity_fields is None:
+            findings.append(
+                Finding(
+                    "event_delivery_identity",
+                    f"{path}.properties.deliveryWithResourceIdentity.identity",
+                    "identity fields must be exactly type and "
+                    "userAssignedIdentity",
+                )
+            )
+            return findings, identity_ids
+        identity_type = identity_fields["type"]
         if identity_type not in rule["delivery_identity_types"]:
             findings.append(
                 Finding(
@@ -1162,7 +1256,7 @@ def check_event_delivery_identity(
                     f"identity type {identity_type!r} is not allowed",
                 )
             )
-        user_assigned = identity.get("userAssignedIdentity")
+        user_assigned = identity_fields["userassignedidentity"]
         if (
             identity_type == "UserAssigned"
             and (
@@ -1281,7 +1375,19 @@ def check_event_delivery_identity(
             )
         )
         return findings, identity_ids
-    endpoint_type = destination.get("endpointType")
+    destination_fields = case_insensitive_fields(
+        destination, {"endpointType", "properties"}
+    )
+    if destination_fields is None:
+        findings.append(
+            Finding(
+                "event_delivery_destination",
+                f"{path}.properties.deliveryWithResourceIdentity.destination",
+                "destination fields must be exactly endpointType and properties",
+            )
+        )
+        return findings, identity_ids
+    endpoint_type = destination_fields["endpointtype"]
     if endpoint_type not in rule["delivery_endpoint_types"]:
         findings.append(
             Finding(
@@ -1291,7 +1397,7 @@ def check_event_delivery_identity(
                 f"endpoint type {endpoint_type!r} is not allowed",
             )
         )
-    destination_properties = destination.get("properties")
+    destination_properties = destination_fields["properties"]
     if not isinstance(destination_properties, dict):
         findings.append(
             Finding(
@@ -1303,7 +1409,26 @@ def check_event_delivery_identity(
         )
         return findings, identity_ids
     if endpoint_type == "WebHook":
-        endpoint_url = destination_properties.get("endpointUrl")
+        webhook_fields = case_insensitive_fields(
+            destination_properties,
+            {
+                "endpointUrl",
+                "minimumTlsVersionAllowed",
+                "azureActiveDirectoryApplicationIdOrUri",
+                "azureActiveDirectoryTenantId",
+            },
+        )
+        if webhook_fields is None:
+            findings.append(
+                Finding(
+                    "event_delivery_destination",
+                    f"{path}.properties.deliveryWithResourceIdentity.destination."
+                    "properties",
+                    "webhook destination fields do not match the provider contract",
+                )
+            )
+            return findings, identity_ids
+        endpoint_url = webhook_fields["endpointurl"]
         if not (
             isinstance(endpoint_url, str)
             and endpoint_url.casefold().startswith("https://")
@@ -1317,7 +1442,7 @@ def check_event_delivery_identity(
                     "webhook endpoint must be credential-free HTTPS",
                 )
             )
-        tls = destination_properties.get("minimumTlsVersionAllowed")
+        tls = webhook_fields["minimumtlsversionallowed"]
         if tls != "1.2":
             findings.append(
                 Finding(
@@ -1331,7 +1456,7 @@ def check_event_delivery_identity(
             "azureActiveDirectoryApplicationIdOrUri",
             "azureActiveDirectoryTenantId",
         ):
-            binding = destination_properties.get(key)
+            binding = webhook_fields[key.casefold()]
             if (
                 not isinstance(binding, str)
                 or not binding.strip()
@@ -1344,9 +1469,9 @@ def check_event_delivery_identity(
                         "Entra application and tenant binding is required",
                     )
                 )
-        app_binding = destination_properties.get(
-            "azureActiveDirectoryApplicationIdOrUri"
-        )
+        app_binding = webhook_fields[
+            "azureactivedirectoryapplicationidoruri"
+        ]
         if (
             isinstance(app_binding, str)
             and app_binding
@@ -1360,9 +1485,7 @@ def check_event_delivery_identity(
                     "Entra application binding must be a UUID or URI",
                 )
             )
-        tenant = destination_properties.get(
-            "azureActiveDirectoryTenantId"
-        )
+        tenant = webhook_fields["azureactivedirectorytenantid"]
         if (
             isinstance(tenant, str)
             and UUID_PATTERN.fullmatch(tenant) is None
@@ -1376,7 +1499,28 @@ def check_event_delivery_identity(
                 )
             )
     else:
-        resource_id = destination_properties.get("resourceId")
+        expected_properties = {
+            "resourceId"
+        }
+        if endpoint_type == "StorageQueue":
+            expected_properties.add("queueName")
+        elif endpoint_type == "StorageBlob":
+            expected_properties.add("blobContainerName")
+        provider_fields = case_insensitive_fields(
+            destination_properties, expected_properties
+        )
+        if provider_fields is None:
+            findings.append(
+                Finding(
+                    "event_delivery_destination",
+                    f"{path}.properties.deliveryWithResourceIdentity.destination."
+                    "properties",
+                    f"{endpoint_type!r} destination fields do not match the "
+                    "provider contract",
+                )
+            )
+            return findings, identity_ids
+        resource_id = provider_fields["resourceid"]
         if not (
             isinstance(resource_id, str)
             and destination_resource_matches_endpoint(
@@ -1396,9 +1540,11 @@ def check_event_delivery_identity(
             endpoint_type == "StorageQueue"
             and (
                 not isinstance(
-                    destination_properties.get("queueName"), str
+                    provider_fields.get("queuename"), str
                 )
-                or not destination_properties["queueName"].strip()
+                or not valid_blob_container_name(
+                    provider_fields.get("queuename")
+                )
             )
         ):
             findings.append(
@@ -1433,26 +1579,25 @@ def check_event_delivery_identity(
                 )
             )
         else:
-            dead_rule = dict(rule)
-            dead_rule["delivery_endpoint_types"] = ["StorageBlob"]
-            managed_dead = dict(dead_delivery)
-            if any(
-                str(key).casefold() == "destination"
-                for key in managed_dead
-            ):
+            dead_fields = case_insensitive_fields(
+                dead_delivery, {"identity", "deadLetterDestination"}
+            )
+            if dead_fields is None:
                 findings.append(
                     Finding(
                         "event_delivery",
-                        f"{path}.properties.deadLetterWithResourceIdentity."
-                        "destination",
-                        "dead-letter delivery must use "
+                        f"{path}.properties.deadLetterWithResourceIdentity",
+                        "dead-letter fields must be exactly identity and "
                         "deadLetterDestination",
                     )
                 )
-            _, managed_destination = property_at_path(
-                managed_dead, ("deadLetterDestination",)
-            )
-            managed_dead["destination"] = managed_destination
+                return findings, identity_ids
+            dead_rule = dict(rule)
+            dead_rule["delivery_endpoint_types"] = ["StorageBlob"]
+            managed_dead = {
+                "identity": dead_fields["identity"],
+                "destination": dead_fields["deadletterdestination"],
+            }
             dead_raw = {
                 **raw,
                 "properties": {
@@ -1471,18 +1616,33 @@ def check_event_delivery_identity(
             identity_ids.update(dead_identities)
             dead_destination = managed_dead.get("destination")
             if isinstance(dead_destination, dict):
-                dead_properties = dead_destination.get("properties")
+                normalized_dead_destination = case_insensitive_fields(
+                    dead_destination, {"endpointType", "properties"}
+                )
+                dead_endpoint_type = (
+                    normalized_dead_destination.get("endpointtype")
+                    if normalized_dead_destination is not None
+                    else None
+                )
+                dead_properties = (
+                    normalized_dead_destination.get("properties")
+                    if normalized_dead_destination is not None
+                    else None
+                )
                 if (
-                    dead_destination.get("endpointType")
-                    == "StorageBlob"
+                    dead_endpoint_type == "StorageBlob"
                     and (
                         not isinstance(dead_properties, dict)
-                        or not isinstance(
-                            dead_properties.get("blobContainerName"),
-                            str,
+                        or case_insensitive_fields(
+                            dead_properties,
+                            {"resourceId", "blobContainerName"},
                         )
+                        is None
                         or not valid_blob_container_name(
-                            dead_properties["blobContainerName"]
+                            case_insensitive_fields(
+                                dead_properties,
+                                {"resourceId", "blobContainerName"},
+                            )["blobcontainername"]
                         )
                     )
                 ):
@@ -1602,6 +1762,13 @@ def check_resources(
     forbidden_properties = {
         item.casefold().replace("_", "").replace("-", "")
         for item in policy["forbidden_capacity_properties"]
+    }
+    forbidden_credential_markers = {
+        normalized_identifier(item)
+        for item in policy["forbidden_credential_markers"]
+    }
+    approved_security_keys = {
+        "allowsharedkeyaccess",
     }
     seen_identity_packages: dict[str, set[str]] = {}
     products = require_dict(policy["products"], "policy.products")
@@ -1984,7 +2151,10 @@ def check_resources(
                         f"{key} has a forbidden active value",
                     )
                 )
-            if "secret" in normalized or "connectionstring" in normalized:
+            if any(
+                marker in normalized
+                for marker in forbidden_credential_markers
+            ) and normalized not in approved_security_keys:
                 findings.append(
                     Finding(
                         "stored_secret",
@@ -2238,6 +2408,30 @@ def check_resources(
                 ]
                 for _, setting_fields in parsed_settings
             }
+            allowed_host_storage_names = {
+                "azurewebjobsstorage__accountname",
+                "azurewebjobsstorage__credential",
+                "azurewebjobsstorage__clientid",
+                "azurewebjobsstorage__blobserviceuri",
+                "azurewebjobsstorage__managedidentityresourceid",
+            }
+            if (
+                resource_type.casefold() == "microsoft.web/sites"
+                and any(
+                    name.startswith("azurewebjobsstorage__")
+                    and name not in allowed_host_storage_names
+                    for name in normalized_settings
+                )
+            ):
+                findings.append(
+                    Finding(
+                        "host_storage",
+                        f"{path}.properties.siteConfig.appSettings",
+                        "Function host storage selectors must use only "
+                        "approved account, credential, identity and Blob "
+                        "endpoint fields",
+                    )
+                )
             resource_principal = (
                 principals.get(
                     canonical_identity_id(raw["identity_ref"])
@@ -3727,7 +3921,8 @@ def evaluate(
 ) -> list[Finding]:
     policy = validate_policy(policy_value)
     inventory = require_dict(inventory_value, "inventory")
-    findings = check_root(inventory, policy)
+    findings = invalid_json_text_findings(inventory)
+    findings.extend(check_root(inventory, policy))
     product = inventory.get("product")
     if not isinstance(product, str):
         findings.append(
