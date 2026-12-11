@@ -1,0 +1,189 @@
+{
+  "schema_version": 1,
+  "plan_version": "1.4",
+  "environment_class": "development",
+  "network_profile": "development_public",
+  "zero_network_metrics": [
+    "private_endpoints",
+    "solution_vnets",
+    "nat_gateways",
+    "private_dns_zones",
+    "azure_monitor_private_link_scopes",
+    "dedicated_agent_pools",
+    "firewalls",
+    "vpn_gateways",
+    "always_ready_instances",
+    "provisioned_ai_capacity"
+  ],
+  "products": {
+    "augur": {
+      "prefix": "augur-",
+      "packages": [
+        "brain",
+        "hands",
+        "scope-controller",
+        "librarian",
+        "registrar",
+        "core"
+      ]
+    },
+    "herald": {
+      "prefix": "herald-",
+      "packages": [
+        "feed-controller",
+        "sanitizer",
+        "archive",
+        "core"
+      ]
+    }
+  },
+  "resources": {
+    "microsoft.storage/storageaccounts": {
+      "kinds": [
+        "StorageV2"
+      ],
+      "skus": [
+        "Standard_LRS"
+      ],
+      "requires_identity": false,
+      "minimum_tls_version": "TLS1_2",
+      "requires_https": true,
+      "shared_key_access": false,
+      "public_network_access": "Enabled"
+    },
+    "microsoft.storage/storageaccounts/blobservices/containers": {
+      "kinds": [],
+      "skus": []
+    },
+    "microsoft.storage/storageaccounts/queueservices/queues": {
+      "kinds": [],
+      "skus": []
+    },
+    "microsoft.storage/storageaccounts/tableservices/tables": {
+      "kinds": [],
+      "skus": []
+    },
+    "microsoft.eventgrid/systemtopics": {
+      "kinds": [],
+      "skus": []
+    },
+    "microsoft.eventgrid/topics": {
+      "kinds": [],
+      "skus": [
+        "Basic"
+      ],
+      "disable_local_auth": true,
+      "public_network_access": "Enabled"
+    },
+    "microsoft.eventgrid/systemtopics/eventsubscriptions": {
+      "kinds": [],
+      "skus": []
+    },
+    "microsoft.eventgrid/topics/eventsubscriptions": {
+      "kinds": [],
+      "skus": []
+    },
+    "microsoft.web/serverfarms": {
+      "kinds": [
+        "linux"
+      ],
+      "skus": [
+        "FC1"
+      ]
+    },
+    "microsoft.web/sites": {
+      "kinds": [
+        "functionapp,linux"
+      ],
+      "skus": [],
+      "requires_identity": true,
+      "minimum_tls_version": "1.2",
+      "public_network_access": "Enabled"
+    },
+    "microsoft.managedidentity/userassignedidentities": {
+      "kinds": [],
+      "skus": []
+    },
+    "microsoft.operationalinsights/workspaces": {
+      "kinds": [],
+      "skus": [
+        "PerGB2018"
+      ],
+      "public_network_access": "Enabled"
+    },
+    "microsoft.insights/components": {
+      "kinds": [
+        "web"
+      ],
+      "skus": []
+    },
+    "microsoft.insights/diagnosticsettings": {
+      "kinds": [],
+      "skus": []
+    }
+  },
+  "forbidden_resource_type_prefixes": [
+    "microsoft.network/privateendpoints",
+    "microsoft.network/virtualnetworks",
+    "microsoft.network/natgateways",
+    "microsoft.network/firewallpolicies",
+    "microsoft.network/azurefirewalls",
+    "microsoft.network/privatednszones",
+    "microsoft.network/vpngateways",
+    "microsoft.insights/privatelinkscopes",
+    "microsoft.cognitiveservices/accounts/deployments"
+  ],
+  "forbidden_capacity_properties": [
+    "alwaysready",
+    "alwaysreadyinstancecount",
+    "prewarmedinstancecount",
+    "minimumelasticinstancecount",
+    "provisionedconcurrency",
+    "provisionedcapacity",
+    "provisionedthroughput",
+    "dedicatedagentpoolid",
+    "privateendpointconnections",
+    "privatelinkserviceconnectionstate",
+    "virtualnetworksubnetid",
+    "subnetresourceid"
+  ],
+  "approved_modules": [],
+  "principal_kinds": [
+    "system_assigned_managed_identity",
+    "user_assigned_managed_identity"
+  ],
+  "principal_scope_classes": [
+    "resource",
+    "resource_group",
+    "subscription_read_only"
+  ],
+  "connection_auth_modes": [
+    "managed_identity"
+  ],
+  "allowed_knowledge_kinds": [
+    "resource_type_signal_catalog",
+    "provider_contract_fact",
+    "generic_operation"
+  ],
+  "allowed_knowledge_provenance": [
+    "microsoft_documentation",
+    "provider_metadata",
+    "repository_contract"
+  ],
+  "forbidden_knowledge_properties": [
+    "alert_kind_mapping",
+    "resource_kind_to_alert",
+    "preset_threshold",
+    "recommended_threshold",
+    "static_recommendation",
+    "holdout",
+    "synthetic_card"
+  ],
+  "allowed_deployment_steps": [
+    "validate_resolved_template",
+    "compare_deployment_inventory",
+    "compute_artifact_digest",
+    "review_policy_output",
+    "publish_pass_fail"
+  ]
+}
