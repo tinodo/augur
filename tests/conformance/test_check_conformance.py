@@ -960,6 +960,15 @@ class ConformanceTests(unittest.TestCase):
             extra_destination_field,
             "event_delivery_destination",
         )
+        for invalid_endpoint_type in ([], {}):
+            malformed_endpoint_type = copy.deepcopy(inventory)
+            malformed_endpoint_type["resources"][-1]["properties"][
+                "deliveryWithResourceIdentity"
+            ]["destination"]["endpointType"] = invalid_endpoint_type
+            self.assert_fails(
+                malformed_endpoint_type,
+                "event_delivery_destination",
+            )
         wrong_destination_type = copy.deepcopy(inventory)
         wrong_destination_type["resources"][-1]["properties"][
             "deliveryWithResourceIdentity"
@@ -1062,6 +1071,8 @@ class ConformanceTests(unittest.TestCase):
             "api://0x7f000001",
             "api://127.0x1",
             "api://augur/..;/admin",
+            'api://augur/path<script>"|',
+            "api://augur/sig=raw",
         ):
             invalid_webhook = copy.deepcopy(valid_webhook)
             invalid_webhook["resources"][-1]["properties"][
@@ -1149,6 +1160,10 @@ class ConformanceTests(unittest.TestCase):
         self.assert_fails(
             wrong_parent_arm, "connection_target"
         )
+        case_parent_ref = self.inventory()
+        for child in case_parent_ref["resources"][2:4]:
+            child["parent_ref"] = "AUGUR-BRAIN"
+        self.assertEqual(self.findings(case_parent_ref), [])
 
     def test_flex_consumption_plan_shape_passes_exactly(self) -> None:
         inventory = self.inventory()
@@ -1304,6 +1319,13 @@ class ConformanceTests(unittest.TestCase):
         }
         self.assert_fails(
             flat_function_setting_path, "stored_secret"
+        )
+        arbitrary_locator_name = self.inventory()
+        arbitrary_locator_name["resources"][1]["properties"][
+            "name"
+        ] = "APPLICATIONINSIGHTS_CONNECTION_STRING"
+        self.assert_fails(
+            arbitrary_locator_name, "stored_secret"
         )
         for metadata_field, metadata_value in (
             ("tags", {"accessKey": "synthetic"}),
@@ -1500,9 +1522,11 @@ class ConformanceTests(unittest.TestCase):
             "https://service.example/..;/admin",
             "https://service.example/.;/admin",
             "https://service.example/v1;code=synthetic",
+            'https://service.example/path<script>"|',
             "https://service.example/token/abc",
             "https://service.example/ApiKey=raw",
             "https://service.example/token=raw/sig=raw",
+            "https://service.example/api_key=raw",
             "https://service.example/..%3B/a%40b%3Ac%3Dd",
             "ftp:attacker.example",
             "https://service.example?",
@@ -1838,6 +1862,29 @@ class ConformanceTests(unittest.TestCase):
             invalid_provider_namespace,
             "principal_scope_reference",
         )
+        for invalid_resource_id in (
+            (
+                f"/subscriptions/{subscription_id}/resourceGroups/rg/"
+                "providers/a.-/type/name"
+            ),
+            (
+                f"/subscriptions/{subscription_id}/resourceGroups/rg/"
+                "providers/Microsoft.Storage/()/name"
+            ),
+            (
+                f"/subscriptions/{subscription_id}/resourceGroups/rg/"
+                "providers/Microsoft.Storage/storageAccounts/acct/"
+                "providers/notaprovider/foo/bar"
+            ),
+        ):
+            invalid_arm_shape = self.inventory()
+            invalid_arm_shape["principals"][0]["scope_class"] = "resource"
+            invalid_arm_shape["principals"][0][
+                "scope_reference"
+            ] = invalid_resource_id
+            self.assert_fails(
+                invalid_arm_shape, "principal_scope_reference"
+            )
 
     def test_identity_arm_ids_are_canonicalized_by_case(self) -> None:
         inventory = self.inventory()
@@ -1951,6 +1998,8 @@ class ConformanceTests(unittest.TestCase):
             "AzureWebJobs%53torage__queueServiceUri",
             "AzureWebJobs%53torage:tableServiceUri",
             "APPLICATIONINSIGHTS_AUTHENTICATION_%53TRING",
+            "ApplicationInsights__InstrumentationKey",
+            "ApplicationInsights:InstrumentationKey",
         ):
             with self.subTest(setting_name=setting_name):
                 unexpected_host_selector = self.inventory()
@@ -1979,6 +2028,22 @@ class ConformanceTests(unittest.TestCase):
                     unexpected_host_selector,
                     expected_code,
                 )
+        inline_instrumentation_key = self.inventory()
+        inline_instrumentation_key["resources"][1]["properties"][
+            "siteConfig"
+        ]["appSettings"].append(
+            {
+                "name": "CUSTOM_TELEMETRY",
+                "value": (
+                    "InstrumentationKey="
+                    + synthetic_uuid(103)
+                    + ";IngestionEndpoint=https://westeurope.example/"
+                ),
+            }
+        )
+        self.assert_fails(
+            inline_instrumentation_key, "stored_secret"
+        )
         conflicting_host_selector = self.inventory()
         conflicting_host_selector["resources"][1]["properties"][
             "siteConfig"

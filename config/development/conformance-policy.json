@@ -350,13 +350,16 @@
   "forbidden_exact_app_setting_names": [
     "azurewebjobsstorage",
     "azurewebjobsdashboard",
-    "appinsightsinstrumentationkey"
+    "appinsightsinstrumentationkey",
+    "applicationinsightsinstrumentationkey",
+    "instrumentationkey"
   ],
   "forbidden_credential_value_markers": [
     "accountkey=",
     "sharedaccesssignature=",
     "password=",
     "secret=",
+    "instrumentationkey=",
     "access_token=",
     "bearer "
   ],

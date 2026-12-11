@@ -19,7 +19,12 @@ DEFAULT_POLICY = ROOT / "config" / "development" / "conformance-policy.json"
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 ARM_SEGMENT = re.compile(r"^[A-Za-z0-9._()-]+$")
 ARM_PROVIDER_NAMESPACE = re.compile(
-    r"^[A-Za-z][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)+$"
+    r"^[A-Za-z][A-Za-z0-9]*"
+    r"(?:-[A-Za-z0-9]+)*"
+    r"(?:\.[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*)+$"
+)
+ARM_RESOURCE_TYPE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*$"
 )
 DNS_LABEL = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
@@ -377,6 +382,32 @@ def effective_property_path(
     return tuple(selected)
 
 
+def valid_arm_provider_chain(parts: list[str]) -> bool:
+    if (
+        len(parts) < 3
+        or ARM_PROVIDER_NAMESPACE.fullmatch(parts[0]) is None
+    ):
+        return False
+    index = 1
+    while index < len(parts):
+        if parts[index].casefold() == "providers":
+            if (
+                index + 3 >= len(parts)
+                or ARM_PROVIDER_NAMESPACE.fullmatch(parts[index + 1])
+                is None
+            ):
+                return False
+            index += 2
+        if (
+            index + 1 >= len(parts)
+            or ARM_RESOURCE_TYPE.fullmatch(parts[index]) is None
+            or not parts[index + 1]
+        ):
+            return False
+        index += 2
+    return True
+
+
 def scope_reference_matches_class(
     reference: object, scope_class: object
 ) -> bool:
@@ -416,9 +447,7 @@ def scope_reference_matches_class(
         return (
             len(parts) >= 8
             and parts[4] == "providers"
-            and ARM_PROVIDER_NAMESPACE.fullmatch(raw_parts[5])
-            is not None
-            and (len(parts) - 6) % 2 == 0
+            and valid_arm_provider_chain(raw_parts[5:])
         )
     return False
 
@@ -443,6 +472,8 @@ def arm_provider_segments(reference: str) -> list[str] | None:
 def destination_resource_matches_endpoint(
     resource_id: str, endpoint_type: object
 ) -> bool:
+    if not isinstance(endpoint_type, str):
+        return False
     segments = arm_provider_segments(resource_id)
     if segments is None:
         return False
@@ -629,6 +660,21 @@ def url_has_forbidden_credential(value: str) -> bool:
             if segment
         ):
             return True
+        if any(
+            marker in normalized_identifier(segment)
+            for marker in {
+                "accesskey",
+                "accountkey",
+                "apikey",
+                "clientsecret",
+                "connectionstring",
+                "password",
+                "sharedkey",
+            }
+            for segment in parsed.path.split("/")
+            if segment
+        ):
+            return True
         query_parts = [
             item.partition("=")[0].casefold()
             for item in parsed.query.split("&")
@@ -680,6 +726,10 @@ def valid_connection_target(value: Any) -> bool:
         or "\\" in value
         or "%" in value
         or ";" in value
+        or any(
+            character in '<>"|`{}^'
+            for character in value
+        )
         or any(
             not 0x20 <= ord(character) <= 0x7E
             for form in decoded_text_forms(value)
@@ -772,6 +822,10 @@ def valid_entra_identifier(value: Any) -> bool:
         or "%" in value
         or ";" in value
         or any(
+            character in '<>"|`{}^'
+            for character in value
+        )
+        or any(
             not 0x20 <= ord(character) <= 0x7E
             for form in decoded_text_forms(value)
             for character in form
@@ -820,6 +874,7 @@ def valid_entra_identifier(value: Any) -> bool:
             and not parsed.fragment
             and "?" not in value
             and "#" not in value
+            and not url_has_forbidden_credential(value)
             and not any(
                 "//" in path_form
                 for path_form in decoded_text_forms(parsed.path)
@@ -1489,7 +1544,7 @@ def has_forbidden_product_marker(
     if not isinstance(value, str):
         return False
     other_products = {
-        str(rule["prefix"]).rstrip("-_").casefold()
+        normalized_identifier(rule["prefix"])
         for rule in all_products.values()
         if rule is not product_rule
     }
@@ -2768,8 +2823,50 @@ def check_resources(
                         f"must equal {expected_value!r}",
                     )
                 )
+        telemetry_locator_name_paths: set[str] = set()
+        telemetry_locator_value_paths: set[str] = set()
+        app_settings_present, app_setting_rows = property_at_path(
+            properties, ("siteConfig", "appSettings")
+        )
+        if (
+            resource_type.casefold() == "microsoft.web/sites"
+            and app_settings_present
+            and isinstance(app_setting_rows, list)
+        ):
+            for setting_index, setting_row in enumerate(app_setting_rows):
+                setting_fields = case_insensitive_fields(
+                    setting_row, {"name", "value"}
+                )
+                if (
+                    setting_fields is not None
+                    and isinstance(setting_fields.get("name"), str)
+                    and setting_fields["name"].casefold()
+                    in {
+                        "applicationinsights_connection_string",
+                        "appinsights_instrumentationkey",
+                    }
+                ):
+                    setting_base = (
+                        f"{path}.properties.siteConfig.appSettings"
+                        f"[{setting_index}]"
+                    )
+                    telemetry_locator_name_paths.add(
+                        f"{setting_base}.name".casefold()
+                    )
+                    telemetry_locator_value_paths.add(
+                        f"{setting_base}.value".casefold()
+                    )
         for child_path, key, value in walk(properties, f"{path}.properties"):
             normalized = normalized_identifier(key)
+            if re.fullmatch(r"[A-Za-z0-9_]+", key) is None:
+                findings.append(
+                    Finding(
+                        "resource_property_key",
+                        child_path,
+                        "provider property keys must contain only letters, "
+                        "digits and underscores",
+                    )
+                )
             allow_shared_key_control = (
                 resource_type.casefold()
                 == "microsoft.storage/storageaccounts"
@@ -2799,19 +2896,14 @@ def check_resources(
                         f"{key} can contain an inline authentication secret",
                     )
                 )
-            known_telemetry_locator_name = (
-                resource_type.casefold() == "microsoft.web/sites"
-                and key.casefold() == "name"
-                and isinstance(value, str)
-                and value.casefold()
-                in {
-                    "applicationinsights_connection_string",
-                    "appinsights_instrumentationkey",
-                }
+            known_telemetry_locator_field = (
+                child_path.casefold()
+                in telemetry_locator_name_paths
+                | telemetry_locator_value_paths
             )
             if (
                 contains_inline_credential(value, policy)
-                and not known_telemetry_locator_name
+                and not known_telemetry_locator_field
             ):
                 findings.append(
                     Finding(
@@ -3646,8 +3738,11 @@ def check_resources(
                             f"app setting {setting_fields['name']!r} can contain credentials",
                         )
                     )
-                if contains_inline_credential(
-                    setting_fields["value"], policy
+                if (
+                    contains_inline_credential(
+                        setting_fields["value"], policy
+                    )
+                    and not aad_connection_locator
                 ):
                     findings.append(
                         Finding(
@@ -3838,7 +3933,9 @@ def check_resources(
                 item["name"].casefold()
                 for item in children
                 if isinstance(item.get("name"), str)
-                and item.get("parent_ref") == parent["name"]
+                and isinstance(item.get("parent_ref"), str)
+                and item["parent_ref"].casefold()
+                == parent["name"].casefold()
                 and item.get("package") == parent.get("package")
             }
             missing = required_names - found
