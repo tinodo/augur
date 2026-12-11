@@ -42,7 +42,7 @@ class ConformanceTests(unittest.TestCase):
                     "package": "brain",
                     "kind": "StorageV2",
                     "sku": {
-                        "name": "Standard_LRS"
+                        "Name": "Standard_LRS"
                     },
                     "lifecycle": "new",
                     "approved_existing_dependency": False,
@@ -51,6 +51,7 @@ class ConformanceTests(unittest.TestCase):
                         "minimumTlsVersion": "TLS1_2",
                         "supportsHttpsTrafficOnly": True,
                         "allowSharedKeyAccess": False,
+                        "allowBlobPublicAccess": False,
                         "publicNetworkAccess": "Enabled",
                     },
                     "tags": {
@@ -67,7 +68,9 @@ class ConformanceTests(unittest.TestCase):
                     "identity_ref": "identity-brain",
                     "ownership_marker": "augur-brain",
                     "properties": {
-                        "minimumTlsVersion": "1.2",
+                        "siteConfig": {
+                            "minTlsVersion": "1.2"
+                        },
                         "publicNetworkAccess": "Enabled",
                     },
                 },
@@ -80,7 +83,9 @@ class ConformanceTests(unittest.TestCase):
                     "kind": "user_assigned_managed_identity",
                     "approved": True,
                     "scope_class": "resource_group",
-                    "scope_reference": "synthetic-development-resource-group",
+                    "scope_reference": (
+                        "synthetic:resource_group:development"
+                    ),
                 }
             ],
             "connections": [
@@ -151,6 +156,12 @@ class ConformanceTests(unittest.TestCase):
             policy["environment_class"],
             "development",
         )
+        malformed = copy.deepcopy(self.policy)
+        malformed["resources"]["microsoft.web/sites"].pop("skus")
+        with self.assertRaisesRegex(
+            checker.ConformanceError, "missing controls"
+        ):
+            checker.validate_policy(malformed)
 
     def test_missing_or_production_environment_fails(self) -> None:
         missing = self.inventory()
@@ -188,7 +199,7 @@ class ConformanceTests(unittest.TestCase):
         )
         self.assert_fails(unknown, "unknown_resource_type")
         sku = self.inventory()
-        sku["resources"][0]["sku"]["name"] = "Premium_ZRS"
+        sku["resources"][0]["sku"]["Name"] = "Premium_ZRS"
         self.assert_fails(sku, "resource_sku")
         kind = self.inventory()
         kind["resources"][0]["kind"] = "BlobStorage"
@@ -257,6 +268,28 @@ class ConformanceTests(unittest.TestCase):
             private_link,
             "forbidden_capacity_or_network",
         )
+        blob_public = self.inventory()
+        blob_public["resources"][0]["properties"][
+            "allowBlobPublicAccess"
+        ] = True
+        self.assert_fails(blob_public, "endpoint_policy")
+        container = self.inventory()
+        container["resources"].append(
+            {
+                "type": (
+                    "Microsoft.Storage/storageAccounts/"
+                    "blobServices/containers"
+                ),
+                "name": "augur-container",
+                "package": "brain",
+                "lifecycle": "new",
+                "ownership_marker": "augur-container",
+                "properties": {
+                    "publicAccess": "Blob"
+                },
+            }
+        )
+        self.assert_fails(container, "endpoint_policy")
 
     def test_existing_dependency_requires_explicit_approval(self) -> None:
         existing = self.inventory()
@@ -301,6 +334,24 @@ class ConformanceTests(unittest.TestCase):
             "minTlsVersion": "1.3"
         }
         self.assertEqual(self.findings(nested_pass), [])
+        for invalid in ("NaN", "inf", "TLSNaN"):
+            with self.subTest(invalid=invalid):
+                inventory = self.inventory()
+                inventory["resources"][0]["properties"][
+                    "minimumTlsVersion"
+                ] = invalid
+                self.assert_fails(inventory, "endpoint_policy")
+
+    def test_endpoint_controls_must_be_at_effective_paths(self) -> None:
+        inventory = self.inventory()
+        shared_key = inventory["resources"][0]["properties"].pop(
+            "allowSharedKeyAccess"
+        )
+        inventory["resources"][0]["properties"]["note"] = {
+            "allowSharedKeyAccess": shared_key
+        }
+        self.assert_fails(inventory, "endpoint_policy")
+        self.assert_fails(inventory, "endpoint_policy_location")
 
     def test_case_variant_endpoint_properties_cannot_bypass_policy(
         self,
@@ -394,6 +445,64 @@ class ConformanceTests(unittest.TestCase):
         )
         inventory["principals"][0]["scope_class"] = "resource"
         self.assertEqual(self.findings(inventory), [])
+        for invalid in (
+            " /subscriptions/fixture",
+            "/subscriptions/resourceGroups/fixture",
+            (
+                "/subscriptions/fixture/resourceGroups/fixture/"
+                "providers/Microsoft.Storage/storageAccounts"
+            ),
+        ):
+            with self.subTest(invalid=invalid):
+                malformed = self.inventory()
+                malformed["principals"][0]["scope_reference"] = invalid
+                self.assert_fails(
+                    malformed, "principal_scope_reference"
+                )
+
+    def test_identity_arm_ids_are_canonicalized_by_case(self) -> None:
+        inventory = self.inventory()
+        identity = (
+            "/subscriptions/synthetic/resourceGroups/development/"
+            "providers/Microsoft.ManagedIdentity/"
+            "userAssignedIdentities/shared"
+        )
+        inventory["principals"][0]["id"] = identity
+        inventory["resources"][1]["identity_ref"] = (
+            identity.swapcase()
+        )
+        inventory["principals"].append(
+            {
+                "id": identity.casefold(),
+                "package": "hands",
+                "kind": "user_assigned_managed_identity",
+                "approved": True,
+                "scope_class": "resource_group",
+                "scope_reference": (
+                    "synthetic:resource_group:development"
+                ),
+            }
+        )
+        inventory["resources"].append(
+            {
+                "type": "Microsoft.Web/sites",
+                "name": "augur-hands",
+                "package": "hands",
+                "kind": "functionapp,linux",
+                "lifecycle": "new",
+                "approved_existing_dependency": False,
+                "identity_ref": identity,
+                "ownership_marker": "augur-hands",
+                "properties": {
+                    "siteConfig": {
+                        "minTlsVersion": "1.2"
+                    },
+                    "publicNetworkAccess": "Enabled",
+                },
+            }
+        )
+        self.assert_fails(inventory, "duplicate_principal")
+        self.assert_fails(inventory, "shared_identity")
 
     def test_app_settings_cannot_store_authentication_secrets(self) -> None:
         inventory = self.inventory()
@@ -406,6 +515,39 @@ class ConformanceTests(unittest.TestCase):
             ]
         }
         self.assert_fails(inventory, "stored_secret")
+        host_storage = self.inventory()
+        host_storage["resources"][1]["properties"]["siteConfig"] = {
+            "minTlsVersion": "1.2",
+            "appSettings": [
+                {
+                    "name": "AzureWebJobsStorage",
+                    "value": "synthetic-account-key-connection-string",
+                }
+            ],
+        }
+        self.assert_fails(host_storage, "stored_secret")
+        managed_host_storage = self.inventory()
+        managed_host_storage["resources"][1]["properties"]["siteConfig"] = {
+            "minTlsVersion": "1.2",
+            "appSettings": [
+                {
+                    "Name": "AzureWebJobsStorage__accountName",
+                    "Value": "augur-storage",
+                }
+            ],
+        }
+        self.assertEqual(self.findings(managed_host_storage), [])
+        generic_secret = self.inventory()
+        generic_secret["resources"][1]["properties"]["siteConfig"] = {
+            "minTlsVersion": "1.2",
+            "appSettings": [
+                {
+                    "name": "DATABASE_SECRET",
+                    "value": "synthetic-dummy",
+                }
+            ],
+        }
+        self.assert_fails(generic_secret, "stored_secret")
 
     def test_unknown_modules_and_untrusted_steps_fail(self) -> None:
         unknown = self.inventory()
@@ -497,6 +639,11 @@ class ConformanceTests(unittest.TestCase):
             "preset_threshold"
         ] = 0
         self.assert_fails(zero_threshold, "forbidden_knowledge")
+        null_threshold = self.inventory()
+        null_threshold["knowledge_records"][0][
+            "preset_threshold"
+        ] = None
+        self.assert_fails(null_threshold, "forbidden_knowledge")
         factual = self.inventory()
         factual["knowledge_records"][0]["signals"].append(
             "SyntheticSource"
@@ -536,6 +683,7 @@ class ConformanceTests(unittest.TestCase):
         self.assert_fails(other_product_tag, "wrong_product_prefix")
         valid = self.inventory()
         valid["resources"][0]["ownership_marker"] = "augur-storage-v2"
+        valid["resources"][0]["tags"]["product"] = "augur"
         self.assertEqual(self.findings(valid), [])
 
     def test_unknown_root_resource_and_principal_fields_fail(self) -> None:
@@ -554,6 +702,7 @@ class ConformanceTests(unittest.TestCase):
             ("principal-id", lambda value: value["principals"][0].__setitem__("id", []), "principal_id"),
             ("principal-kind", lambda value: value["principals"][0].__setitem__("kind", []), "principal_kind"),
             ("connection-package", lambda value: value["connections"][0].__setitem__("package", []), "connection_package"),
+            ("resource-package", lambda value: value["resources"][1].__setitem__("package", []), "package_boundary"),
             ("module-digest", lambda value: value["modules"].append({"name": "fixture", "version": "1", "sha256": [], "approved": True}), "module_digest"),
             ("knowledge-kind", lambda value: value["knowledge_records"][0].__setitem__("kind", []), "knowledge_kind"),
             ("step-kind", lambda value: value["deployment_steps"][0].__setitem__("kind", []), "step_kind"),
@@ -563,6 +712,11 @@ class ConformanceTests(unittest.TestCase):
             ("tls-list", lambda value: value["connections"][0].__setitem__("tls", []), "tls"),
             ("endpoint-string", lambda value: value["connections"][0].__setitem__("public_endpoint", "true"), "public_endpoint"),
             ("authorized-string", lambda value: value["connections"][0].__setitem__("authorized", 1), "public_endpoint"),
+            ("kind-null", lambda value: value["resources"][0].__setitem__("kind", None), "resource_kind"),
+            ("sku-null", lambda value: value["resources"][1].__setitem__("sku", None), "resource_sku"),
+            ("identity-null", lambda value: value["resources"][0].__setitem__("identity_ref", None), "identity_reference"),
+            ("tags-list", lambda value: value["resources"][0].__setitem__("tags", []), "resource_tags"),
+            ("app-value-list", lambda value: value["resources"][1]["properties"].__setitem__("siteConfig", {"minTlsVersion": "1.2", "appSettings": [{"name": "safe-setting", "value": []}]}), "app_settings"),
         )
         for label, mutate, code in mutations:
             with self.subTest(label=label):

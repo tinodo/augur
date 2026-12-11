@@ -187,16 +187,93 @@ def recursive_matching_values(value: Any, name: str) -> list[Any]:
     return values
 
 
-def tls_version_rank(value: Any) -> float | None:
+def property_at_path(
+    value: Any, path: tuple[str, ...]
+) -> tuple[bool, Any]:
+    current = value
+    for segment in path:
+        if not isinstance(current, dict):
+            return False, None
+        matches = [
+            child
+            for key, child in current.items()
+            if str(key).casefold() == segment.casefold()
+        ]
+        if len(matches) != 1:
+            return False, None
+        current = matches[0]
+    return True, current
+
+
+def property_occurrences(
+    value: Any,
+    names: set[str],
+    path: tuple[str, ...] = (),
+) -> list[tuple[tuple[str, ...], Any]]:
+    normalized = {name.casefold() for name in names}
+    occurrences: list[tuple[tuple[str, ...], Any]] = []
+    if isinstance(value, dict):
+        for key, child in value.items():
+            child_path = (*path, str(key))
+            if str(key).casefold() in normalized:
+                occurrences.append((child_path, child))
+            occurrences.extend(
+                property_occurrences(child, names, child_path)
+            )
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            occurrences.extend(
+                property_occurrences(child, names, (*path, str(index)))
+            )
+    return occurrences
+
+
+def case_insensitive_fields(
+    value: Any, expected: set[str]
+) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    normalized_expected = {item.casefold() for item in expected}
+    normalized: dict[str, Any] = {}
+    for key, child in value.items():
+        folded = str(key).casefold()
+        if folded in normalized or folded not in normalized_expected:
+            return None
+        normalized[folded] = child
+    if set(normalized) != normalized_expected:
+        return None
+    return normalized
+
+
+def effective_property_path(
+    resource_type: str, property_name: str
+) -> tuple[str, ...]:
+    if (
+        resource_type.casefold() == "microsoft.web/sites"
+        and property_name == "minimumTlsVersion"
+    ):
+        return ("siteConfig", "minTlsVersion")
+    return (property_name,)
+
+
+def tls_version_rank(value: Any) -> tuple[int, int] | None:
     if not isinstance(value, str):
         return None
-    normalized = value.casefold()
-    if normalized.startswith("tls"):
-        normalized = normalized[3:].replace("_", ".")
-    try:
-        return float(normalized)
-    except ValueError:
-        return None
+    ranks = {
+        "1.0": (1, 0),
+        "tls1.0": (1, 0),
+        "tls1_0": (1, 0),
+        "1.1": (1, 1),
+        "tls1.1": (1, 1),
+        "tls1_1": (1, 1),
+        "1.2": (1, 2),
+        "tls1.2": (1, 2),
+        "tls1_2": (1, 2),
+        "1.3": (1, 3),
+        "tls1.3": (1, 3),
+        "tls1_3": (1, 3),
+    }
+    return ranks.get(value.casefold())
 
 
 def scope_reference_matches_class(
@@ -204,26 +281,44 @@ def scope_reference_matches_class(
 ) -> bool:
     if not isinstance(reference, str) or not isinstance(scope_class, str):
         return False
+    if reference != reference.strip():
+        return False
     if not reference.startswith("/"):
-        return bool(reference.strip())
-    parts = [
-        part.casefold() for part in reference.strip("/").split("/") if part
-    ]
+        parts = reference.split(":", 2)
+        return (
+            len(parts) == 3
+            and parts[0] == "synthetic"
+            and parts[1] == scope_class
+            and bool(parts[2])
+        )
+    raw_parts = reference[1:].split("/")
+    if any(not part for part in raw_parts):
+        return False
+    parts = [part.casefold() for part in raw_parts]
     if len(parts) < 2 or parts[0] != "subscriptions":
         return False
     if scope_class == "subscription_read_only":
         return len(parts) == 2
-    if "resourcegroups" not in parts:
+    if (
+        len(parts) < 4
+        or parts[2] != "resourcegroups"
+    ):
         return False
-    resource_group_index = parts.index("resourcegroups")
     if scope_class == "resource_group":
-        return len(parts) == resource_group_index + 2
+        return len(parts) == 4
     if scope_class == "resource":
         return (
-            "providers" in parts[resource_group_index + 2 :]
-            and len(parts) > resource_group_index + 4
+            len(parts) >= 8
+            and parts[4] == "providers"
+            and (len(parts) - 6) % 2 == 0
         )
     return False
+
+
+def canonical_identity_id(value: str) -> str:
+    if value.startswith("/"):
+        return value.casefold()
+    return value
 
 
 def allowed_string_list(value: Any, path: str) -> set[str]:
@@ -262,6 +357,7 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
         "principal_scope_classes",
         "connection_auth_modes",
         "forbidden_credential_markers",
+        "forbidden_exact_app_setting_names",
         "allowed_knowledge_kinds",
         "allowed_knowledge_provenance",
         "forbidden_knowledge_properties",
@@ -285,6 +381,7 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
         "principal_scope_classes",
         "connection_auth_modes",
         "forbidden_credential_markers",
+        "forbidden_exact_app_setting_names",
         "allowed_knowledge_kinds",
         "allowed_knowledge_provenance",
         "forbidden_knowledge_properties",
@@ -317,8 +414,10 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
         "minimum_tls_version",
         "requires_https",
         "shared_key_access",
+        "allow_blob_public_access",
         "disable_local_auth",
         "public_network_access",
+        "public_access",
     }
     for resource_type, item in resources.items():
         rule = require_dict(item, f"policy.resources.{resource_type}")
@@ -327,8 +426,35 @@ def validate_policy(policy_value: Any) -> dict[str, Any]:
                 f"policy.resources.{resource_type}: "
                 f"unapproved controls {sorted(set(rule) - allowed_rule_keys)!r}"
             )
+        missing_rule_keys = {"kinds", "skus"} - set(rule)
+        if missing_rule_keys:
+            raise ConformanceError(
+                f"policy.resources.{resource_type}: "
+                f"missing controls {sorted(missing_rule_keys)!r}"
+            )
         for key in ("kinds", "skus"):
             allowed_string_list(rule[key], f"policy.resources.{resource_type}.{key}")
+        for key in (
+            "requires_identity",
+            "requires_https",
+            "shared_key_access",
+            "allow_blob_public_access",
+            "disable_local_auth",
+        ):
+            if key in rule and type(rule[key]) is not bool:
+                raise ConformanceError(
+                    f"policy.resources.{resource_type}.{key}: "
+                    "expected a boolean"
+                )
+        for key in (
+            "minimum_tls_version",
+            "public_network_access",
+            "public_access",
+        ):
+            if key in rule:
+                require_string(
+                    rule[key], f"policy.resources.{resource_type}.{key}"
+                )
     for index, module in enumerate(policy["approved_modules"]):
         if not isinstance(module, dict) or set(module) != {
             "name",
@@ -359,7 +485,6 @@ def prefix_findings(
     resource: dict[str, Any],
     path: str,
 ) -> list[Finding]:
-    del product
     findings: list[Finding] = []
     expected = product_rule["prefix"].casefold()
     other_prefixes = {
@@ -367,20 +492,33 @@ def prefix_findings(
         for name, rule in all_products.items()
         if rule is not product_rule
     }
-    explicit = []
+    explicit: list[tuple[str, str, bool]] = []
     for key in ("ownership_marker", "resource_prefix"):
         if key in resource:
-            explicit.append((f"{path}.{key}", str(resource[key]).casefold()))
+            explicit.append(
+                (
+                    f"{path}.{key}",
+                    str(resource[key]).casefold(),
+                    False,
+                )
+            )
     tags = resource.get("tags")
     if isinstance(tags, dict):
         for key, value in tags.items():
+            normalized_tag = str(key).casefold()
             if (
                 "prefix" in str(key).casefold()
                 or "marker" in str(key).casefold()
                 or "ownership" in str(key).casefold()
-                or str(key).casefold() == "product"
+                or normalized_tag == "product"
             ):
-                explicit.append((f"{path}.tags.{key}", str(value).casefold()))
+                explicit.append(
+                    (
+                        f"{path}.tags.{key}",
+                        str(value).casefold(),
+                        normalized_tag == "product",
+                    )
+                )
     name = resource.get("name")
     if isinstance(name, str):
         marker = name.casefold()
@@ -394,7 +532,7 @@ def prefix_findings(
                     f"resource name uses a forbidden product prefix: {name!r}",
                 )
             )
-    for field_path, value in explicit:
+    for field_path, value, exact_product_allowed in explicit:
         if value.startswith("ap-"):
             findings.append(
                 Finding(
@@ -403,6 +541,11 @@ def prefix_findings(
                     "legacy ap- prefix is forbidden",
                 )
             )
+        elif (
+            exact_product_allowed
+            and value == product.casefold()
+        ):
+            continue
         elif not value.startswith(expected):
             findings.append(
                 Finding(
@@ -596,6 +739,14 @@ def check_resources(
                     f"unapproved resource fields: {sorted(set(raw) - allowed_keys)!r}",
                 )
             )
+        if "tags" in raw and not isinstance(raw["tags"], dict):
+            findings.append(
+                Finding(
+                    "resource_tags",
+                    f"{path}.tags",
+                    "tags must be an object when present",
+                )
+            )
         package = raw.get("package")
         if not isinstance(package, str) or package not in packages:
             findings.append(
@@ -609,12 +760,13 @@ def check_resources(
         allowed_kinds = {
             canonical_scalar(item) for item in rule["kinds"]
         }
+        kind_present = "kind" in raw
         if (
-            kind is not None
-            and not isinstance(kind, str)
-        ) or (
-            kind is not None
-            and canonical_scalar(kind) not in allowed_kinds
+            kind_present
+            and (
+                not isinstance(kind, str)
+                or canonical_scalar(kind) not in allowed_kinds
+            )
         ):
             findings.append(
                 Finding(
@@ -623,7 +775,7 @@ def check_resources(
                     f"kind {kind!r} is not allowlisted for {resource_type}",
                 )
             )
-        if allowed_kinds and kind is None:
+        if allowed_kinds and not kind_present:
             findings.append(
                 Finding(
                     "resource_kind",
@@ -674,9 +826,13 @@ def check_resources(
             )
         sku_candidates: list[tuple[str, str]] = []
         summary_sku = raw.get("sku")
-        if summary_sku is not None:
+        sku_present = "sku" in raw
+        if sku_present:
             if isinstance(summary_sku, dict):
-                if set(summary_sku) != {"name"}:
+                sku_fields = case_insensitive_fields(
+                    summary_sku, {"name"}
+                )
+                if sku_fields is None:
                     findings.append(
                         Finding(
                             "resource_sku",
@@ -684,7 +840,9 @@ def check_resources(
                             "SKU object must contain name only",
                         )
                     )
-                summary_name = summary_sku.get("name")
+                    summary_name = None
+                else:
+                    summary_name = sku_fields["name"]
             else:
                 summary_name = summary_sku
             if isinstance(summary_name, str) and summary_name:
@@ -703,7 +861,10 @@ def check_resources(
             if str(sku_key).casefold() != "sku":
                 continue
             if isinstance(sku_value, dict):
-                if set(sku_value) != {"name"}:
+                sku_fields = case_insensitive_fields(
+                    sku_value, {"name"}
+                )
+                if sku_fields is None:
                     findings.append(
                         Finding(
                             "resource_sku",
@@ -711,7 +872,9 @@ def check_resources(
                             "nested SKU object must contain name only",
                         )
                     )
-                nested_name = sku_value.get("name")
+                    nested_name = None
+                else:
+                    nested_name = sku_fields["name"]
             else:
                 nested_name = sku_value
             if isinstance(nested_name, str) and nested_name:
@@ -788,69 +951,80 @@ def check_resources(
             "minimumTlsVersion": "minimum_tls_version",
             "supportsHttpsTrafficOnly": "requires_https",
             "allowSharedKeyAccess": "shared_key_access",
+            "allowBlobPublicAccess": "allow_blob_public_access",
             "disableLocalAuth": "disable_local_auth",
             "publicNetworkAccess": "public_network_access",
+            "publicAccess": "public_access",
         }
         for property_name, rule_name in required.items():
             expected = rule.get(rule_name)
             if expected is None:
                 continue
-            property_names = (
-                ("minimumTlsVersion", "minTlsVersion")
-                if property_name == "minimumTlsVersion"
-                else (property_name,)
+            expected_path = effective_property_path(
+                resource_type, property_name
             )
-            actual_values = [
-                actual
-                for candidate in property_names
-                for actual in recursive_matching_values(
-                    properties, candidate
+            present, actual = property_at_path(
+                properties, expected_path
+            )
+            aliases = {property_name}
+            if property_name == "minimumTlsVersion":
+                aliases.add("minTlsVersion")
+            unexpected_locations = [
+                actual_path
+                for actual_path, _ in property_occurrences(
+                    properties, aliases
                 )
+                if tuple(part.casefold() for part in actual_path)
+                != tuple(part.casefold() for part in expected_path)
             ]
-            if not actual_values:
+            if unexpected_locations:
+                findings.append(
+                    Finding(
+                        "endpoint_policy_location",
+                        ".".join((path, "properties", *(
+                            unexpected_locations[0]
+                        ))),
+                        f"{property_name} appears outside its effective path "
+                        f"{'.'.join(expected_path)!r}",
+                    )
+                )
+            if not present:
                 findings.append(
                     Finding(
                         "endpoint_policy",
-                        f"{path}.properties.{property_name}",
+                        f"{path}.properties.{'.'.join(expected_path)}",
                         f"must equal {expected!r}",
                     )
                 )
                 continue
             if property_name == "minimumTlsVersion":
                 floor = tls_version_rank(expected)
-                if floor is None or any(
-                    (rank := tls_version_rank(actual)) is None
-                    or rank < floor
-                    for actual in actual_values
-                ):
+                rank = tls_version_rank(actual)
+                if floor is None or rank is None or rank < floor:
                     findings.append(
                         Finding(
                             "endpoint_policy",
-                            f"{path}.properties.{property_name}",
+                            f"{path}.properties.{'.'.join(expected_path)}",
                             f"must use TLS {expected} or newer",
                         )
                     )
             elif type(expected) is bool:
-                if any(
-                    type(actual) is not bool or actual is not expected
-                    for actual in actual_values
-                ):
+                if type(actual) is not bool or actual is not expected:
                     findings.append(
                         Finding(
                             "endpoint_policy",
-                            f"{path}.properties.{property_name}",
+                            f"{path}.properties.{'.'.join(expected_path)}",
                             f"must be boolean {expected!r}",
                         )
                     )
-            elif any(
+            elif (
                 not isinstance(actual, str)
                 or actual.casefold() != str(expected).casefold()
-                for actual in actual_values
             ):
                 findings.append(
                     Finding(
                         "endpoint_policy",
-                        f"{path}.properties.{property_name}",
+                        f"{path}.properties.{'.'.join(expected_path)}",
                         f"must equal {expected!r}",
                     )
                 )
@@ -869,10 +1043,13 @@ def check_resources(
                 continue
             for setting_index, setting in enumerate(settings):
                 setting_path = f"{app_path}[{setting_index}]"
+                setting_fields = case_insensitive_fields(
+                    setting, {"name", "value"}
+                )
                 if (
-                    not isinstance(setting, dict)
-                    or set(setting) != {"name", "value"}
-                    or not isinstance(setting["name"], str)
+                    setting_fields is None
+                    or not isinstance(setting_fields["name"], str)
+                    or not isinstance(setting_fields["value"], str)
                 ):
                     findings.append(
                         Finding(
@@ -883,7 +1060,7 @@ def check_resources(
                     )
                     continue
                 normalized_name = (
-                    setting["name"]
+                    setting_fields["name"]
                     .casefold()
                     .replace("_", "")
                     .replace("-", "")
@@ -891,18 +1068,28 @@ def check_resources(
                 if any(
                     marker in normalized_name
                     for marker in policy["forbidden_credential_markers"]
-                ):
+                ) or normalized_name in policy[
+                    "forbidden_exact_app_setting_names"
+                ]:
                     findings.append(
                         Finding(
                             "stored_secret",
                             f"{setting_path}.name",
-                            f"app setting {setting['name']!r} can contain credentials",
+                            f"app setting {setting_fields['name']!r} can contain credentials",
                         )
                     )
         identity_ref = raw.get("identity_ref")
-        if identity_ref is not None:
+        if "identity_ref" in raw:
+            if not isinstance(identity_ref, str) or not identity_ref:
+                findings.append(
+                    Finding(
+                        "identity_reference",
+                        f"{path}.identity_ref",
+                        "identity_ref must be a non-empty string when present",
+                    )
+                )
             principal = (
-                principals.get(identity_ref)
+                principals.get(canonical_identity_id(identity_ref))
                 if isinstance(identity_ref, str) and identity_ref
                 else None
             )
@@ -923,9 +1110,11 @@ def check_resources(
                             "resource identity belongs to a different package",
                         )
                     )
-                seen_identity_packages.setdefault(identity_ref, set()).add(
-                    package
-                )
+                canonical_id = canonical_identity_id(identity_ref)
+                if isinstance(package, str):
+                    seen_identity_packages.setdefault(
+                        canonical_id, set()
+                    ).add(package)
         elif rule.get("requires_identity"):
             findings.append(
                 Finding(
@@ -1011,7 +1200,16 @@ def check_principals(
                 )
             )
             continue
-        if principal_id in principals:
+        if principal_id != principal_id.strip():
+            findings.append(
+                Finding(
+                    "principal_id",
+                    f"{path}.id",
+                    "principal ID cannot have surrounding whitespace",
+                )
+            )
+        canonical_id = canonical_identity_id(principal_id)
+        if canonical_id in principals:
             findings.append(
                 Finding(
                     "duplicate_principal",
@@ -1019,7 +1217,7 @@ def check_principals(
                     f"duplicate principal ID {principal_id!r}",
                 )
             )
-        principals[principal_id] = value
+        principals[canonical_id] = value
         if value["approved"] is not True:
             findings.append(
                 Finding(
@@ -1156,7 +1354,9 @@ def check_connections(
                 )
             )
         principal = (
-            principals.get(value["identity_ref"])
+            principals.get(
+                canonical_identity_id(value["identity_ref"])
+            )
             if isinstance(value["identity_ref"], str)
             else None
         )
@@ -1363,7 +1563,7 @@ def check_knowledge_and_steps(
                 )
             for child_path, key, value in walk(record, path):
                 normalized = str(key).casefold().replace("_", "").replace("-", "")
-                if normalized in forbidden and value is not None:
+                if normalized in forbidden:
                     findings.append(
                         Finding(
                             "forbidden_knowledge",

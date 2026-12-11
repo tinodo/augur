@@ -49,11 +49,13 @@
       "minimum_tls_version": "TLS1_2",
       "requires_https": true,
       "shared_key_access": false,
+      "allow_blob_public_access": false,
       "public_network_access": "Enabled"
     },
     "microsoft.storage/storageaccounts/blobservices/containers": {
       "kinds": [],
-      "skus": []
+      "skus": [],
+      "public_access": "None"
     },
     "microsoft.storage/storageaccounts/queueservices/queues": {
       "kinds": [],
@@ -161,6 +163,7 @@
     "managed_identity"
   ],
   "forbidden_credential_markers": [
+    "secret",
     "clientsecret",
     "password",
     "token",
@@ -169,6 +172,10 @@
     "sharedkey",
     "accountkey",
     "sas"
+  ],
+  "forbidden_exact_app_setting_names": [
+    "azurewebjobsstorage",
+    "azurewebjobsdashboard"
   ],
   "allowed_knowledge_kinds": [
     "resource_type_signal_catalog",
