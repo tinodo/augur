@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "name": "herald-feed-contract",
+  "majorVersion": 2,
+  "bundleRoot": "contracts/feed/herald-v2",
+  "manifest": "contracts/feed/bundle-manifest.json",
+  "bundleSha256": "b0ddb57dde8d3eb0888cdd0b2029e28e2788fa06c201f13643d08d1489a75c24",
+  "sourceCommit": "ca68f1376a34be39470e822341cf1bbe2ce7f740"
+}

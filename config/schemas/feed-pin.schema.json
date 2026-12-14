@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:augur:contract:feed-pin:1",
+  "title": "Pinned Herald feed bundle",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "name",
+    "majorVersion",
+    "bundleRoot",
+    "manifest",
+    "bundleSha256",
+    "sourceCommit"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "name": {
+      "const": "herald-feed-contract"
+    },
+    "majorVersion": {
+      "const": 2
+    },
+    "bundleRoot": {
+      "type": "string",
+      "const": "contracts/feed/herald-v2"
+    },
+    "manifest": {
+      "type": "string",
+      "const": "contracts/feed/bundle-manifest.json"
+    },
+    "bundleSha256": {
+      "$ref": "#/$defs/hash"
+    },
+    "sourceCommit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    }
+  },
+  "$defs": {
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}
