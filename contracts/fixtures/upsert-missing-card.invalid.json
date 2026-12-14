@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "kind": "rule_operation",
+  "operation": "upsert",
+  "id": "operation-upsert-invalid-fixture",
+  "generation": 8,
+  "scopeId": "scope-augur-brain",
+  "target": {
+    "resourceId": "resource:augur-brain",
+    "incarnation": "incarnation-fixture"
+  },
+  "modelRef": "model:availability-v1",
+  "routeKey": "route:owner-default",
+  "expectedRuleHashes": [
+    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  ],
+  "proposedCostMicrosUsd": 0,
+  "approvalRef": "approval-fixture",
+  "observedAt": "2026-01-02T03:00:00Z",
+  "expiresAt": "2026-01-02T03:05:00Z",
+  "idempotencyKey": "idempotency-upsert-invalid-fixture"
+}
