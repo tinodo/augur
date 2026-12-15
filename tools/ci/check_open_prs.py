@@ -156,6 +156,7 @@ def credential_free_environment() -> dict[str, str]:
     ):
         environment.pop(name, None)
     environment.pop("PYTHONHOME", None)
+    environment.pop("PYTHONNOUSERSITE", None)
     environment.pop("PYTHONPATH", None)
     environment.update(
         {
@@ -165,7 +166,6 @@ def credential_free_environment() -> dict[str, str]:
             "GIT_LFS_SKIP_SMUDGE": "1",
             "GIT_TERMINAL_PROMPT": "0",
             "PYTHONDONTWRITEBYTECODE": "1",
-            "PYTHONNOUSERSITE": "1",
         }
     )
     return environment
