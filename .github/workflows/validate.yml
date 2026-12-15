@@ -1,0 +1,153 @@
+name: validate
+
+on:
+  pull_request_target:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  trusted_build:
+    name: trusted build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out trusted policy
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: main
+          path: policy
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out merged main source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install trusted pinned parser
+        run: python -m pip install --requirement policy/tools/ci/requirements.txt
+      - name: Verify first-policy bootstrap
+        if: hashFiles('source/Augur.slnx') == ''
+        run: python policy/tools/ci/check_build.py --policy-only
+      - name: Set up .NET from trusted global.json
+        if: hashFiles('source/Augur.slnx') != ''
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          global-json-file: policy/global.json
+      - name: Restore locked dependencies
+        if: hashFiles('source/Augur.slnx') != ''
+        working-directory: source
+        run: dotnet restore Augur.slnx --locked-mode
+      - name: Verify format
+        if: hashFiles('source/Augur.slnx') != ''
+        working-directory: source
+        run: dotnet format Augur.slnx --verify-no-changes --no-restore
+      - name: Build Release
+        if: hashFiles('source/Augur.slnx') != ''
+        working-directory: source
+        run: dotnet build Augur.slnx -c Release --no-restore
+      - name: Test build boundary with trusted policy
+        if: hashFiles('source/Augur.slnx') != ''
+        env:
+          AUGUR_WORKSPACE: ${{ github.workspace }}/source
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          dotnet test "$AUGUR_WORKSPACE/Augur.slnx" -c Release --no-build
+          python -B -m unittest discover -q -s "$AUGUR_WORKSPACE/tests/build" -p 'test_*.py'
+      - name: Install pinned Bicep
+        if: hashFiles('source/Augur.slnx') != ''
+        run: az bicep install --version v0.49.2
+      - name: Compile proof IaC
+        if: hashFiles('source/Augur.slnx') != ''
+        working-directory: source
+        run: |
+          az bicep restore --file iac/proof/main.bicep --force
+          az bicep build --file iac/proof/main.bicep --stdout > /dev/null
+      - name: Verify trusted scaffold and workflow boundaries
+        env:
+          AUGUR_WORKSPACE: ${{ github.workspace }}/source
+          BASE_SHA: ${{ github.event.before }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          if [ -f "$AUGUR_WORKSPACE/Augur.slnx" ]; then
+            python "$GITHUB_WORKSPACE/policy/tools/ci/check_build.py" --base "$BASE_SHA" --head "$SOURCE_SHA"
+          else
+            python "$GITHUB_WORKSPACE/policy/tools/ci/check_build.py" --policy-only
+          fi
+      - name: Capture reviewed build artifact
+        if: hashFiles('source/Augur.slnx') != ''
+        working-directory: source
+        run: |
+          mkdir -p artifacts
+          git rev-parse HEAD > artifacts/commit.txt
+          sha256sum iac/proof/main.bicep > artifacts/iac.sha256
+          sha256sum iac/proof/parameters.proof.json >> artifacts/iac.sha256
+          sha256sum contracts/feed/herald-v2.pin.json > artifacts/contract.sha256
+      - name: Upload build evidence
+        if: hashFiles('source/Augur.slnx') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: augur-build-evidence-${{ github.sha }}
+          path: source/artifacts/
+          if-no-files-found: error
+          retention-days: 14
+  trusted_data:
+    name: trusted data
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out trusted policy
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: main
+          path: policy
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out PR source as data
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install trusted pinned parser
+        run: python -m pip install --requirement policy/tools/ci/requirements.txt
+      - name: Verify PR source using trusted data-only policy
+        env:
+          AUGUR_WORKSPACE: ${{ github.workspace }}/source
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python "$GITHUB_WORKSPACE/policy/tools/ci/check_build.py" --data-only --base "$BASE_SHA" --head "$SOURCE_SHA"
+      - name: Require successful unprivileged preview
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python "$GITHUB_WORKSPACE/policy/tools/ci/check_preview.py"
+  checks:
+    name: checks
+    if: always()
+    needs:
+      - trusted_build
+      - trusted_data
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all event-specific trusted checks
+        env:
+          BUILD_RESULT: ${{ needs.trusted_build.result }}
+          DATA_RESULT: ${{ needs.trusted_data.result }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          case "$EVENT_NAME" in
+            push) test "$BUILD_RESULT" = "success" ;;
+            pull_request_target) test "$DATA_RESULT" = "success" ;;
+            *) exit 1 ;;
+          esac

@@ -1,0 +1,74 @@
+name: deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Exact commit to inspect
+        required: true
+        type: string
+      template_sha256:
+        description: SHA-256 of iac/proof/main.bicep
+        required: true
+        type: string
+      parameters_sha256:
+        description: SHA-256 of iac/proof/parameters.proof.json
+        required: true
+        type: string
+      operation:
+        description: WP-006 guard operation
+        required: true
+        default: inspect
+        type: choice
+        options:
+          - inspect
+          - rollback
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    name: guard exact deployment inputs
+    runs-on: ubuntu-24.04
+    outputs:
+      authorized: ${{ steps.verify.outputs.authorized }}
+    steps:
+      - name: Check out requested commit
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify commit and artifact digests
+        id: verify
+        env:
+          EXPECTED_COMMIT: ${{ inputs.commit }}
+          EXPECTED_TEMPLATE: ${{ inputs.template_sha256 }}
+          EXPECTED_PARAMETERS: ${{ inputs.parameters_sha256 }}
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          test "$GITHUB_REF" = "refs/heads/main"
+          printf '%s\n' "$EXPECTED_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
+          git cat-file -e "$EXPECTED_COMMIT^{commit}"
+          git merge-base --is-ancestor "$EXPECTED_COMMIT" origin/main
+          test "$EXPECTED_TEMPLATE" = "$(git show "$EXPECTED_COMMIT:iac/proof/main.bicep" | sha256sum | cut -d' ' -f1)"
+          test "$EXPECTED_PARAMETERS" = "$(git show "$EXPECTED_COMMIT:iac/proof/parameters.proof.json" | sha256sum | cut -d' ' -f1)"
+          case "$OPERATION" in inspect|rollback) ;; *) exit 1 ;; esac
+          echo "authorized=true" >> "$GITHUB_OUTPUT"
+  deploy_boundary:
+    name: deploy boundary is intentionally non-executing
+    needs: guard
+    if: needs.guard.outputs.authorized == 'true'
+    runs-on: ubuntu-24.04
+    environment: deploy
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Preserve WP-006 non-executing boundary
+        env:
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          echo "WP-006 $OPERATION boundary is ready but non-executing."
+          echo "No Azure login, deployment, or resource mutation is executed."
