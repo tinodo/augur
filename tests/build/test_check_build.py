@@ -169,12 +169,12 @@ class BuildBoundaryTests(unittest.TestCase):
             validate_trusted_workflow(trusted), []
         )
         trusted_extra = trusted.replace(
-            "  pull_request_target:\n",
+            "  workflow_run:\n",
             "  workflow_dispatch:\n",
         )
         self.assertIn(
             "validation workflow triggers are not exactly "
-            "schedule, push, and pull_request_target",
+            "schedule, push, and preview workflow completion",
             " ".join(
                 validate_trusted_workflow(trusted_extra)
             ),
