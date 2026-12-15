@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -44,11 +45,95 @@ def api_get(token: str, url: str) -> dict[str, object]:
     return value
 
 
-def preview_succeeded(
+def same_repository(actual: object, expected: str) -> bool:
+    return (
+        isinstance(actual, str)
+        and actual.casefold() == expected.casefold()
+    )
+
+
+def same_repository_ref(actual: object, expected: str) -> bool:
+    if not isinstance(actual, dict):
+        return False
+    if same_repository(actual.get("full_name"), expected):
+        return True
+    url = actual.get("url")
+    return (
+        isinstance(url, str)
+        and url.rstrip("/").casefold()
+        == f"{API}/repos/{expected}".rstrip("/").casefold()
+    )
+
+
+def run_matches_pull(
+    run: dict[str, object],
+    repository: str,
+    pull_number: int,
+    base_sha: str,
+    head_sha: str,
+    head_repository: str,
+) -> bool:
+    if (
+        run.get("path") != WORKFLOW_PATH
+        or run.get("event") != "pull_request"
+        or run.get("head_sha") != head_sha
+    ):
+        return False
+    run_repository = run.get("head_repository")
+    if (
+        not same_repository_ref(
+            run_repository,
+            head_repository,
+        )
+    ):
+        return False
+    associations = run.get("pull_requests")
+    if not isinstance(associations, list):
+        return False
+    for association in associations:
+        if not isinstance(association, dict):
+            continue
+        if (
+            association.get("number") != pull_number
+            or not isinstance(association.get("base"), dict)
+            or not isinstance(association.get("head"), dict)
+        ):
+            continue
+        base = association["base"]
+        head = association["head"]
+        if (
+            not isinstance(base, dict)
+            or not isinstance(head, dict)
+            or base.get("sha") != base_sha
+            or head.get("sha") != head_sha
+            or not isinstance(base.get("repo"), dict)
+            or not isinstance(head.get("repo"), dict)
+        ):
+            continue
+        base_repository = base["repo"]
+        pull_head_repository = head["repo"]
+        if (
+            same_repository_ref(
+                base_repository,
+                repository,
+            )
+            and same_repository_ref(
+                pull_head_repository,
+                head_repository,
+            )
+        ):
+            return True
+    return False
+
+
+def preview_status(
     token: str,
     repository: str,
+    pull_number: int,
+    base_sha: str,
     head_sha: str,
-) -> bool:
+    head_repository: str,
+) -> str:
     runs = api_get(
         token,
         (
@@ -63,18 +148,32 @@ def preview_succeeded(
         run
         for run in values
         if isinstance(run, dict)
-        and run.get("path") == WORKFLOW_PATH
-        and run.get("event") == "pull_request"
-        and run.get("head_sha") == head_sha
+        and run_matches_pull(
+            run,
+            repository,
+            pull_number,
+            base_sha,
+            head_sha,
+            head_repository,
+        )
     ]
     if not matches:
-        return False
+        return "pending"
     latest = max(
         matches,
-        key=lambda run: int(run.get("run_number", 0)),
+        key=lambda run: (
+            run.get("run_number")
+            if type(run.get("run_number")) is int
+            else -1,
+            run.get("run_attempt")
+            if type(run.get("run_attempt")) is int
+            else 0,
+        ),
     )
     if latest.get("status") != "completed":
-        return False
+        return "pending"
+    if latest.get("conclusion") != "success":
+        return "failure"
     jobs_url = latest.get("jobs_url")
     if not isinstance(jobs_url, str):
         raise RuntimeError("Actions run has no jobs URL")
@@ -87,17 +186,93 @@ def preview_succeeded(
         if isinstance(job, dict)
         and job.get("name") == PREVIEW_JOB
     ]
-    return len(preview_jobs) == 1 and all(
+    if len(preview_jobs) != 1:
+        return "failure"
+    succeeded = all(
         job.get("status") == "completed"
         and job.get("conclusion") == "success"
         for job in preview_jobs
     )
+    return "success" if succeeded else "failure"
+
+
+def preview_succeeded(
+    token: str,
+    repository: str,
+    pull_number: int,
+    base_sha: str,
+    head_sha: str,
+    head_repository: str,
+) -> bool:
+    return (
+        preview_status(
+            token,
+            repository,
+            pull_number,
+            base_sha,
+            head_sha,
+            head_repository,
+        )
+        == "success"
+    )
+
+
+def set_status(
+    token: str,
+    repository: str,
+    head_sha: str,
+    state: str,
+    target_url: str,
+    description: str | None = None,
+) -> None:
+    if state not in {"pending", "failure", "error", "success"}:
+        raise RuntimeError(f"Unsupported status state {state!r}")
+    body = json.dumps(
+        {
+            "state": state,
+            "target_url": target_url,
+            "description": (
+                description
+                or "Trusted Augur data-only validation"
+            ),
+            "context": "checks",
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        f"{API}/repos/{repository}/statuses/{head_sha}",
+        data=body,
+        method="POST",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "augur-preview-verifier",
+        },
+    )
+    try:
+        with urllib.request.urlopen(
+            request, timeout=30
+        ) as response:
+            response.read()
+    except (OSError, urllib.error.URLError) as error:
+        raise RuntimeError(f"GitHub status write failed: {error}") from error
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--set-state",
+        choices=("pending", "failure", "error", "success"),
+    )
+    arguments = parser.parse_args()
     token = os.environ.get("GITHUB_TOKEN", "")
     repository = os.environ.get("GITHUB_REPOSITORY", "")
     head_sha = os.environ.get("SOURCE_SHA", "")
+    base_sha = os.environ.get("BASE_SHA", "")
+    head_repository = os.environ.get("HEAD_REPOSITORY", "")
+    pull_number_text = os.environ.get("PR_NUMBER", "")
     timeout = int(os.environ.get("PREVIEW_TIMEOUT_SECONDS", "1200"))
     if not token or not repository:
         print("GitHub read token or repository is missing", file=sys.stderr)
@@ -105,10 +280,49 @@ def main() -> int:
     if re.fullmatch(r"[0-9a-f]{40}", head_sha) is None:
         print("SOURCE_SHA is not an exact commit SHA", file=sys.stderr)
         return 1
+    if arguments.set_state is not None:
+        try:
+            set_status(
+                token,
+                repository,
+                head_sha,
+                arguments.set_state,
+                os.environ.get("STATUS_URL", ""),
+            )
+        except RuntimeError as error:
+            print(f"Status publication error: {error}", file=sys.stderr)
+            return 1
+        print(
+            f"Trusted status: {arguments.set_state} "
+            f"{head_sha}"
+        )
+        return 0
+    try:
+        pull_number = int(pull_number_text)
+    except ValueError:
+        print("PR_NUMBER is not an integer", file=sys.stderr)
+        return 1
+    if (
+        pull_number < 1
+        or re.fullmatch(r"[0-9a-f]{40}", base_sha) is None
+        or not head_repository
+    ):
+        print(
+            "PR_NUMBER, BASE_SHA, or HEAD_REPOSITORY is invalid",
+            file=sys.stderr,
+        )
+        return 1
     deadline = time.monotonic() + timeout
     while True:
         try:
-            if preview_succeeded(token, repository, head_sha):
+            if preview_succeeded(
+                token,
+                repository,
+                pull_number,
+                base_sha,
+                head_sha,
+                head_repository,
+            ):
                 print(
                     "Unprivileged preview: pass "
                     f"{head_sha}"

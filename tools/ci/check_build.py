@@ -92,8 +92,8 @@ EXPECTED_COMPILED_IAC_SHA256 = (
     "227f0e5ffb64954bb13789c6577b"
 )
 EXPECTED_VALIDATE_WORKFLOW_SHA256 = (
-    "9afa66b12a4a2770e86838f9d0a4fc12dec999de"
-    "981a15d2482b361f2f19b349"
+    "c5c0e3d25b7954fbe2733a9d7c8d0def05434c52"
+    "486c301a3a7f8b785230beaf"
 )
 EXPECTED_PREVIEW_WORKFLOW_SHA256 = (
     "c5a4f74b94397f2caa09ee83b5c74f0deabe7d5fb"
@@ -174,8 +174,13 @@ PROTECTED_POLICY_PATHS = {
     ".github/workflows/deploy.yml",
     "tools/ci/check_build.py",
     "tools/ci/check_preview.py",
+    "tools/ci/test_check_open_prs.py",
+    "tools/ci/check_open_prs.py",
     "tools/ci/requirements.txt",
 }
+PROTECTED_POLICY_PREFIXES = (
+    "tools/ci/",
+)
 
 
 def public_text_problems(path: Path, text: str) -> list[str]:
@@ -603,13 +608,23 @@ def validate_trusted_workflow(text: str) -> list[str]:
             "validation workflow structure differs from the reviewed policy"
         )
     jobs = workflow_jobs(document)
+    if document.get("concurrency") != {
+        "group": "augur-pr-validation",
+        "cancel-in-progress": (
+            "${{ github.event_name != 'schedule' }}"
+        ),
+    }:
+        problems.append(
+            "validation workflow concurrency does not supersede stale runs"
+        )
     if workflow_triggers(document) != {
         "pull_request_target",
+        "schedule",
         "push",
     }:
         problems.append(
             "validation workflow triggers are not exactly "
-            "pull_request_target and push"
+            "schedule, push, and pull_request_target"
         )
     triggers = document.get("on")
     if (
@@ -617,8 +632,17 @@ def validate_trusted_workflow(text: str) -> list[str]:
         or triggers.get("push") != {
             "branches": ["main"]
         }
+        or triggers.get("schedule") != [
+            {"cron": "*/5 * * * *"}
+        ]
         or triggers.get("pull_request_target") != {
-            "branches": ["main"]
+            "types": [
+                "opened",
+                "reopened",
+                "synchronize",
+                "edited",
+            ],
+            "branches": ["main"],
         }
     ):
         problems.append(
@@ -626,20 +650,23 @@ def validate_trusted_workflow(text: str) -> list[str]:
         )
     if set(jobs) != {
         "trusted_build",
-        "trusted_data",
+        "trusted_poll",
         "checks",
     }:
         problems.append(
             "validation workflow jobs are not exactly "
-            "trusted_build, trusted_data and checks"
+            "trusted_build, trusted_poll and checks"
         )
     if document.get("permissions") != {
         "actions": "read",
         "contents": "read",
+        "pull-requests": "read",
+        "statuses": "write",
     }:
         problems.append(
             "pull-request validation top-level permissions are not "
-            "actions: read and contents: read"
+            "actions: read, contents: read, "
+            "pull-requests: read and statuses: write"
         )
     permissions = document.get("permissions")
     if (
@@ -658,7 +685,7 @@ def validate_trusted_workflow(text: str) -> list[str]:
         isinstance(permissions, dict)
         and any(
             value == "write"
-            and name != "contents"
+            and name not in {"contents", "statuses"}
             for name, value in permissions.items()
         )
     ):
@@ -722,15 +749,17 @@ def validate_trusted_workflow(text: str) -> list[str]:
                 f"pull-request validation contains forbidden command {command}"
             )
     trusted_build = jobs.get("trusted_build", {})
-    trusted_data = jobs.get("trusted_data", {})
+    trusted_poll = jobs.get("trusted_poll", {})
     for name, job in (
         ("trusted_build", trusted_build),
-        ("trusted_data", trusted_data),
+        ("trusted_poll", trusted_poll),
     ):
         expected_condition = (
             "github.event_name == 'push'"
             if name == "trusted_build"
-            else "github.event_name == 'pull_request_target'"
+            else "always() && (github.event_name == 'schedule' || "
+            "github.event_name == 'pull_request_target' || "
+            "needs.trusted_build.result == 'success')"
         )
         if job.get("if") != expected_condition:
             problems.append(
@@ -746,34 +775,40 @@ def validate_trusted_workflow(text: str) -> list[str]:
             if isinstance(step.get("uses"), str)
             and step["uses"].startswith("actions/checkout@")
         ]
-        if len(checkouts) != 2:
+        expected_checkouts = 2 if name == "trusted_build" else 1
+        if len(checkouts) != expected_checkouts:
             problems.append(
-                f"{name} does not have exactly two checkout steps"
+                f"{name} does not have the expected checkout steps"
             )
         checkout_with = {
             str(step.get("with", {}).get("path")): step.get("with", {})
             for step in checkouts
             if isinstance(step.get("with"), dict)
         }
-        expected_source_ref = (
-            "${{ github.sha }}"
-            if name == "trusted_build"
-            else "${{ github.event.pull_request.head.sha }}"
+        expected_source_ref = "${{ github.sha }}"
+        checkout_bindings_ok = (
+            checkout_with.get("policy", {}).get("ref")
+            == expected_source_ref
+            and (
+                name == "trusted_poll"
+                or checkout_with.get("source", {}).get("ref")
+                == expected_source_ref
+            )
         )
-        if (
-            checkout_with.get("policy", {}).get("ref") != "main"
-            or checkout_with.get("source", {}).get("ref")
-            != expected_source_ref
-        ):
+        if not checkout_bindings_ok:
             problems.append(
-                f"{name} is not bound to trusted main policy and exact source"
+                f"{name} is not bound to the exact policy and source SHA"
             )
         if any(
             checkout_with.get(path, {}).get(
                 "persist-credentials"
             )
             != "false"
-            for path in ("policy", "source")
+            for path in (
+                ("policy", "source")
+                if name == "trusted_build"
+                else ("policy",)
+            )
         ):
             problems.append(
                 f"{name} persists policy or source checkout credentials"
@@ -816,42 +851,93 @@ def validate_trusted_workflow(text: str) -> list[str]:
             problems.append(
                 "trusted_build does not bind the checker to the PR head SHA"
             )
-        if name == "trusted_data" and not (
-            checker_steps and workspace_bound
+        if name == "trusted_build":
+            invalidation_steps = [
+                step
+                for step in trusted_steps
+                if isinstance(step.get("run"), str)
+                and "tools.ci.check_open_prs"
+                in step["run"]
+            ]
+            if (
+                len(invalidation_steps) != 1
+                or invalidation_steps[0].get("working-directory")
+                != "policy"
+                or invalidation_steps[0].get("run")
+                != "python -B -P -m tools.ci.check_open_prs "
+                "--invalidate-only"
+            ):
+                problems.append(
+                    "trusted_build does not invalidate stale statuses "
+                    "before its slow checks"
+                )
+            else:
+                environment = invalidation_steps[0].get("env", {})
+                if (
+                    not isinstance(environment, dict)
+                    or environment.get("GITHUB_TOKEN")
+                    != "${{ github.token }}"
+                    or environment.get("GITHUB_REPOSITORY")
+                    != "${{ github.repository }}"
+                    or environment.get("POLICY_SHA")
+                    != "${{ github.sha }}"
+                    or environment.get("POLICY_ROOT")
+                    != "${{ github.workspace }}/policy"
+                    or environment.get("PYTHONPATH")
+                    != "${{ github.workspace }}/policy"
+                    or environment.get("STATUS_URL")
+                    != "${{ github.server_url }}/${{ github.repository }}/"
+                    "actions/runs/${{ github.run_id }}"
+                ):
+                    problems.append(
+                        "trusted_build invalidation bindings differ"
+                    )
+        if name == "trusted_poll" and not any(
+            isinstance(step.get("run"), str)
+            and "tools.ci.check_open_prs" in step["run"]
+            for step in trusted_steps
         ):
             problems.append(
-                "trusted_data does not run the trusted checker"
+                "trusted_poll does not run the open-PR verifier"
             )
-        if name == "trusted_data":
-            if not any(
-                "--data-only" in step.get("run", "")
-                for step in checker_steps
-            ):
-                problems.append(
-                    "trusted_data does not run data-only policy validation"
-                )
-            if not any(
-                isinstance(step.get("run"), str)
-                and "policy/tools/ci/check_preview.py"
-                in step["run"]
+        if name == "trusted_poll":
+            open_pr_steps = [
+                step
                 for step in trusted_steps
+                if isinstance(step.get("run"), str)
+                and "tools.ci.check_open_prs" in step["run"]
+            ]
+            if (
+                len(open_pr_steps) != 1
+                or open_pr_steps[0].get("working-directory")
+                != "policy"
+                or open_pr_steps[0].get("run")
+                != "python -B -P -m tools.ci.check_open_prs"
             ):
                 problems.append(
-                    "trusted_data does not require the unprivileged preview"
+                    "trusted_poll does not have one exact open-PR verifier step"
                 )
-            if any(
-                isinstance(step.get("run"), str)
-                and (
-                    "dotnet build" in step["run"]
-                    or "dotnet test" in step["run"]
-                    or "dotnet restore" in step["run"]
-                    or "az bicep build" in step["run"]
-                )
-                for step in trusted_steps
-            ):
-                problems.append(
-                    "trusted_data executes PR build or IaC commands"
-                )
+            else:
+                environment = open_pr_steps[0].get("env", {})
+                if (
+                    not isinstance(environment, dict)
+                    or environment.get("GITHUB_TOKEN")
+                    != "${{ github.token }}"
+                    or environment.get("GITHUB_REPOSITORY")
+                    != "${{ github.repository }}"
+                    or environment.get("POLICY_SHA")
+                    != "${{ github.sha }}"
+                    or environment.get("POLICY_ROOT")
+                    != "${{ github.workspace }}/policy"
+                    or environment.get("PYTHONPATH")
+                    != "${{ github.workspace }}/policy"
+                    or environment.get("STATUS_URL")
+                    != "${{ github.server_url }}/${{ github.repository }}/"
+                    "actions/runs/${{ github.run_id }}"
+                ):
+                    problems.append(
+                        "trusted_poll open-PR verifier bindings differ"
+                    )
     checks = jobs.get("checks", {})
     if checks.get("if") != "always()":
         problems.append(
@@ -860,7 +946,7 @@ def validate_trusted_workflow(text: str) -> list[str]:
     if (
         "checks" in jobs
         and checks.get("needs")
-        != ["trusted_build", "trusted_data"]
+        != ["trusted_build", "trusted_poll"]
     ):
         problems.append(
             "validation aggregate checks job does not require trusted jobs"
@@ -1869,11 +1955,12 @@ def validate_no_runtime_configuration() -> list[str]:
     return problems
 
 
-def validate_changed_paths(
-    base: str | None, head: str
-) -> list[str]:
+def enumerate_changed_paths(
+    base: str | None,
+    head: str,
+) -> tuple[set[str], list[str]]:
     if base is None:
-        return []
+        return set(), []
     completed = subprocess.run(
         [
             "git",
@@ -1881,6 +1968,8 @@ def validate_changed_paths(
             str(ROOT),
             "diff",
             "--name-only",
+            "--no-renames",
+            "-z",
             f"{base}..{head}",
         ],
         check=False,
@@ -1888,9 +1977,25 @@ def validate_changed_paths(
         text=True,
     )
     if completed.returncode != 0:
-        return [f"cannot enumerate changed paths: {completed.stderr.strip()}"]
+        return set(), [
+            "cannot enumerate changed paths: "
+            f"{completed.stderr.strip()}"
+        ]
+    if "\0" in completed.stdout:
+        values = completed.stdout.split("\0")
+    else:
+        values = completed.stdout.splitlines()
+    return {value for value in values if value}, []
+
+
+def validate_changed_paths(
+    base: str | None, head: str
+) -> list[str]:
+    changed, problems = enumerate_changed_paths(base, head)
+    if problems:
+        return problems
     problems: list[str] = []
-    for relative in completed.stdout.splitlines():
+    for relative in sorted(changed):
         if relative in ALLOWED_CHANGE_FILES:
             continue
         if any(
@@ -1906,32 +2011,18 @@ def validate_policy_scope(
     base: str | None,
     head: str,
 ) -> list[str]:
-    if base is None:
-        return []
-    completed = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(ROOT),
-            "diff",
-            "--name-only",
-            f"{base}..{head}",
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
+    changed, problems = enumerate_changed_paths(base, head)
+    if problems:
+        return problems
+    modified = sorted(
+        relative
+        for relative in changed
+        if relative in PROTECTED_POLICY_PATHS
+        or any(
+            relative.startswith(prefix)
+            for prefix in PROTECTED_POLICY_PREFIXES
+        )
     )
-    if completed.returncode != 0:
-        return [
-            f"cannot enumerate protected policy paths: "
-            f"{completed.stderr.strip()}"
-        ]
-    changed = {
-        line
-        for line in completed.stdout.splitlines()
-        if line
-    }
-    modified = sorted(changed & PROTECTED_POLICY_PATHS)
     if modified:
         return [
             "PR changes protected trusted policy path(s): "
@@ -1958,6 +2049,7 @@ def validate_policy_only() -> list[str]:
     for relative in (
         "tools/ci/check_build.py",
         "tools/ci/check_preview.py",
+        "tools/ci/check_open_prs.py",
     ):
         path = ROOT / relative
         if not path.is_file() or path_is_link(path):
@@ -1976,6 +2068,22 @@ def validate_policy_only() -> list[str]:
                 problems.append(
                     f"{path}: trusted policy does not compile"
                 )
+    tests = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(ROOT / "tools/ci/test_check_open_prs.py"),
+        ],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if tests.returncode != 0:
+        problems.append(
+            "trusted policy tests failed: "
+            + (tests.stderr or tests.stdout).strip()
+        )
     return problems
 
 
