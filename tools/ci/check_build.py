@@ -92,12 +92,12 @@ EXPECTED_COMPILED_IAC_SHA256 = (
     "227f0e5ffb64954bb13789c6577b"
 )
 EXPECTED_VALIDATE_WORKFLOW_SHA256 = (
-    "c5c0e3d25b7954fbe2733a9d7c8d0def05434c52"
-    "486c301a3a7f8b785230beaf"
+    "4a6baee206313bc0fc00292ee2456a15bb00ef33"
+    "88d27f4cb3e4389380a68d35"
 )
 EXPECTED_PREVIEW_WORKFLOW_SHA256 = (
-    "c5a4f74b94397f2caa09ee83b5c74f0deabe7d5fb"
-    "07caf4597112057b1cf506f"
+    "cc76130928b822938d838d1878a79a1a165c9ad7"
+    "b3540f288b0fdcf2d4368d84"
 )
 EXPECTED_DEPLOY_WORKFLOW_SHA256 = (
     "ff22298b3617d4d7feda2765e0e5244fc24a5993"
@@ -542,7 +542,13 @@ def validate_preview_workflow(text: str) -> list[str]:
     if (
         not isinstance(triggers, dict)
         or triggers.get("pull_request") != {
-            "branches": ["main"]
+            "types": [
+                "opened",
+                "reopened",
+                "synchronize",
+                "edited",
+            ],
+            "branches": ["main"],
         }
     ):
         problems.append(
@@ -608,23 +614,18 @@ def validate_trusted_workflow(text: str) -> list[str]:
             "validation workflow structure differs from the reviewed policy"
         )
     jobs = workflow_jobs(document)
-    if document.get("concurrency") != {
-        "group": "augur-pr-validation",
-        "cancel-in-progress": (
-            "${{ github.event_name != 'schedule' }}"
-        ),
-    }:
+    if "concurrency" in document:
         problems.append(
-            "validation workflow concurrency does not supersede stale runs"
+            "validation workflow has an unsafe workflow-level concurrency"
         )
     if workflow_triggers(document) != {
-        "pull_request_target",
         "schedule",
         "push",
+        "workflow_run",
     }:
         problems.append(
             "validation workflow triggers are not exactly "
-            "schedule, push, and pull_request_target"
+            "schedule, push, and preview workflow completion"
         )
     triggers = document.get("on")
     if (
@@ -635,14 +636,9 @@ def validate_trusted_workflow(text: str) -> list[str]:
         or triggers.get("schedule") != [
             {"cron": "*/5 * * * *"}
         ]
-        or triggers.get("pull_request_target") != {
-            "types": [
-                "opened",
-                "reopened",
-                "synchronize",
-                "edited",
-            ],
-            "branches": ["main"],
+        or triggers.get("workflow_run") != {
+            "workflows": ["preview"],
+            "types": ["requested", "completed"],
         }
     ):
         problems.append(
@@ -650,12 +646,13 @@ def validate_trusted_workflow(text: str) -> list[str]:
         )
     if set(jobs) != {
         "trusted_build",
+        "trusted_invalidate",
         "trusted_poll",
         "checks",
     }:
         problems.append(
             "validation workflow jobs are not exactly "
-            "trusted_build, trusted_poll and checks"
+            "trusted_build, trusted_invalidate, trusted_poll and checks"
         )
     if document.get("permissions") != {
         "actions": "read",
@@ -749,21 +746,42 @@ def validate_trusted_workflow(text: str) -> list[str]:
                 f"pull-request validation contains forbidden command {command}"
             )
     trusted_build = jobs.get("trusted_build", {})
+    trusted_invalidate = jobs.get("trusted_invalidate", {})
     trusted_poll = jobs.get("trusted_poll", {})
     for name, job in (
         ("trusted_build", trusted_build),
+        ("trusted_invalidate", trusted_invalidate),
         ("trusted_poll", trusted_poll),
     ):
-        expected_condition = (
-            "github.event_name == 'push'"
-            if name == "trusted_build"
-            else "always() && (github.event_name == 'schedule' || "
-            "github.event_name == 'pull_request_target' || "
-            "needs.trusted_build.result == 'success')"
-        )
+        expected_conditions = {
+            "trusted_build": "github.event_name == 'push'",
+            "trusted_invalidate": "github.event_name == 'push'",
+            "trusted_poll": (
+                "always() && (github.event_name == 'schedule' || "
+                "(github.event_name == 'workflow_run' && "
+                "github.event.workflow_run.path == "
+                "'.github/workflows/preview.yml') || "
+                "(github.event_name == 'push' && "
+                "needs.trusted_build.result == 'success' && "
+                "needs.trusted_invalidate.result == 'success'))"
+            ),
+        }
+        expected_condition = expected_conditions[name]
         if job.get("if") != expected_condition:
             problems.append(
                 f"{name} is not restricted to its trusted event"
+            )
+        if "concurrency" in job:
+            problems.append(
+                f"{name} uses attacker-reproducible concurrency"
+            )
+        if (
+            name == "trusted_poll"
+            and job.get("needs")
+            != ["trusted_build", "trusted_invalidate"]
+        ):
+            problems.append(
+                "trusted_poll does not require build and early invalidation"
             )
         trusted_steps = [
             step
@@ -790,7 +808,7 @@ def validate_trusted_workflow(text: str) -> list[str]:
             checkout_with.get("policy", {}).get("ref")
             == expected_source_ref
             and (
-                name == "trusted_poll"
+                name != "trusted_build"
                 or checkout_with.get("source", {}).get("ref")
                 == expected_source_ref
             )
@@ -851,7 +869,7 @@ def validate_trusted_workflow(text: str) -> list[str]:
             problems.append(
                 "trusted_build does not bind the checker to the PR head SHA"
             )
-        if name == "trusted_build":
+        if name == "trusted_invalidate":
             invalidation_steps = [
                 step
                 for step in trusted_steps
@@ -868,8 +886,7 @@ def validate_trusted_workflow(text: str) -> list[str]:
                 "--invalidate-only"
             ):
                 problems.append(
-                    "trusted_build does not invalidate stale statuses "
-                    "before its slow checks"
+                    "trusted_invalidate does not preempt stale statuses"
                 )
             else:
                 environment = invalidation_steps[0].get("env", {})
@@ -890,7 +907,7 @@ def validate_trusted_workflow(text: str) -> list[str]:
                     "actions/runs/${{ github.run_id }}"
                 ):
                     problems.append(
-                        "trusted_build invalidation bindings differ"
+                        "trusted_invalidate bindings differ"
                     )
         if name == "trusted_poll" and not any(
             isinstance(step.get("run"), str)
@@ -939,14 +956,22 @@ def validate_trusted_workflow(text: str) -> list[str]:
                         "trusted_poll open-PR verifier bindings differ"
                     )
     checks = jobs.get("checks", {})
-    if checks.get("if") != "always()":
+    if checks.get("if") != (
+        "always() && (github.event_name != 'workflow_run' || "
+        "github.event.workflow_run.path == "
+        "'.github/workflows/preview.yml')"
+    ):
         problems.append(
-            "trusted aggregate checks job is not always evaluated"
+            "trusted aggregate checks job event scope differs"
         )
     if (
         "checks" in jobs
         and checks.get("needs")
-        != ["trusted_build", "trusted_poll"]
+        != [
+            "trusted_build",
+            "trusted_invalidate",
+            "trusted_poll",
+        ]
     ):
         problems.append(
             "validation aggregate checks job does not require trusted jobs"
