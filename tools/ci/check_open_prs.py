@@ -486,6 +486,18 @@ def publish_if_current(
             return [
                 "Commit SHA is no longer unique among open PRs"
             ]
+        if (
+            preview_status(
+                token,
+                repository,
+                identity.number,
+                identity.base_sha,
+                identity.head_sha,
+                identity.head_repository,
+            )
+            != "success"
+        ):
+            return ["Preview is no longer successful"]
     set_status(
         token,
         repository,
@@ -494,6 +506,49 @@ def publish_if_current(
         target_url,
         description,
     )
+    if state == "success":
+        post = current_binding_problems(
+            token,
+            repository,
+            identity,
+            policy_sha,
+        )
+        if not post:
+            current_heads = {
+                current.number
+                for current in (
+                    pull_identity(value, repository)
+                    for value in open_pulls(token, repository)
+                )
+                if current.head_sha == identity.head_sha
+            }
+            if current_heads != {identity.number}:
+                post.append(
+                    "Commit SHA is no longer unique among open PRs"
+                )
+        if (
+            not post
+            and preview_status(
+                token,
+                repository,
+                identity.number,
+                identity.base_sha,
+                identity.head_sha,
+                identity.head_repository,
+            )
+            != "success"
+        ):
+            post.append("Preview is no longer successful")
+        if post:
+            set_status(
+                token,
+                repository,
+                identity.head_sha,
+                "pending",
+                target_url,
+                "Terminal trusted binding changed",
+            )
+            return post
     return []
 
 

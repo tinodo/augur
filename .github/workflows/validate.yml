@@ -6,18 +6,12 @@ on:
       - main
   schedule:
     - cron: "*/5 * * * *"
-  pull_request_target:
+  workflow_run:
+    workflows:
+      - preview
     types:
-      - opened
-      - reopened
-      - synchronize
-      - edited
-    branches:
-      - main
-
-concurrency:
-  group: augur-pr-validation
-  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+      - requested
+      - completed
 
 permissions:
   actions: read
@@ -38,16 +32,6 @@ jobs:
           path: policy
           fetch-depth: 0
           persist-credentials: false
-      - name: Invalidate stale PR statuses
-        working-directory: policy
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          STATUS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          POLICY_ROOT: ${{ github.workspace }}/policy
-          POLICY_SHA: ${{ github.sha }}
-          PYTHONPATH: ${{ github.workspace }}/policy
-        run: python -B -P -m tools.ci.check_open_prs --invalidate-only
       - name: Check out merged main source
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
@@ -122,11 +106,34 @@ jobs:
           path: source/artifacts/
           if-no-files-found: error
           retention-days: 14
+  trusted_invalidate:
+    name: trusted invalidate
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out trusted policy
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.sha }}
+          path: policy
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Invalidate stale PR statuses
+        working-directory: policy
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          STATUS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          POLICY_ROOT: ${{ github.workspace }}/policy
+          POLICY_SHA: ${{ github.sha }}
+          PYTHONPATH: ${{ github.workspace }}/policy
+        run: python -B -P -m tools.ci.check_open_prs --invalidate-only
   trusted_poll:
     name: trusted poll
-    if: always() && (github.event_name == 'schedule' || github.event_name == 'pull_request_target' || needs.trusted_build.result == 'success')
+    if: always() && (github.event_name == 'schedule' || (github.event_name == 'workflow_run' && github.event.workflow_run.path == '.github/workflows/preview.yml') || (github.event_name == 'push' && needs.trusted_build.result == 'success' && needs.trusted_invalidate.result == 'success'))
     needs:
       - trusted_build
+      - trusted_invalidate
     runs-on: ubuntu-24.04
     steps:
       - name: Check out trusted policy
@@ -150,20 +157,23 @@ jobs:
         run: python -B -P -m tools.ci.check_open_prs
   checks:
     name: checks
-    if: always()
+    if: always() && (github.event_name != 'workflow_run' || github.event.workflow_run.path == '.github/workflows/preview.yml')
     needs:
       - trusted_build
+      - trusted_invalidate
       - trusted_poll
     runs-on: ubuntu-24.04
     steps:
       - name: Require all event-specific trusted checks
         env:
           BUILD_RESULT: ${{ needs.trusted_build.result }}
+          INVALIDATE_RESULT: ${{ needs.trusted_invalidate.result }}
           POLL_RESULT: ${{ needs.trusted_poll.result }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           case "$EVENT_NAME" in
-            push) test "$BUILD_RESULT" = "success" && test "$POLL_RESULT" = "success" ;;
-            schedule|pull_request_target) test "$POLL_RESULT" = "success" ;;
+            push) test "$BUILD_RESULT" = "success" && test "$INVALIDATE_RESULT" = "success" && test "$POLL_RESULT" = "success" ;;
+            schedule) test "$POLL_RESULT" = "success" ;;
+            workflow_run) test "$POLL_RESULT" = "success" ;;
             *) exit 1 ;;
           esac

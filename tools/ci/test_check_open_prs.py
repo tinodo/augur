@@ -455,6 +455,54 @@ class OpenPrPollerTests(unittest.TestCase):
         self.assertTrue(problems)
         self.assertEqual(publish.call_count, 0)
 
+    def test_success_is_reverted_if_preview_changes_after_post(
+        self,
+    ) -> None:
+        identity = check_open_prs.pull_identity(
+            pull(12),
+            "owner/repository",
+        )
+        with (
+            patch.object(
+                check_open_prs,
+                "current_binding_problems",
+                return_value=[],
+            ),
+            patch.object(
+                check_open_prs,
+                "open_pulls",
+                return_value=[pull(12)],
+            ),
+            patch.object(
+                check_open_prs,
+                "preview_status",
+                side_effect=["success", "pending"],
+            ),
+            patch.object(
+                check_open_prs,
+                "set_status",
+            ) as publish,
+        ):
+            problems = check_open_prs.publish_if_current(
+                "token",
+                "owner/repository",
+                identity,
+                "b" * 40,
+                "success",
+                "https://example.invalid/run",
+            )
+        self.assertEqual(
+            problems,
+            ["Preview is no longer successful"],
+        )
+        self.assertEqual(
+            [
+                invocation.args[3]
+                for invocation in publish.call_args_list
+            ],
+            ["success", "pending"],
+        )
+
     def test_clone_materializes_raw_blobs_without_checkout(
         self,
     ) -> None:
