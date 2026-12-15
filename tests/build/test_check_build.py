@@ -169,12 +169,12 @@ class BuildBoundaryTests(unittest.TestCase):
             validate_trusted_workflow(trusted), []
         )
         trusted_extra = trusted.replace(
-            "on:\n  pull_request_target:",
-            "on:\n  pull_request:\n  pull_request_target:",
+            "  pull_request_target:\n",
+            "  workflow_dispatch:\n",
         )
         self.assertIn(
             "validation workflow triggers are not exactly "
-            "pull_request_target and push",
+            "schedule, push, and pull_request_target",
             " ".join(
                 validate_trusted_workflow(trusted_extra)
             ),
@@ -485,18 +485,43 @@ class BuildBoundaryTests(unittest.TestCase):
         self,
     ) -> None:
         head = "a" * 40
+        base = "b" * 40
+        pull_number = 17
+        head_repository = "contributor/repository"
         responses = [
             {
                 "workflow_runs": [
                     {
-                        "path": ".github/workflows/validate.yml",
                         "path": ".github/workflows/preview.yml",
                         "event": "pull_request",
                         "head_sha": head,
                         "run_number": 1,
+                        "run_attempt": 1,
                         "status": "completed",
                         "conclusion": "success",
                         "jobs_url": "https://example.invalid/jobs",
+                        "head_repository": {
+                            "full_name": head_repository
+                        },
+                        "pull_requests": [
+                            {
+                                "number": pull_number,
+                                "base": {
+                                    "sha": base,
+                                    "repo": {
+                                        "full_name": (
+                                            "owner/repository"
+                                        )
+                                    },
+                                },
+                                "head": {
+                                    "sha": head,
+                                    "repo": {
+                                        "full_name": head_repository
+                                    },
+                                },
+                            }
+                        ],
                     }
                 ]
             },
@@ -517,7 +542,10 @@ class BuildBoundaryTests(unittest.TestCase):
                 check_preview.preview_succeeded(
                     "token",
                     "owner/repository",
+                    pull_number,
+                    base,
                     head,
+                    head_repository,
                 )
             )
         bad_responses = [
@@ -539,14 +567,125 @@ class BuildBoundaryTests(unittest.TestCase):
                 check_preview.preview_succeeded(
                     "token",
                     "owner/repository",
+                    pull_number,
+                    base,
                     head,
+                    head_repository,
                 )
+            )
+        with patch.object(
+            check_preview,
+            "api_get",
+            side_effect=[
+                {
+                    "workflow_runs": [
+                        {
+                            "path": ".github/workflows/preview.yml",
+                            "event": "pull_request",
+                            "head_sha": head,
+                            "run_number": 1,
+                            "run_attempt": 1,
+                            "status": "in_progress",
+                            "head_repository": {
+                                "full_name": head_repository
+                            },
+                            "pull_requests": [
+                                {
+                                    "number": pull_number,
+                                    "base": {
+                                        "sha": base,
+                                        "repo": {
+                                            "full_name": (
+                                                "owner/repository"
+                                            )
+                                        },
+                                    },
+                                    "head": {
+                                        "sha": head,
+                                        "repo": {
+                                            "full_name": head_repository
+                                        },
+                                    },
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ],
+        ):
+            self.assertEqual(
+                check_preview.preview_status(
+                    "token",
+                    "owner/repository",
+                    pull_number,
+                    base,
+                    head,
+                    head_repository,
+                ),
+                "pending",
+            )
+        mismatched = responses[0]
+        mismatched["workflow_runs"][0]["pull_requests"][0][
+            "number"
+        ] = pull_number + 1
+        with patch.object(
+            check_preview,
+            "api_get",
+            return_value=mismatched,
+        ):
+            self.assertEqual(
+                check_preview.preview_status(
+                    "token",
+                    "owner/repository",
+                    pull_number,
+                    base,
+                    head,
+                    head_repository,
+                ),
+                "pending",
+            )
+        with patch.object(
+            check_preview.urllib.request,
+            "urlopen",
+        ) as request:
+            request.return_value.__enter__.return_value.read.return_value = b"{}"
+            check_preview.set_status(
+                "token",
+                "owner/repository",
+                head,
+                "success",
+                "https://example.invalid/run",
+                "Trusted policy abcd123",
+            )
+            submitted = request.call_args.args[0]
+            self.assertEqual(submitted.method, "POST")
+            self.assertIn(
+                b'"context":"checks"',
+                submitted.data,
             )
         with patch(
             "tools.ci.check_build.subprocess.run",
             return_value=SimpleNamespace(
                 returncode=0,
-                stdout="tools/ci/check_build.py\n",
+                stdout=(
+                    "tools/ci/check_build.py\0"
+                    "tools/ci/renamed.py\0"
+                ),
+                stderr="",
+            ),
+        ) as git_diff:
+            self.assertTrue(
+                validate_policy_scope("a" * 40, "b" * 40)
+            )
+            self.assertIn(
+                "--no-renames",
+                git_diff.call_args.args[0],
+            )
+        with patch(
+            "tools.ci.check_build.subprocess.run",
+            return_value=SimpleNamespace(
+                returncode=0,
+                stdout="tools/ci/urllib/__init__.py\0",
                 stderr="",
             ),
         ):
