@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "scope": "resourceGroup",
+  "workerNames": [
+    "brain",
+    "hands",
+    "scope-controller",
+    "librarian",
+    "registrar"
+  ],
+  "modules": {
+    "br/public:avm/res/managed-identity/user-assigned-identity:0.6.0": 1,
+    "br/public:avm/res/storage/storage-account:0.33.4": 1,
+    "br/public:avm/res/web/site:0.24.1": 1
+  },
+  "identityPerWorker": true,
+  "rawResourceTypes": {
+    "Microsoft.Web/serverfarms": 1
+  }
+}
