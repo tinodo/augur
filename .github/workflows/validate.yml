@@ -1,16 +1,29 @@
 name: validate
 
 on:
-  pull_request_target:
-    branches:
-      - main
   push:
     branches:
       - main
+  schedule:
+    - cron: "*/5 * * * *"
+  pull_request_target:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - edited
+    branches:
+      - main
+
+concurrency:
+  group: augur-pr-validation
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 permissions:
   actions: read
   contents: read
+  pull-requests: read
+  statuses: write
 
 jobs:
   trusted_build:
@@ -21,10 +34,20 @@ jobs:
       - name: Check out trusted policy
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          ref: main
+          ref: ${{ github.sha }}
           path: policy
           fetch-depth: 0
           persist-credentials: false
+      - name: Invalidate stale PR statuses
+        working-directory: policy
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          STATUS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          POLICY_ROOT: ${{ github.workspace }}/policy
+          POLICY_SHA: ${{ github.sha }}
+          PYTHONPATH: ${{ github.workspace }}/policy
+        run: python -B -P -m tools.ci.check_open_prs --invalidate-only
       - name: Check out merged main source
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
@@ -99,55 +122,48 @@ jobs:
           path: source/artifacts/
           if-no-files-found: error
           retention-days: 14
-  trusted_data:
-    name: trusted data
-    if: github.event_name == 'pull_request_target'
+  trusted_poll:
+    name: trusted poll
+    if: always() && (github.event_name == 'schedule' || github.event_name == 'pull_request_target' || needs.trusted_build.result == 'success')
+    needs:
+      - trusted_build
     runs-on: ubuntu-24.04
     steps:
       - name: Check out trusted policy
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          ref: main
+          ref: ${{ github.sha }}
           path: policy
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Check out PR source as data
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: source
           fetch-depth: 0
           persist-credentials: false
       - name: Install trusted pinned parser
         run: python -m pip install --requirement policy/tools/ci/requirements.txt
-      - name: Verify PR source using trusted data-only policy
-        env:
-          AUGUR_WORKSPACE: ${{ github.workspace }}/source
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
-        run: python "$GITHUB_WORKSPACE/policy/tools/ci/check_build.py" --data-only --base "$BASE_SHA" --head "$SOURCE_SHA"
-      - name: Require successful unprivileged preview
+      - name: Validate all open pull requests
+        working-directory: policy
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
-        run: python "$GITHUB_WORKSPACE/policy/tools/ci/check_preview.py"
+          STATUS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          POLICY_ROOT: ${{ github.workspace }}/policy
+          POLICY_SHA: ${{ github.sha }}
+          PYTHONPATH: ${{ github.workspace }}/policy
+        run: python -B -P -m tools.ci.check_open_prs
   checks:
     name: checks
     if: always()
     needs:
       - trusted_build
-      - trusted_data
+      - trusted_poll
     runs-on: ubuntu-24.04
     steps:
       - name: Require all event-specific trusted checks
         env:
           BUILD_RESULT: ${{ needs.trusted_build.result }}
-          DATA_RESULT: ${{ needs.trusted_data.result }}
+          POLL_RESULT: ${{ needs.trusted_poll.result }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           case "$EVENT_NAME" in
-            push) test "$BUILD_RESULT" = "success" ;;
-            pull_request_target) test "$DATA_RESULT" = "success" ;;
+            push) test "$BUILD_RESULT" = "success" && test "$POLL_RESULT" = "success" ;;
+            schedule|pull_request_target) test "$POLL_RESULT" = "success" ;;
             *) exit 1 ;;
           esac
