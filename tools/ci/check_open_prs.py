@@ -29,6 +29,7 @@ POLICY_ROOT = Path(
     os.environ.get("POLICY_ROOT", SCRIPT_ROOT.parents[1])
 ).resolve()
 SHA_PATTERN = re.compile(r"[0-9a-f]{40}")
+STALE_BASE_MESSAGE = "PR base is no longer current main"
 
 
 @dataclass(frozen=True)
@@ -440,6 +441,8 @@ def current_binding_problems(
     repository: str,
     identity: PullIdentity,
     policy_sha: str,
+    *,
+    require_current_base: bool = True,
 ) -> list[str]:
     current = current_pull(token, repository, identity.number)
     main_sha = current_main_sha(token, repository)
@@ -448,8 +451,8 @@ def current_binding_problems(
         problems.append("PR identity changed during validation")
     if main_sha != policy_sha:
         problems.append("main advanced during validation")
-    if current.base_sha != main_sha:
-        problems.append("PR base is no longer current main")
+    if require_current_base and current.base_sha != main_sha:
+        problems.append(STALE_BASE_MESSAGE)
     return problems
 
 
@@ -552,6 +555,7 @@ def main() -> int:
                 repository,
                 identity,
                 expected_policy_sha,
+                require_current_base=False,
             )
             if binding:
                 print(
@@ -586,6 +590,21 @@ def main() -> int:
         return 1 if failed else 0
     for identity in active_identities:
         try:
+            binding = current_binding_problems(
+                token,
+                repository,
+                identity,
+                expected_policy_sha,
+            )
+            if binding:
+                print(
+                    f"PR #{identity.number}: "
+                    + "; ".join(binding),
+                    file=sys.stderr,
+                )
+                if binding != [STALE_BASE_MESSAGE]:
+                    failed = True
+                continue
             if shared_heads[identity.head_sha] > 1:
                 problems = publish_if_current(
                     token,

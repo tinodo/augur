@@ -238,7 +238,11 @@ class OpenPrPollerTests(unittest.TestCase):
             patch.object(
                 check_open_prs,
                 "current_binding_problems",
-                side_effect=[[], ["main advanced during validation"]],
+                side_effect=[
+                    [],
+                    [],
+                    ["main advanced during validation"],
+                ],
             ),
             patch.object(
                 check_open_prs,
@@ -261,6 +265,56 @@ class OpenPrPollerTests(unittest.TestCase):
             for invocation in publish.call_args_list
         ]
         self.assertEqual(states, ["pending"])
+
+    def test_main_keeps_stale_base_pending_without_failing_job(
+        self,
+    ) -> None:
+        expected = "b" * 40
+        with (
+            patch.dict(
+                os.environ,
+                self.environment(expected),
+                clear=False,
+            ),
+            patch.object(
+                check_open_prs,
+                "run_git",
+                return_value=(
+                    process(output=expected + "\n"),
+                    None,
+                ),
+            ),
+            patch.object(
+                check_open_prs,
+                "open_pulls",
+                return_value=[pull(15)],
+            ),
+            patch.object(
+                check_open_prs,
+                "current_binding_problems",
+                side_effect=[
+                    [],
+                    [check_open_prs.STALE_BASE_MESSAGE],
+                ],
+            ),
+            patch.object(
+                check_open_prs,
+                "preview_status",
+            ) as preview,
+            patch.object(
+                check_open_prs,
+                "set_status",
+            ) as publish,
+        ):
+            self.assertEqual(check_open_prs.main(), 0)
+        self.assertEqual(preview.call_count, 0)
+        self.assertEqual(
+            [
+                invocation.args[3]
+                for invocation in publish.call_args_list
+            ],
+            ["pending"],
+        )
 
     def test_main_blocks_one_commit_shared_by_open_pull_requests(
         self,
