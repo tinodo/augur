@@ -104,6 +104,23 @@ class OpenPrPollerTests(unittest.TestCase):
         ):
             self.assertEqual(check_open_prs.main(), 1)
 
+    def test_child_checker_keeps_the_pinned_runner_user_site(
+        self,
+    ) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "GITHUB_TOKEN": "token",
+                "PYTHONNOUSERSITE": "inherited",
+            },
+            clear=False,
+        ):
+            environment = (
+                check_open_prs.credential_free_environment()
+            )
+        self.assertNotIn("GITHUB_TOKEN", environment)
+        self.assertNotIn("PYTHONNOUSERSITE", environment)
+
     def test_preview_requires_exact_pull_association(
         self,
     ) -> None:
