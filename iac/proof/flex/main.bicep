@@ -7,6 +7,9 @@ param functionAppName string
 param appServicePlanName string
 param applicationInsightsName string
 param logAnalyticsName string
+param storageBlobDataOwnerRoleId string
+param storageQueueDataContributorRoleId string
+param monitoringMetricsPublisherRoleId string
 
 var product = 'augur'
 var queueName = 'flex-proof-invocations'
@@ -163,10 +166,6 @@ module functionApp 'br/public:avm/res/web/site:0.15.1' = {
     tags: tags
   }
 }
-
-var storageBlobDataOwnerRoleId = 'b7e6dc6d-f1e8-4753-8033-0f276bb0955b'
-var storageQueueDataContributorRoleId = '974c5e8b-45b9-4653-ba55-5f855dd0fb88'
-var monitoringMetricsPublisherRoleId = '3913510d-42f4-4e42-8a64-420c390055eb'
 
 resource storageBlobRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(storageAccount.id, runtimeIdentity.id, storageBlobDataOwnerRoleId)

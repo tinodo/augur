@@ -173,6 +173,16 @@ jobs:
             "Storage Queue Data Message Sender",
             self.lint(without_queue_sender, "deploy.yml"),
         )
+        without_runtime_role_binding = deploy.replace(
+            'storageBlobDataOwnerRoleId="$STORAGE_BLOB_DATA_OWNER_ROLE_ID"',
+            'unboundRoleId="$STORAGE_BLOB_DATA_OWNER_ROLE_ID"',
+            1,
+        )
+        self.assertIn(
+            'deploy workflow is missing binding: '
+            'storageBlobDataOwnerRoleId="$STORAGE_BLOB_DATA_OWNER_ROLE_ID"',
+            self.lint(without_runtime_role_binding, "deploy.yml"),
+        )
         direct_bicep = deploy.replace(
             "--template-file artifacts/flex-proof/flex-proof-template.json",
             "--template-file iac/proof/flex/main.bicep",

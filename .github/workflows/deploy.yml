@@ -288,6 +288,22 @@ jobs:
       - name: Deploy reviewed Flex infrastructure
         if: env.OPERATION == 'deploy'
         run: |
+          resolve_role() {
+            role_name="$1"
+            matches="$(az role definition list \
+              --name "$role_name" \
+              --only-show-errors \
+              --output json)"
+            test "$(jq 'length' <<<"$matches")" = "1"
+            test "$(jq -r '.[0].roleName' <<<"$matches")" = "$role_name"
+            role_id="$(jq -r '.[0].name' <<<"$matches")"
+            printf '%s\n' "$role_id" | grep -Eiq \
+              '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            printf '%s' "$role_id"
+          }
+          STORAGE_BLOB_DATA_OWNER_ROLE_ID="$(resolve_role "Storage Blob Data Owner")"
+          STORAGE_QUEUE_DATA_CONTRIBUTOR_ROLE_ID="$(resolve_role "Storage Queue Data Contributor")"
+          MONITORING_METRICS_PUBLISHER_ROLE_ID="$(resolve_role "Monitoring Metrics Publisher")"
           mkdir -p artifacts/evidence
           az deployment group create \
             --resource-group "$PROOF_RESOURCE_GROUP" \
@@ -295,6 +311,9 @@ jobs:
             --mode Incremental \
             --template-file artifacts/flex-proof/flex-proof-template.json \
             --parameters @iac/proof/flex/parameters.proof.json \
+              storageBlobDataOwnerRoleId="$STORAGE_BLOB_DATA_OWNER_ROLE_ID" \
+              storageQueueDataContributorRoleId="$STORAGE_QUEUE_DATA_CONTRIBUTOR_ROLE_ID" \
+              monitoringMetricsPublisherRoleId="$MONITORING_METRICS_PUBLISHER_ROLE_ID" \
             --only-show-errors \
             --output json > artifacts/evidence/deployment.json
       - name: Deploy the approved package

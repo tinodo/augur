@@ -303,6 +303,15 @@ class BuildBoundaryTests(unittest.TestCase):
             "deploy workflow is missing exact WP-010 execution",
             validate_deploy_workflow(without_queue_sender),
         )
+        without_runtime_role_binding = valid.replace(
+            'storageBlobDataOwnerRoleId="$STORAGE_BLOB_DATA_OWNER_ROLE_ID"',
+            'unboundRoleId="$STORAGE_BLOB_DATA_OWNER_ROLE_ID"',
+            1,
+        )
+        self.assertIn(
+            "deploy workflow is missing exact WP-010 execution",
+            validate_deploy_workflow(without_runtime_role_binding),
+        )
         client_lookup = valid.replace(
             '--assignee-object-id "$IDENTITY_PRINCIPAL_ID"',
             '--assignee "$AZURE_CLIENT_ID"',

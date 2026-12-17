@@ -25,11 +25,6 @@ TEST_PROJECT = (
 )
 IAC = ROOT / "iac/proof/flex"
 QUEUE_NAME = "flex-proof-invocations"
-ROLE_IDS = {
-    "b7e6dc6d-f1e8-4753-8033-0f276bb0955b",
-    "974c5e8b-45b9-4653-ba55-5f855dd0fb88",
-    "3913510d-42f4-4e42-8a64-420c390055eb",
-}
 PROOF_PACKAGES = {
     "Microsoft.ApplicationInsights.WorkerService": "2.23.0",
     "Microsoft.Azure.Functions.Worker": "2.52.0",
@@ -396,6 +391,9 @@ def validate_inventory_and_iac() -> list[str]:
     required = (
         "targetScope = 'resourceGroup'",
         "param runtimeIdentityName string",
+        "param storageBlobDataOwnerRoleId string",
+        "param storageQueueDataContributorRoleId string",
+        "param monitoringMetricsPublisherRoleId string",
         "existing = {",
         "instanceMemoryMB: 512",
         "maximumInstanceCount: 1",
@@ -450,8 +448,8 @@ def validate_inventory_and_iac() -> list[str]:
             text,
         )
     )
-    if discovered_ids != ROLE_IDS:
-        problems.append("Flex proof role definition IDs differ")
+    if discovered_ids:
+        problems.append("Flex proof embeds Azure role definition identifiers")
     if "/subscriptions/" in text.casefold():
         problems.append("Flex proof embeds a subscription identifier")
     return problems

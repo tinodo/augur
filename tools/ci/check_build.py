@@ -72,7 +72,7 @@ EXPECTED_PACKAGES = {
 }
 EXPECTED_FLEX_PROOF_FILE_SHA256 = {
     "iac/proof/flex/expected-inventory.json": "5bb18eb57626bf5355b2211dc5e937d2f33b9d16744ccfcf8a8a183f3c67eeb2",
-    "iac/proof/flex/main.bicep": "6a296d75a9338feb33f860bf3f6d0b12419c24e542bb104acb18f068d117f4e7",
+    "iac/proof/flex/main.bicep": "5fd2acf14257e14603da5796e88a284222b20e1294118fdfaf0fa62099d7f2c3",
     "iac/proof/flex/parameters.proof.json": "0aba3866027b133cee4b2a56303f35d885961435d47e3bccf89d84de41691ef0",
     "tests/build/test_flex_proof.py": "54e9b55ef869d7f0c29fcff5949a5aa12baaf44415bd222cd5e940afcf9faa30",
     "tests/proof/flex/Augur.FlexProof.Tests/Augur.FlexProof.Tests.csproj": "e02205bf64b24062f646e2a67afd6696b8fd8822f2894700a42da72645a89315",
@@ -90,7 +90,7 @@ EXPECTED_FLEX_PROOF_FILE_SHA256 = {
     "tools/proof/flex/owner_teardown.ps1": "58dde3b65c96cc1afb56ace015a89ab098c265ac2204a6897ad7784643873fbf",
     "tools/proof/flex/package.py": "a5b53e5ecda118c3a1174c520063d13d7160150b0fde560e158e11be35cefaaa",
     "tools/proof/flex/packages.lock.json": "e4cda87376a61829a4559544dc7b0cef3c0631b7aa0d240bb0d2a7bc419d8218",
-    "tools/proof/flex/validate.py": "af85f396af4411eb05298ae5a92fe30170c75088874a8c9be34c28c1cdbfb7e6",
+    "tools/proof/flex/validate.py": "e420395f7cc4a4a7230c0e5abf3828181a31284fa50f65f25bfb5de77ba2a1ee",
 }
 ALLOWED_MODULES = (
     "br/public:avm/res/web/site:0.24.1",
@@ -124,8 +124,8 @@ EXPECTED_PREVIEW_WORKFLOW_SHA256 = (
     "3359a098192ae5edbf54c5b4b"
 )
 EXPECTED_DEPLOY_WORKFLOW_SHA256 = (
-    "650c9e1fddf44f1aa9c496bebce0edd45c4080e9"
-    "980b894647e77796d1a39040"
+    "6495d3da3cf8795698fce25c6abc641a0f2456e"
+    "e408060cab9421128f05ab4a7"
 )
 EXPECTED_BICEP_SOURCE_SHA256 = (
     "e054383c5407a4b42b95656f2eaa3b8292d9d4a"
@@ -1259,6 +1259,11 @@ def validate_deploy_workflow(text: str) -> list[str]:
         "azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906",
         "az extension add --name log-analytics --version 1.0.0b3",
         "Storage Queue Data Message Sender",
+        "az role definition list",
+        "Storage Blob Data Owner",
+        'storageBlobDataOwnerRoleId="$STORAGE_BLOB_DATA_OWNER_ROLE_ID"',
+        'storageQueueDataContributorRoleId="$STORAGE_QUEUE_DATA_CONTRIBUTOR_ROLE_ID"',
+        'monitoringMetricsPublisherRoleId="$MONITORING_METRICS_PUBLISHER_ROLE_ID"',
         "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
         "for attempt in $(seq 1 21)",
         "sleep 30",
