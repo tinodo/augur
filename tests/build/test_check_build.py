@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 import copy
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -165,10 +166,11 @@ class BuildBoundaryTests(unittest.TestCase):
             "preview workflow references a secret",
             validate_pr_workflow(secret_dump),
         )
-        action_bypass = preview.replace(
-            "actions/checkout@"
-            "34e114876b0b11c390a56381ad16ebd13914f8d5",
+        action_bypass = re.sub(
+            r"actions/checkout@[0-9a-f]{40}",
             "actions/checkout@v4 # comment",
+            preview,
+            count=1,
         )
         self.assertTrue(action_bypass != preview)
         self.assertTrue(
