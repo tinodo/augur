@@ -245,6 +245,113 @@ class BuildBoundaryTests(unittest.TestCase):
             ROOT / ".github/workflows/deploy.yml"
         ).read_text(encoding="utf-8")
         self.assertEqual(validate_deploy_workflow(valid), [])
+        oidc_in_build = valid.replace(
+            "  build_package:\n",
+            "  build_package:\n"
+            "    permissions:\n"
+            "      id-token: write\n",
+            1,
+        )
+        self.assertIn(
+            "deploy package build crosses the protected boundary",
+            validate_deploy_workflow(oidc_in_build),
+        )
+        build_in_boundary = valid.replace(
+            "      - name: Log in with GitHub OIDC\n",
+            "      - name: Forbidden protected build\n"
+            "        run: dotnet build\n"
+            "      - name: Log in with GitHub OIDC\n",
+            1,
+        )
+        self.assertIn(
+            "deploy boundary executes repository build input dotnet",
+            validate_deploy_workflow(build_in_boundary),
+        )
+        direct_bicep = valid.replace(
+            "--template-file artifacts/flex-proof/flex-proof-template.json",
+            "--template-file iac/proof/flex/main.bicep",
+            1,
+        )
+        self.assertIn(
+            "deploy boundary executes repository build input "
+            "--template-file iac/proof/flex/main.bicep",
+            validate_deploy_workflow(direct_bicep),
+        )
+        without_compiled_digest = valid.replace(
+            "compiled_template_sha256",
+            "unreviewed_compiled_digest",
+        )
+        self.assertIn(
+            "deploy workflow inputs are not exact",
+            validate_deploy_workflow(without_compiled_digest),
+        )
+        without_log_extension = valid.replace(
+            "az extension add --name log-analytics --version 1.0.0b3",
+            "az extension add --name log-analytics",
+            1,
+        )
+        self.assertIn(
+            "deploy workflow is missing exact WP-010 execution",
+            validate_deploy_workflow(without_log_extension),
+        )
+        without_queue_sender = valid.replace(
+            "Storage Queue Data Message Sender",
+            "Storage Queue Data Reader",
+            1,
+        )
+        self.assertIn(
+            "deploy workflow is missing exact WP-010 execution",
+            validate_deploy_workflow(without_queue_sender),
+        )
+        client_lookup = valid.replace(
+            '--assignee-object-id "$IDENTITY_PRINCIPAL_ID"',
+            '--assignee "$AZURE_CLIENT_ID"',
+            1,
+        )
+        self.assertIn(
+            "deploy workflow resolves RBAC through Microsoft Graph",
+            validate_deploy_workflow(client_lookup),
+        )
+        unchecked_collision = valid.replace(
+            'test "$(jq \'length\' <<<"$matches")" -le 1',
+            "true # collision count skipped",
+            1,
+        )
+        self.assertIn(
+            "deploy workflow does not preflight exact proof identity "
+            "and resource collisions",
+            validate_deploy_workflow(unchecked_collision),
+        )
+        shared_runtime = valid.replace(
+            'test "$(jq -r \'.[0].clientId\' <<<"$RUNTIME_IDENTITY")" '
+            '!= "$AZURE_CLIENT_ID"',
+            'test "$(jq -r \'.[0].clientId\' <<<"$RUNTIME_IDENTITY")" '
+            '= "$AZURE_CLIENT_ID"',
+            1,
+        )
+        self.assertIn(
+            "deploy workflow does not preflight exact proof identity "
+            "and resource collisions",
+            validate_deploy_workflow(shared_runtime),
+        )
+        missing_download = valid.replace(
+            "Verify downloaded package before login",
+            "Unverified downloaded package",
+            1,
+        )
+        self.assertIn(
+            "deploy workflow is missing exact WP-010 execution",
+            validate_deploy_workflow(missing_download),
+        )
+        unbounded_retry = valid.replace(
+            "for attempt in $(seq 1 21)",
+            "for attempt in $(seq 1 2)",
+            1,
+        )
+        self.assertIn(
+            "deploy workflow is missing exact WP-010 execution",
+            validate_deploy_workflow(unbounded_retry),
+        )
         automatic = valid.replace(
             "workflow_dispatch:", "workflow_dispatch:\n  push:"
         )
@@ -254,7 +361,7 @@ class BuildBoundaryTests(unittest.TestCase):
         )
         azure = valid + "\n      - run: az deployment group create\n"
         self.assertIn(
-            "deploy workflow executes Azure in WP-006",
+            "deploy workflow structure differs from the reviewed policy",
             validate_deploy_workflow(azure),
         )
         revision = valid.replace(
@@ -268,12 +375,13 @@ class BuildBoundaryTests(unittest.TestCase):
         )
         digest_removed = valid.replace(
             'test "$EXPECTED_TEMPLATE" = '
-            '"$(git show "$EXPECTED_COMMIT:iac/proof/main.bicep" '
+            '"$(git show "$EXPECTED_COMMIT:iac/proof/flex/main.bicep" '
             '| sha256sum | cut -d\' \' -f1)"\n',
             "",
         ).replace(
             'test "$EXPECTED_PARAMETERS" = '
-            '"$(git show "$EXPECTED_COMMIT:iac/proof/parameters.proof.json" '
+            '"$(git show "$EXPECTED_COMMIT:'
+            'iac/proof/flex/parameters.proof.json" '
             '| sha256sum | cut -d\' \' -f1)"\n',
             "",
         )

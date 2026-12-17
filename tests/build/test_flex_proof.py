@@ -1,0 +1,153 @@
+from __future__ import annotations
+
+import importlib.util
+import subprocess
+import sys
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from types import ModuleType
+from unittest import mock
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def load_tool(name: str) -> ModuleType:
+    path = ROOT / "tools/proof/flex" / name
+    spec = importlib.util.spec_from_file_location(f"flex_{name}", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class FlexProofTests(unittest.TestCase):
+    def test_flex_proof_package_is_deterministic(self) -> None:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(ROOT / "tools/proof/flex/package.py"),
+                "--self-test",
+            ],
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            completed.stderr or completed.stdout,
+        )
+
+    def test_flex_proof_builds_and_passes_focused_tests(self) -> None:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(ROOT / "tools/proof/flex/validate.py"),
+                "--build",
+            ],
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            completed.stderr or completed.stdout,
+        )
+
+    def test_live_probe_correlates_worker_and_request_operation(self) -> None:
+        probe = load_tool("live_probe.py")
+        rows = [
+            [],
+            [
+                {
+                    "WorkerCount": 1,
+                    "RequestCount": 1,
+                    "OperationIds": ["operation-123"],
+                }
+            ],
+        ]
+        with (
+            mock.patch.object(probe, "query_rows", side_effect=rows) as query,
+            mock.patch.object(probe.time, "sleep"),
+        ):
+            result = probe.wait_for_telemetry(
+                "workspace-id",
+                "invocation-123",
+                "a" * 40,
+                "b" * 64,
+                datetime(2026, 1, 2, tzinfo=timezone.utc),
+            )
+        self.assertEqual(result, (1, 1, ["operation-123"]))
+        correlation = query.call_args_list[0].args[1]
+        self.assertIn("InvocationId=invocation-123", correlation)
+        self.assertIn(f"ProofCommit={'a' * 40}", correlation)
+        self.assertIn(f"PackageSha256={'b' * 64}", correlation)
+        self.assertIn("datetime(2026-01-02T00:00:00Z)", correlation)
+        self.assertIn("join kind=inner worker on OperationId", correlation)
+
+    def test_cleanup_is_idempotent_when_group_is_absent(self) -> None:
+        cleanup = load_tool("cleanup.py")
+        with mock.patch.object(cleanup, "group_id", return_value=None):
+            evidence = cleanup.cleanup("rg-monitoring-autopilot-proof")
+        self.assertTrue(evidence["alreadyAbsent"])
+        self.assertFalse(evidence["resourceGroupRetained"])
+        self.assertEqual(evidence["deleted"], [])
+        self.assertEqual(evidence["deletedRoleAssignments"], [])
+
+    def test_live_probe_rejects_deployment_identity_reuse(self) -> None:
+        probe = load_tool("live_probe.py")
+        with (
+            mock.patch.dict(
+                probe.os.environ,
+                {"AZURE_CLIENT_ID": "deployment-client"},
+            ),
+            mock.patch.object(
+                probe,
+                "parameters",
+                return_value={"runtimeIdentityName": "runtime-identity"},
+            ),
+            mock.patch.object(
+                probe,
+                "az",
+                return_value={
+                    "id": "runtime-id",
+                    "clientId": "deployment-client",
+                    "principalId": "runtime-principal",
+                    "tags": {
+                        "product": "augur",
+                        "purpose": "flex-proof",
+                        "role": "runtime",
+                    },
+                },
+            ),
+        ):
+            with self.assertRaisesRegex(
+                probe.ProbeError,
+                "separate runtime identity",
+            ):
+                probe.verify_inventory("rg-proof")
+
+    def test_cleanup_refuses_roles_outside_exact_proof_scopes(self) -> None:
+        cleanup = load_tool("cleanup.py")
+        assignment = {
+            "id": "assignment-id",
+            "roleDefinitionName": "Reader",
+            "scope": "/subscriptions/example/resourceGroups/other",
+        }
+        with mock.patch.object(cleanup, "az", return_value=[assignment]):
+            with self.assertRaisesRegex(
+                cleanup.CleanupError,
+                "outside proof scopes",
+            ):
+                cleanup.proof_role_assignments(
+                    {"/subscriptions/example/resourceGroups/proof": {"Reader"}},
+                    "runtime-principal",
+                )

@@ -1,0 +1,19 @@
+{
+  "version": "2.0",
+  "extensions": {
+    "queues": {
+      "batchSize": 1,
+      "maxDequeueCount": 1,
+      "newBatchThreshold": 0,
+      "messageEncoding": "none"
+    }
+  },
+  "logging": {
+    "applicationInsights": {
+      "samplingSettings": {
+        "isEnabled": false
+      },
+      "enableLiveMetricsFilters": false
+    }
+  }
+}

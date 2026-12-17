@@ -1,0 +1,27 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "location": {
+      "value": "eastus2"
+    },
+    "runtimeIdentityName": {
+      "value": "uami-tinodo-augur-flex-runtime-010"
+    },
+    "storageAccountName": {
+      "value": "stinodoaugurp010"
+    },
+    "functionAppName": {
+      "value": "tinodo-augur-flex-proof-010"
+    },
+    "appServicePlanName": {
+      "value": "asp-tinodo-augur-proof-010"
+    },
+    "applicationInsightsName": {
+      "value": "appi-tinodo-augur-proof-010"
+    },
+    "logAnalyticsName": {
+      "value": "log-tinodo-monitoring-proof-010"
+    }
+  }
+}

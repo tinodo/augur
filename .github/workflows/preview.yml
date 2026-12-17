@@ -58,6 +58,20 @@ jobs:
         run: |
           az bicep restore --file iac/proof/main.bicep --force
           az bicep build --file iac/proof/main.bicep --stdout > /dev/null
+          az bicep restore --file iac/proof/flex/main.bicep --force
+          az bicep build --file iac/proof/flex/main.bicep --stdout > /dev/null
+      - name: Build deterministic Flex proof package
+        if: hashFiles('Augur.slnx') != ''
+        run: |
+          mkdir -p artifacts/flex-proof
+          dotnet publish tools/proof/flex/Augur.FlexProof.csproj \
+            -c Release \
+            --no-restore \
+            -o artifacts/flex-proof/publish
+          python -B tools/proof/flex/package.py \
+            --source artifacts/flex-proof/publish \
+            --output artifacts/flex-proof/augur-flex-proof.zip \
+            --sha256 artifacts/flex-proof/augur-flex-proof.zip.sha256
       - name: Verify scaffold and workflow boundaries
         if: hashFiles('Augur.slnx') != ''
         env:

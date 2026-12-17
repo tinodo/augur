@@ -4,28 +4,40 @@ on:
   workflow_dispatch:
     inputs:
       commit:
-        description: Exact commit to inspect
+        description: Exact approved main commit
         required: true
         type: string
       template_sha256:
-        description: SHA-256 of iac/proof/main.bicep
+        description: SHA-256 of iac/proof/flex/main.bicep
+        required: true
+        type: string
+      compiled_template_sha256:
+        description: SHA-256 of the pinned Bicep ARM output
         required: true
         type: string
       parameters_sha256:
-        description: SHA-256 of iac/proof/parameters.proof.json
+        description: SHA-256 of iac/proof/flex/parameters.proof.json
+        required: true
+        type: string
+      package_sha256:
+        description: SHA-256 of the deterministic proof ZIP
         required: true
         type: string
       operation:
-        description: WP-006 guard operation
+        description: Protected WP-010 operation
         required: true
-        default: inspect
+        default: deploy
         type: choice
         options:
-          - inspect
-          - rollback
+          - deploy
+          - cleanup
 
 permissions:
   contents: read
+
+concurrency:
+  group: wp010-flex-proof-deploy
+  cancel-in-progress: false
 
 jobs:
   guard:
@@ -34,7 +46,7 @@ jobs:
     outputs:
       authorized: ${{ steps.verify.outputs.authorized }}
     steps:
-      - name: Check out requested commit
+      - name: Check out trusted main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: main
@@ -45,30 +57,294 @@ jobs:
         env:
           EXPECTED_COMMIT: ${{ inputs.commit }}
           EXPECTED_TEMPLATE: ${{ inputs.template_sha256 }}
+          EXPECTED_COMPILED_TEMPLATE: ${{ inputs.compiled_template_sha256 }}
           EXPECTED_PARAMETERS: ${{ inputs.parameters_sha256 }}
+          EXPECTED_PACKAGE: ${{ inputs.package_sha256 }}
           OPERATION: ${{ inputs.operation }}
         run: |
           test "$GITHUB_REF" = "refs/heads/main"
           printf '%s\n' "$EXPECTED_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
+          printf '%s\n' "$EXPECTED_TEMPLATE" | grep -Eq '^[0-9a-f]{64}$'
+          printf '%s\n' "$EXPECTED_COMPILED_TEMPLATE" | grep -Eq '^[0-9a-f]{64}$'
+          printf '%s\n' "$EXPECTED_PARAMETERS" | grep -Eq '^[0-9a-f]{64}$'
+          printf '%s\n' "$EXPECTED_PACKAGE" | grep -Eq '^[0-9a-f]{64}$'
           git cat-file -e "$EXPECTED_COMMIT^{commit}"
           git merge-base --is-ancestor "$EXPECTED_COMMIT" origin/main
-          test "$EXPECTED_TEMPLATE" = "$(git show "$EXPECTED_COMMIT:iac/proof/main.bicep" | sha256sum | cut -d' ' -f1)"
-          test "$EXPECTED_PARAMETERS" = "$(git show "$EXPECTED_COMMIT:iac/proof/parameters.proof.json" | sha256sum | cut -d' ' -f1)"
-          case "$OPERATION" in inspect|rollback) ;; *) exit 1 ;; esac
+          test "$EXPECTED_TEMPLATE" = "$(git show "$EXPECTED_COMMIT:iac/proof/flex/main.bicep" | sha256sum | cut -d' ' -f1)"
+          test "$EXPECTED_PARAMETERS" = "$(git show "$EXPECTED_COMMIT:iac/proof/flex/parameters.proof.json" | sha256sum | cut -d' ' -f1)"
+          case "$OPERATION" in deploy|cleanup) ;; *) exit 1 ;; esac
           echo "authorized=true" >> "$GITHUB_OUTPUT"
-  deploy_boundary:
-    name: deploy boundary is intentionally non-executing
+  build_package:
+    name: build exact deployment package
     needs: guard
     if: needs.guard.outputs.authorized == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      EXPECTED_COMMIT: ${{ inputs.commit }}
+      EXPECTED_TEMPLATE: ${{ inputs.template_sha256 }}
+      EXPECTED_COMPILED_TEMPLATE: ${{ inputs.compiled_template_sha256 }}
+      EXPECTED_PARAMETERS: ${{ inputs.parameters_sha256 }}
+      EXPECTED_PACKAGE: ${{ inputs.package_sha256 }}
+      OPERATION: ${{ inputs.operation }}
+    steps:
+      - name: Check out trusted main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind the job to the approved commit
+        run: |
+          test "$GITHUB_REF" = "refs/heads/main"
+          git cat-file -e "$EXPECTED_COMMIT^{commit}"
+          git merge-base --is-ancestor "$EXPECTED_COMMIT" origin/main
+          test "$EXPECTED_TEMPLATE" = "$(git show "$EXPECTED_COMMIT:iac/proof/flex/main.bicep" | sha256sum | cut -d' ' -f1)"
+          test "$EXPECTED_PARAMETERS" = "$(git show "$EXPECTED_COMMIT:iac/proof/flex/parameters.proof.json" | sha256sum | cut -d' ' -f1)"
+          git checkout --detach "$EXPECTED_COMMIT"
+          test "$EXPECTED_COMMIT" = "$(git rev-parse HEAD)"
+      - name: Set up .NET from global.json
+        if: env.OPERATION == 'deploy'
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: global.json
+      - name: Restore locked proof dependencies
+        if: env.OPERATION == 'deploy'
+        run: dotnet restore tests/proof/flex/Augur.FlexProof.Tests/Augur.FlexProof.Tests.csproj --locked-mode
+      - name: Build and test the proof before login
+        if: env.OPERATION == 'deploy'
+        run: |
+          dotnet build tools/proof/flex/Augur.FlexProof.csproj -c Release --no-restore
+          dotnet test tests/proof/flex/Augur.FlexProof.Tests/Augur.FlexProof.Tests.csproj -c Release --no-restore
+          python -B tools/proof/flex/validate.py --build
+          python -B tools/proof/flex/package.py --self-test
+      - name: Install pinned Bicep
+        if: env.OPERATION == 'deploy'
+        run: az bicep install --version v0.49.2
+      - name: Compile reviewed Flex proof
+        if: env.OPERATION == 'deploy'
+        run: |
+          mkdir -p artifacts/flex-proof
+          az bicep restore --file iac/proof/flex/main.bicep --force
+          az bicep build \
+            --file iac/proof/flex/main.bicep \
+            --outfile artifacts/flex-proof/flex-proof-template.json
+          python -B tools/proof/flex/validate.py --compile
+          ACTUAL_TEMPLATE="$(sha256sum artifacts/flex-proof/flex-proof-template.json | cut -d' ' -f1)"
+          printf '%s  %s\n' "$ACTUAL_TEMPLATE" flex-proof-template.json > artifacts/flex-proof/flex-proof-template.json.sha256
+          test "$EXPECTED_COMPILED_TEMPLATE" = "$ACTUAL_TEMPLATE"
+      - name: Build the exact deployment package
+        if: env.OPERATION == 'deploy'
+        run: |
+          mkdir -p artifacts/flex-proof
+          dotnet publish tools/proof/flex/Augur.FlexProof.csproj \
+            -c Release \
+            --no-restore \
+            -o artifacts/flex-proof/publish
+          python -B tools/proof/flex/package.py \
+            --source artifacts/flex-proof/publish \
+            --output artifacts/flex-proof/augur-flex-proof.zip \
+            --sha256 artifacts/flex-proof/augur-flex-proof.zip.sha256
+          ACTUAL_PACKAGE="$(cut -d' ' -f1 artifacts/flex-proof/augur-flex-proof.zip.sha256)"
+          test "$EXPECTED_PACKAGE" = "$ACTUAL_PACKAGE"
+      - name: Upload exact deployment package
+        if: env.OPERATION == 'deploy'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: augur-flex-proof-package-${{ github.run_id }}
+          path: |
+            artifacts/flex-proof/augur-flex-proof.zip
+            artifacts/flex-proof/augur-flex-proof.zip.sha256
+            artifacts/flex-proof/flex-proof-template.json
+            artifacts/flex-proof/flex-proof-template.json.sha256
+          if-no-files-found: error
+          retention-days: 1
+  deploy_boundary:
+    name: execute protected Flex proof
+    needs:
+      - guard
+      - build_package
+    if: needs.guard.outputs.authorized == 'true' && needs.build_package.result == 'success'
     runs-on: ubuntu-24.04
     environment: deploy
     permissions:
       contents: read
       id-token: write
+    env:
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      EXPECTED_COMMIT: ${{ inputs.commit }}
+      EXPECTED_TEMPLATE: ${{ inputs.template_sha256 }}
+      EXPECTED_COMPILED_TEMPLATE: ${{ inputs.compiled_template_sha256 }}
+      EXPECTED_PARAMETERS: ${{ inputs.parameters_sha256 }}
+      EXPECTED_PACKAGE: ${{ inputs.package_sha256 }}
+      OPERATION: ${{ inputs.operation }}
+      PROOF_RESOURCE_GROUP: rg-monitoring-autopilot-proof
     steps:
-      - name: Preserve WP-006 non-executing boundary
-        env:
-          OPERATION: ${{ inputs.operation }}
+      - name: Check out trusted main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind the job to the approved commit
         run: |
-          echo "WP-006 $OPERATION boundary is ready but non-executing."
-          echo "No Azure login, deployment, or resource mutation is executed."
+          test "$GITHUB_REF" = "refs/heads/main"
+          git cat-file -e "$EXPECTED_COMMIT^{commit}"
+          git merge-base --is-ancestor "$EXPECTED_COMMIT" origin/main
+          test "$EXPECTED_TEMPLATE" = "$(git show "$EXPECTED_COMMIT:iac/proof/flex/main.bicep" | sha256sum | cut -d' ' -f1)"
+          test "$EXPECTED_PARAMETERS" = "$(git show "$EXPECTED_COMMIT:iac/proof/flex/parameters.proof.json" | sha256sum | cut -d' ' -f1)"
+          git checkout --detach "$EXPECTED_COMMIT"
+          test "$EXPECTED_COMMIT" = "$(git rev-parse HEAD)"
+      - name: Install pinned Log Analytics CLI extension
+        if: env.OPERATION == 'deploy'
+        run: az extension add --name log-analytics --version 1.0.0b3 --upgrade --yes --only-show-errors
+      - name: Download exact deployment package
+        if: env.OPERATION == 'deploy'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: augur-flex-proof-package-${{ github.run_id }}
+          path: artifacts/flex-proof
+      - name: Verify downloaded package before login
+        if: env.OPERATION == 'deploy'
+        run: |
+          FILE_PACKAGE="$(cut -d' ' -f1 artifacts/flex-proof/augur-flex-proof.zip.sha256)"
+          ACTUAL_PACKAGE="$(sha256sum artifacts/flex-proof/augur-flex-proof.zip | cut -d' ' -f1)"
+          test "$EXPECTED_PACKAGE" = "$FILE_PACKAGE"
+          test "$EXPECTED_PACKAGE" = "$ACTUAL_PACKAGE"
+          FILE_TEMPLATE="$(cut -d' ' -f1 artifacts/flex-proof/flex-proof-template.json.sha256)"
+          ACTUAL_TEMPLATE="$(sha256sum artifacts/flex-proof/flex-proof-template.json | cut -d' ' -f1)"
+          test "$EXPECTED_COMPILED_TEMPLATE" = "$FILE_TEMPLATE"
+          test "$EXPECTED_COMPILED_TEMPLATE" = "$ACTUAL_TEMPLATE"
+      - name: Log in with GitHub OIDC
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906
+        with:
+          client-id: ${{ env.AZURE_CLIENT_ID }}
+          tenant-id: ${{ env.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.AZURE_SUBSCRIPTION_ID }}
+          enable-AzPSSession: false
+      - name: Resolve and verify the OIDC identity
+        run: |
+          GROUP_ID="$(az group show --name "$PROOF_RESOURCE_GROUP" --subscription "$AZURE_SUBSCRIPTION_ID" --query id -o tsv)"
+          test -n "$GROUP_ID"
+          test "$(az group show --name "$PROOF_RESOURCE_GROUP" --query location -o tsv)" = "eastus2"
+          IDENTITY_COUNT="$(az identity list --resource-group "$PROOF_RESOURCE_GROUP" --query "length([?clientId=='$AZURE_CLIENT_ID'])" -o tsv)"
+          test "$IDENTITY_COUNT" = "1"
+          IDENTITY_NAME="$(az identity list --resource-group "$PROOF_RESOURCE_GROUP" --query "[?clientId=='$AZURE_CLIENT_ID'] | [0].name" -o tsv)"
+          test -n "$IDENTITY_NAME"
+          IDENTITY_PRINCIPAL_ID="$(az identity list --resource-group "$PROOF_RESOURCE_GROUP" --query "[?clientId=='$AZURE_CLIENT_ID'] | [0].principalId" -o tsv)"
+          test -n "$IDENTITY_PRINCIPAL_ID"
+          test "$(az identity federated-credential list --name "$IDENTITY_NAME" --resource-group "$PROOF_RESOURCE_GROUP" --query 'length(@)' -o tsv)" = "1"
+          test "$(az identity federated-credential list --name "$IDENTITY_NAME" --resource-group "$PROOF_RESOURCE_GROUP" --query '[0].name' -o tsv)" = "github-deploy"
+          EXPECTED_SUBJECT="repo:${GITHUB_REPOSITORY}:environment:deploy"
+          test "$(az identity federated-credential list --name "$IDENTITY_NAME" --resource-group "$PROOF_RESOURCE_GROUP" --query '[0].subject' -o tsv)" = "$EXPECTED_SUBJECT"
+          EXPECTED_ISSUER="https:""//token.actions.githubusercontent.com"
+          test "$(az identity federated-credential list --name "$IDENTITY_NAME" --resource-group "$PROOF_RESOURCE_GROUP" --query '[0].issuer' -o tsv)" = "$EXPECTED_ISSUER"
+          test "$(az identity federated-credential list --name "$IDENTITY_NAME" --resource-group "$PROOF_RESOURCE_GROUP" --query 'length([0].audiences)' -o tsv)" = "1"
+          test "$(az identity federated-credential list --name "$IDENTITY_NAME" --resource-group "$PROOF_RESOURCE_GROUP" --query '[0].audiences[0]' -o tsv)" = "api://AzureADTokenExchange"
+          test "$(az role assignment list --assignee-object-id "$IDENTITY_PRINCIPAL_ID" --all --include-inherited true --fill-principal-name false --query 'length(@)' -o tsv)" = "3"
+          test "$(az role assignment list --assignee-object-id "$IDENTITY_PRINCIPAL_ID" --all --include-inherited true --fill-principal-name false --query "length([?scope=='$GROUP_ID' && roleDefinitionName=='Contributor'])" -o tsv)" = "1"
+          test "$(az role assignment list --assignee-object-id "$IDENTITY_PRINCIPAL_ID" --all --include-inherited true --fill-principal-name false --query "length([?scope=='$GROUP_ID' && roleDefinitionName=='Role Based Access Control Administrator'])" -o tsv)" = "1"
+          test "$(az role assignment list --assignee-object-id "$IDENTITY_PRINCIPAL_ID" --all --include-inherited true --fill-principal-name false --query "length([?scope=='$GROUP_ID' && roleDefinitionName=='Storage Queue Data Message Sender'])" -o tsv)" = "1"
+      - name: Refuse resource collisions before deployment
+        if: env.OPERATION == 'deploy'
+        run: |
+          preflight() {
+            name="$1"
+            resource_type="$2"
+            product="$3"
+            required="${4:-optional}"
+            inventory="$(az resource list \
+              --resource-group "$PROOF_RESOURCE_GROUP" \
+              -o json)"
+            matches="$(jq --arg name "$name" \
+              '[.[] | select((.name | ascii_downcase) == ($name | ascii_downcase))]' \
+              <<<"$inventory")"
+            test "$(jq 'length' <<<"$matches")" -le 1
+            if [ "$required" = "required" ]; then
+              test "$(jq 'length' <<<"$matches")" = "1"
+            fi
+            if [ "$(jq 'length' <<<"$matches")" -eq 1 ]; then
+              test "$(jq -r '.[0].type' <<<"$matches")" = "$resource_type"
+              test "$(jq -r '.[0].tags.product' <<<"$matches")" = "$product"
+              test "$(jq -r '.[0].tags.purpose' <<<"$matches")" = "flex-proof"
+            fi
+          }
+          preflight "tinodo-augur-flex-proof-010" "Microsoft.Web/sites" "augur"
+          preflight "asp-tinodo-augur-proof-010" "Microsoft.Web/serverfarms" "augur"
+          preflight "appi-tinodo-augur-proof-010" "Microsoft.Insights/components" "augur"
+          preflight "stinodoaugurp010" "Microsoft.Storage/storageAccounts" "augur"
+          preflight "log-tinodo-monitoring-proof-010" "Microsoft.OperationalInsights/workspaces" "herald" required
+          RUNTIME_IDENTITY="$(az identity list \
+            --resource-group "$PROOF_RESOURCE_GROUP" \
+            -o json | jq \
+              --arg name "uami-tinodo-augur-flex-runtime-010" \
+              '[.[] | select((.name | ascii_downcase) == ($name | ascii_downcase))]')"
+          test "$(jq 'length' <<<"$RUNTIME_IDENTITY")" = "1"
+          test "$(jq -r '.[0].tags.product' <<<"$RUNTIME_IDENTITY")" = "augur"
+          test "$(jq -r '.[0].tags.purpose' <<<"$RUNTIME_IDENTITY")" = "flex-proof"
+          test "$(jq -r '.[0].tags.role' <<<"$RUNTIME_IDENTITY")" = "runtime"
+          test "$(jq -r '.[0].clientId' <<<"$RUNTIME_IDENTITY")" != "$AZURE_CLIENT_ID"
+      - name: Deploy reviewed Flex infrastructure
+        if: env.OPERATION == 'deploy'
+        run: |
+          mkdir -p artifacts/evidence
+          az deployment group create \
+            --resource-group "$PROOF_RESOURCE_GROUP" \
+            --name "wp010-${GITHUB_RUN_ID}" \
+            --mode Incremental \
+            --template-file artifacts/flex-proof/flex-proof-template.json \
+            --parameters @iac/proof/flex/parameters.proof.json \
+            --only-show-errors \
+            --output json > artifacts/evidence/deployment.json
+      - name: Deploy the approved package
+        if: env.OPERATION == 'deploy'
+        run: |
+          for attempt in $(seq 1 21); do
+            if az functionapp deployment source config-zip \
+              --resource-group "$PROOF_RESOURCE_GROUP" \
+              --name tinodo-augur-flex-proof-010 \
+              --src artifacts/flex-proof/augur-flex-proof.zip \
+              --only-show-errors; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 21 ]; then
+              exit 1
+            fi
+            sleep 30
+          done
+      - name: Bind runtime proof metadata
+        if: env.OPERATION == 'deploy'
+        run: |
+          az functionapp config appsettings set \
+            --resource-group "$PROOF_RESOURCE_GROUP" \
+            --name tinodo-augur-flex-proof-010 \
+            --settings \
+              PROOF_COMMIT="$EXPECTED_COMMIT" \
+              PROOF_PACKAGE_SHA256="$EXPECTED_PACKAGE" \
+            --only-show-errors \
+            --output none
+      - name: Invoke and verify the live proof
+        if: env.OPERATION == 'deploy'
+        run: |
+          python -B tools/proof/flex/live_probe.py \
+            --resource-group "$PROOF_RESOURCE_GROUP" \
+            --invocation-id "github-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --commit "$EXPECTED_COMMIT" \
+            --package-sha256 "$EXPECTED_PACKAGE" \
+            --evidence artifacts/evidence/live-proof.json
+      - name: Remove only the exact proof inventory
+        if: env.OPERATION == 'cleanup'
+        run: |
+          mkdir -p artifacts/evidence
+          python -B tools/proof/flex/cleanup.py \
+            --resource-group "$PROOF_RESOURCE_GROUP" \
+            --commit "$EXPECTED_COMMIT" \
+            --evidence artifacts/evidence/cleanup.json
+      - name: Upload protected proof evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: augur-flex-proof-${{ inputs.operation }}-${{ github.run_id }}
+          path: artifacts/evidence/
+          if-no-files-found: error
+          retention-days: 30

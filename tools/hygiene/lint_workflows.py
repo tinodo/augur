@@ -101,7 +101,10 @@ def job_blocks(text: str) -> dict[str, str]:
 def allowed_id_token_job(path: Path, job_id: str, block: str) -> bool:
     lowered = job_id.casefold()
     if path.name == "deploy.yml":
-        return "environment: deploy" in block
+        return (
+            job_id == "deploy_boundary"
+            and "environment: deploy" in block
+        )
     if path.name == "docs.yml":
         return (
             "environment: github-pages" in block
@@ -162,20 +165,79 @@ def lint_workflow(path: Path, text: str) -> list[str]:
     if ARTIFACT_LEAK.search(text):
         problems.append("workflow artifact path contains a secret or identifier")
     if path.name == "deploy.yml":
+        jobs = job_blocks(text)
+        if set(jobs) != {"guard", "build_package", "deploy_boundary"}:
+            problems.append(
+                "deploy workflow jobs are not exactly guard, build_package and deploy_boundary"
+            )
+        build = jobs.get("build_package", "")
+        if (
+            "id-token:" in build
+            or "environment:" in build
+            or "secrets." in build
+        ):
+            problems.append("package build crosses the deploy OIDC boundary")
+        protected = jobs.get("deploy_boundary", "")
+        for command in (
+            "dotnet ",
+            "az bicep ",
+            "tools/proof/flex/package.py",
+            "--template-file iac/proof/flex/main.bicep",
+        ):
+            if command in protected:
+                problems.append(
+                    f"deploy OIDC job executes build input: {command.strip()}"
+                )
         required = (
             "inputs.commit",
             "template_sha256",
+            "compiled_template_sha256",
             "parameters_sha256",
+            "package_sha256",
             "GITHUB_REF",
             "git merge-base --is-ancestor",
-            'git show "$EXPECTED_COMMIT:iac/proof/main.bicep"',
-            'git show "$EXPECTED_COMMIT:iac/proof/parameters.proof.json"',
+            'git show "$EXPECTED_COMMIT:iac/proof/flex/main.bicep"',
+            'git show "$EXPECTED_COMMIT:iac/proof/flex/parameters.proof.json"',
+            "azure/login@",
+            "az extension add --name log-analytics --version 1.0.0b3",
+            "Storage Queue Data Message Sender",
+            "tools/proof/flex/live_probe.py",
+            "tools/proof/flex/cleanup.py",
+            "flex-proof-template.json.sha256",
         )
         for marker in required:
             if marker not in text:
                 problems.append(f"deploy workflow is missing binding: {marker}")
         if "^[0-9a-f]{40}$" not in text:
             problems.append("deploy workflow accepts a non-canonical commit")
+        if "^[0-9a-f]{64}$" not in text:
+            problems.append("deploy workflow accepts a non-canonical digest")
+        if re.search(
+            r"az role assignment list[^\n]*--assignee(?:\s+|=)",
+            text,
+        ):
+            problems.append(
+                "deploy workflow resolves RBAC through Microsoft Graph"
+            )
+        collision_markers = (
+            "Refuse resource collisions before deployment",
+            'required="${4:-optional}"',
+            'test "$(jq \'length\' <<<"$matches")" -le 1',
+            'log-tinodo-monitoring-proof-010',
+            'test "$(jq -r \'.[0].tags.role\' <<<"$RUNTIME_IDENTITY")" '
+            '= "runtime"',
+            'test "$(jq -r \'.[0].clientId\' <<<"$RUNTIME_IDENTITY")" '
+            '!= "$AZURE_CLIENT_ID"',
+        )
+        if (
+            any(marker not in protected for marker in collision_markers)
+            or protected.find("Refuse resource collisions before deployment")
+            > protected.find("az deployment group create")
+        ):
+            problems.append(
+                "deploy workflow does not preflight exact proof identity "
+                "and resource collisions"
+            )
     return list(dict.fromkeys(problems))
 
 

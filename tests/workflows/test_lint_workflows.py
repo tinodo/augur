@@ -144,6 +144,64 @@ jobs:
             "deploy workflow accepts a non-canonical commit",
             self.lint(without_sha, "deploy.yml"),
         )
+        without_compiled_digest = deploy.replace(
+            "compiled_template_sha256",
+            "unreviewed_compiled_digest",
+        )
+        self.assertIn(
+            "deploy workflow is missing binding: "
+            "compiled_template_sha256",
+            self.lint(without_compiled_digest, "deploy.yml"),
+        )
+        without_log_extension = deploy.replace(
+            "az extension add --name log-analytics --version 1.0.0b3",
+            "az extension add --name log-analytics",
+            1,
+        )
+        self.assertIn(
+            "deploy workflow is missing binding: "
+            "az extension add --name log-analytics --version 1.0.0b3",
+            self.lint(without_log_extension, "deploy.yml"),
+        )
+        without_queue_sender = deploy.replace(
+            "Storage Queue Data Message Sender",
+            "Storage Queue Data Reader",
+            1,
+        )
+        self.assertIn(
+            "deploy workflow is missing binding: "
+            "Storage Queue Data Message Sender",
+            self.lint(without_queue_sender, "deploy.yml"),
+        )
+        direct_bicep = deploy.replace(
+            "--template-file artifacts/flex-proof/flex-proof-template.json",
+            "--template-file iac/proof/flex/main.bicep",
+            1,
+        )
+        self.assertIn(
+            "deploy OIDC job executes build input: "
+            "--template-file iac/proof/flex/main.bicep",
+            self.lint(direct_bicep, "deploy.yml"),
+        )
+        client_lookup = deploy.replace(
+            '--assignee-object-id "$IDENTITY_PRINCIPAL_ID"',
+            '--assignee "$AZURE_CLIENT_ID"',
+            1,
+        )
+        self.assertIn(
+            "deploy workflow resolves RBAC through Microsoft Graph",
+            self.lint(client_lookup, "deploy.yml"),
+        )
+        unchecked_collision = deploy.replace(
+            'test "$(jq \'length\' <<<"$matches")" -le 1',
+            "true # collision count skipped",
+            1,
+        )
+        self.assertIn(
+            "deploy workflow does not preflight exact proof identity "
+            "and resource collisions",
+            self.lint(unchecked_collision, "deploy.yml"),
+        )
 
 
 if __name__ == "__main__":
