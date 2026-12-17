@@ -99,7 +99,11 @@ def main() -> int:
             ],
             [
                 "tools/hygiene/restore_parity.py",
-                *([] if arguments.verify_only else ["--execute"]),
+                *(
+                    []
+                    if arguments.verify_only or arguments.ci
+                    else ["--execute"]
+                ),
             ],
         ]
     )

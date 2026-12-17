@@ -61,6 +61,12 @@ PUBLIC_NO_REPLY = re.compile(
     + re.escape(NO_REPLY_DOMAIN)
     + r"$"
 )
+DEPENDABOT_MAILBOX = "support" + chr(64) + "github.com"
+DEPENDABOT_TRAILER = (
+    "Signed-off-by: dependabot[bot] <"
+    + DEPENDABOT_MAILBOX
+    + ">"
+)
 TOKEN_PATTERNS = [
     (
         "GitHub token",
@@ -305,6 +311,11 @@ def scan_message(
 ) -> list[str]:
     public_lines: list[str] = []
     for line in body.splitlines():
+        if line == DEPENDABOT_TRAILER:
+            public_lines.append(
+                "Signed-off-by: dependabot[bot] <GitHub bot mailbox>"
+            )
+            continue
         trailer = TRAILER.fullmatch(line)
         mailbox = trailer.group(2) if trailer else None
         if mailbox and (

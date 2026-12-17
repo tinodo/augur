@@ -136,6 +136,21 @@ class HygieneScannerTests(unittest.TestCase):
         self.assertTrue(
             scan_message(mixed, "test", ["private-example-word"], set())
         )
+        dependabot_mailbox = "support" + chr(64) + "github.com"
+        dependabot = (
+            "Signed-off-by: dependabot[bot] <"
+            + dependabot_mailbox
+            + ">"
+        )
+        self.assertEqual(scan_message(dependabot, "test", [], set()), [])
+        self.assertTrue(
+            scan_message(
+                dependabot.replace("dependabot[bot]", "contributor"),
+                "test",
+                [],
+                set(),
+            )
+        )
 
     def test_outgoing_commit_scans_changed_blobs_and_identity(
         self,

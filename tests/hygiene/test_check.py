@@ -35,7 +35,6 @@ class HygieneCommandTests(unittest.TestCase):
     def test_ci_gate_runs_all_read_only_checks(self) -> None:
         commands = self.commands(
             "--ci",
-            "--verify-only",
             ci_event=True,
         )
         self.assertIn(
