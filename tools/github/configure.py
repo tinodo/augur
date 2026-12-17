@@ -824,8 +824,6 @@ def verify_rulesets(
     effective = api(f"repos/{slug}/rules/branches/main?per_page=100")
     main = next(item for item in baseline["rulesets"] if item["name"] == "main")
     problems.extend(rule_problems({"rules": effective}, main, "effective main"))
-    if any(rule.get("type") == "required_status_checks" for rule in effective):
-        problems.append("effective main: required checks were added before WP-008")
 
 
 def verify_actions(
@@ -1740,8 +1738,27 @@ def self_test() -> None:
         raise BootstrapError("Expected exactly the main and tags rulesets.")
     if rules["main"]["bypass_actors"] or rules["tags"]["bypass_actors"]:
         raise BootstrapError("Rulesets must not contain bypass actors.")
-    if any(rule["type"] == "required_status_checks" for rule in rules["main"]["rules"]):
-        raise BootstrapError("WP-012 cannot require a check that does not exist yet.")
+    required_checks = [
+        rule
+        for rule in rules["main"]["rules"]
+        if rule["type"] == "required_status_checks"
+    ]
+    if (
+        len(required_checks) != 1
+        or required_checks[0].get("parameters") != {
+            "required_status_checks": [
+                {
+                    "context": "checks",
+                    "integration_id": 15368,
+                }
+            ],
+            "strict_required_status_checks_policy": True,
+            "do_not_enforce_on_create": False,
+        }
+    ):
+        raise BootstrapError(
+            "The main ruleset must require the GitHub Actions checks context."
+        )
     pull_request = next(
         rule for rule in rules["main"]["rules"] if rule["type"] == "pull_request"
     )
