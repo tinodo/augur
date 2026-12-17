@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from tools.github.scan import (  # noqa: E402
+    changed_paths,
     private_literals,
     scan_commit,
     scan_message,
@@ -209,6 +210,58 @@ class HygieneScannerTests(unittest.TestCase):
             )
             self.assertTrue(
                 any("identity" in item for item in identity_findings)
+            )
+
+    def test_merge_commit_scans_content_introduced_by_any_parent(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+            run(repository, "init", "-q")
+            run(repository, "config", "user.name", "Maintainer")
+            run(repository, "config", "user.email", OWNER_EMAIL)
+            main = run(repository, "branch", "--show-current")
+            (repository / "initial.txt").write_text(
+                "A public initial file.\n",
+                encoding="utf-8",
+            )
+            run(repository, "add", ".")
+            run(repository, "commit", "-q", "-m", "Initial test fixture")
+            run(repository, "switch", "-q", "-c", "side")
+            side = repository / "side.txt"
+            side.write_text(
+                "C:"
+                + chr(92)
+                + "Users"
+                + chr(92)
+                + "private",
+                encoding="utf-8",
+            )
+            run(repository, "add", "side.txt")
+            run(repository, "commit", "-q", "-m", "Add side content")
+            run(repository, "switch", "-q", main)
+            run(repository, "merge", "--no-ff", "side", "--no-commit")
+            merge_only = repository / "merge-only.txt"
+            merge_only.write_text("A public merge resolution.\n", encoding="utf-8")
+            run(repository, "add", "merge-only.txt")
+            run(repository, "commit", "-q", "-m", "Merge side branch")
+            merge = run(repository, "rev-parse", "HEAD")
+            self.assertEqual(
+                changed_paths(merge, repository),
+                ["merge-only.txt", "side.txt"],
+            )
+            findings = scan_commit(
+                merge,
+                owner_name="Maintainer",
+                owner_email=OWNER_EMAIL,
+                literals=[],
+                root=repository,
+            )
+            self.assertTrue(
+                any(
+                    "absolute Windows path" in item
+                    for item in findings
+                )
             )
 
     def test_fixed_scanner_self_test_passes(self) -> None:

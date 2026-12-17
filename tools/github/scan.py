@@ -337,6 +337,7 @@ def changed_paths(commit: str, root: Path = ROOT) -> list[str]:
         "--name-only",
         "--diff-filter=ACMRT",
         "-r",
+        "-m",
         "-z",
         commit,
         root=root,
@@ -344,11 +345,11 @@ def changed_paths(commit: str, root: Path = ROOT) -> list[str]:
     )
     if not isinstance(raw, bytes):
         raise ScanError("git returned the wrong changed-path data type.")
-    return sorted(
+    return sorted({
         path
         for path in raw.decode("utf-8", errors="strict").split("\0")
         if path
-    )
+    })
 
 
 def scan_commit(
