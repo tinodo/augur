@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import http.client
 import tempfile
 import unittest
 from pathlib import Path
@@ -120,6 +121,47 @@ class OpenPrPollerTests(unittest.TestCase):
             )
         self.assertNotIn("GITHUB_TOKEN", environment)
         self.assertNotIn("PYTHONNOUSERSITE", environment)
+
+    def test_api_reads_normalize_incomplete_responses(
+        self,
+    ) -> None:
+        with (
+            patch.object(
+                check_open_prs.urllib.request,
+                "urlopen",
+            ) as request,
+        ):
+            request.return_value.__enter__.return_value.read.side_effect = (
+                http.client.IncompleteRead(b"partial", 10)
+            )
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "GitHub API read failed",
+            ):
+                check_open_prs.api_get(
+                    "token",
+                    "https://example.invalid/api",
+                )
+        with (
+            patch.object(
+                check_preview.urllib.request,
+                "urlopen",
+            ) as request,
+        ):
+            request.return_value.__enter__.return_value.read.side_effect = (
+                http.client.IncompleteRead(b"partial", 10)
+            )
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "GitHub status write failed",
+            ):
+                check_preview.set_status(
+                    "token",
+                    "owner/repository",
+                    "a" * 40,
+                    "success",
+                    "https://example.invalid/run",
+                )
 
     def test_preview_requires_exact_pull_association(
         self,
@@ -512,6 +554,157 @@ class OpenPrPollerTests(unittest.TestCase):
             problems,
             ["Preview is no longer successful"],
         )
+        self.assertEqual(
+            [
+                invocation.args[3]
+                for invocation in publish.call_args_list
+            ],
+            ["success", "pending"],
+        )
+
+    def test_success_ambiguity_rolls_status_back_to_pending(
+        self,
+    ) -> None:
+        identity = check_open_prs.pull_identity(
+            pull(12),
+            "owner/repository",
+        )
+        with (
+            patch.object(
+                check_open_prs,
+                "current_binding_problems",
+                return_value=[],
+            ),
+            patch.object(
+                check_open_prs,
+                "open_pulls",
+                return_value=[pull(12)],
+            ),
+            patch.object(
+                check_open_prs,
+                "preview_status",
+                return_value="success",
+            ),
+            patch.object(
+                check_open_prs,
+                "set_status",
+                side_effect=[
+                    RuntimeError("success response timed out"),
+                    None,
+                ],
+            ) as publish,
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "success response timed out",
+            ):
+                check_open_prs.publish_if_current(
+                    "token",
+                    "owner/repository",
+                    identity,
+                    "b" * 40,
+                    "success",
+                    "https://example.invalid/run",
+                )
+        self.assertEqual(
+            [
+                invocation.args[3]
+                for invocation in publish.call_args_list
+            ],
+            ["success", "pending"],
+        )
+
+    def test_post_publication_read_error_rolls_status_back(
+        self,
+    ) -> None:
+        identity = check_open_prs.pull_identity(
+            pull(12),
+            "owner/repository",
+        )
+        with (
+            patch.object(
+                check_open_prs,
+                "current_binding_problems",
+                side_effect=[
+                    [],
+                    RuntimeError("post-publication read timed out"),
+                ],
+            ),
+            patch.object(
+                check_open_prs,
+                "open_pulls",
+                return_value=[pull(12)],
+            ),
+            patch.object(
+                check_open_prs,
+                "preview_status",
+                return_value="success",
+            ),
+            patch.object(
+                check_open_prs,
+                "set_status",
+            ) as publish,
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "post-publication read timed out",
+            ):
+                check_open_prs.publish_if_current(
+                    "token",
+                    "owner/repository",
+                    identity,
+                    "b" * 40,
+                    "success",
+                    "https://example.invalid/run",
+                )
+        self.assertEqual(
+            [
+                invocation.args[3]
+                for invocation in publish.call_args_list
+            ],
+            ["success", "pending"],
+        )
+
+    def test_incomplete_postcheck_rolls_status_back(
+        self,
+    ) -> None:
+        identity = check_open_prs.pull_identity(
+            pull(12),
+            "owner/repository",
+        )
+        with (
+            patch.object(
+                check_open_prs,
+                "current_binding_problems",
+                side_effect=[
+                    [],
+                    http.client.IncompleteRead(b"partial", 10),
+                ],
+            ),
+            patch.object(
+                check_open_prs,
+                "open_pulls",
+                return_value=[pull(12)],
+            ),
+            patch.object(
+                check_open_prs,
+                "preview_status",
+                return_value="success",
+            ),
+            patch.object(
+                check_open_prs,
+                "set_status",
+            ) as publish,
+        ):
+            with self.assertRaises(http.client.IncompleteRead):
+                check_open_prs.publish_if_current(
+                    "token",
+                    "owner/repository",
+                    identity,
+                    "b" * 40,
+                    "success",
+                    "https://example.invalid/run",
+                )
         self.assertEqual(
             [
                 invocation.args[3]
