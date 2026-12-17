@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from tools.ci.check_build import (  # noqa: E402
+    change_path_allowed,
     run_checks,
     validate_action_lines,
     validate_contract_pin,
@@ -28,6 +29,7 @@ from tools.ci.check_build import (  # noqa: E402
     validate_pr_workflow,
     validate_project,
     validate_policy_scope,
+    validate_repository_hygiene,
     validate_runtime_network_paths,
     validate_solution,
     validate_shared_project_graph,
@@ -41,6 +43,47 @@ class BuildBoundaryTests(unittest.TestCase):
     def test_checked_in_scaffold_is_valid(self) -> None:
         self.assertEqual(run_checks(), [])
         self.assertEqual(run_checks(policy_only=True), [])
+
+    def test_wp008_paths_are_admitted_only_when_reviewed(
+        self,
+    ) -> None:
+        allowed = (
+            ".github/CODEOWNERS",
+            ".github/dependabot.yml",
+            ".github/ISSUE_TEMPLATE/bug_report.md",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            "CONTRIBUTING.md",
+            "tools/hygiene/check.py",
+            "tools/github/verify.py",
+            "docs/security/overview.md",
+            "tests/hygiene/test_check.py",
+            "tests/workflows/test_lint.py",
+            "tests/github/test_verify.py",
+        )
+        self.assertTrue(
+            all(change_path_allowed(path) for path in allowed)
+        )
+        self.assertFalse(change_path_allowed("config/private.json"))
+
+    def test_repository_hygiene_hook_fails_closed(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            checker = Path(temporary) / "check.py"
+            checker.write_text("raise SystemExit(0)\n", encoding="utf-8")
+            self.assertEqual(validate_repository_hygiene(checker), [])
+            checker.write_text("raise SystemExit(1)\n", encoding="utf-8")
+            self.assertEqual(
+                validate_repository_hygiene(checker),
+                ["repository hygiene checks failed"],
+            )
+        with patch(
+            "tools.ci.check_build.validate_repository_hygiene",
+            side_effect=AssertionError(
+                "data-only validation executed a source checker"
+            ),
+        ):
+            self.assertEqual(run_checks(data_only=True), [])
 
     def test_pr_workflow_rejects_secret_identity_and_target(
         self,

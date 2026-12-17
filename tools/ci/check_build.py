@@ -158,9 +158,20 @@ ALLOWED_CHANGE_PREFIXES = (
     ".github/workflows/",
     "iac/proof/",
     "tools/ci/",
+    ".github/ISSUE_TEMPLATE/",
+    "tools/hygiene/",
+    "tools/github/",
+    "docs/security/",
+    "tests/hygiene/",
+    "tests/workflows/",
+    "tests/github/",
     "tests/build/",
 )
 ALLOWED_CHANGE_FILES = {
+    ".github/CODEOWNERS",
+    ".github/dependabot.yml",
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    "CONTRIBUTING.md",
     "global.json",
     "Directory.Build.props",
     "Directory.Packages.props",
@@ -2021,15 +2032,35 @@ def validate_changed_paths(
         return problems
     problems: list[str] = []
     for relative in sorted(changed):
-        if relative in ALLOWED_CHANGE_FILES:
+        if change_path_allowed(relative):
             continue
-        if any(
-            relative.startswith(prefix)
-            for prefix in ALLOWED_CHANGE_PREFIXES
-        ):
-            continue
-        problems.append(f"{relative}: outside WP-006 allowed paths")
+        problems.append(f"{relative}: outside reviewed allowed paths")
     return problems
+
+
+def change_path_allowed(relative: str) -> bool:
+    return relative in ALLOWED_CHANGE_FILES or any(
+        relative.startswith(prefix)
+        for prefix in ALLOWED_CHANGE_PREFIXES
+    )
+
+
+def validate_repository_hygiene(
+    checker: Path | None = None,
+) -> list[str]:
+    path = checker or ROOT / "tools/hygiene/check.py"
+    if not path.is_file():
+        return []
+    completed = subprocess.run(
+        [sys.executable, "-B", str(path), "--ci"],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if completed.returncode != 0:
+        return ["repository hygiene checks failed"]
+    return []
 
 
 def validate_policy_scope(
@@ -2147,6 +2178,8 @@ def run_checks(
     problems.extend(validate_no_herald_network_dependency())
     problems.extend(validate_no_runtime_configuration())
     problems.extend(validate_changed_paths(base, head))
+    if not data_only:
+        problems.extend(validate_repository_hygiene())
     return problems
 
 
