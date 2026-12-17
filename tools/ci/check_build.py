@@ -2178,7 +2178,8 @@ def run_checks(
     problems.extend(validate_no_herald_network_dependency())
     problems.extend(validate_no_runtime_configuration())
     problems.extend(validate_changed_paths(base, head))
-    problems.extend(validate_repository_hygiene())
+    if not data_only:
+        problems.extend(validate_repository_hygiene())
     return problems
 
 

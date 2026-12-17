@@ -77,6 +77,13 @@ class BuildBoundaryTests(unittest.TestCase):
                 validate_repository_hygiene(checker),
                 ["repository hygiene checks failed"],
             )
+        with patch(
+            "tools.ci.check_build.validate_repository_hygiene",
+            side_effect=AssertionError(
+                "data-only validation executed a source checker"
+            ),
+        ):
+            self.assertEqual(run_checks(data_only=True), [])
 
     def test_pr_workflow_rejects_secret_identity_and_target(
         self,
