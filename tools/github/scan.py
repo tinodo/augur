@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scan outgoing commits for private data before a push to a public repository."""
+"""Scan outgoing commits for private data before a public push."""
 
 from __future__ import annotations
 
@@ -18,7 +18,9 @@ ROOT = SCRIPT.parents[2]
 API_HOST = "github.com"
 API_VERSION = "2026-03-10"
 NO_REPLY_DOMAIN = chr(64) + "users.noreply.github.com"
-EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}(?![\w-])")
+EMAIL = re.compile(
+    r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}(?![\w-])"
+)
 GUID = re.compile(
     r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-"
     r"[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(?![0-9A-Fa-f])"
@@ -43,28 +45,73 @@ UNC_PATH = re.compile(
     + r"\s]+"
 )
 POSIX_PATH = re.compile(r"(?<!\w)/(?:home|Users|private)/(?:\w|[.])")
-TRAILER = re.compile(r"^([A-Za-z][A-Za-z-]*):\s+.+<([^<>]+)>\s*$")
+ARM_RESOURCE_ID = re.compile(
+    r"(?i)/subscriptions/[0-9a-f-]+/(?:resourceGroups|providers)/"
+)
+AZURE_HOSTNAME = re.compile(
+    r"(?i)(?<![\w.-])"
+    r"[a-z0-9][a-z0-9-]{1,61}\."
+    r"(?:azurewebsites|blob\.core\.windows|vault\.azure)\.net"
+)
+TRAILER = re.compile(
+    r"^([A-Za-z][A-Za-z-]*):\s+.+<([^<>]+)>\s*$"
+)
+PUBLIC_NO_REPLY = re.compile(
+    r"^[0-9]+\+[A-Za-z0-9_.-]+"
+    + re.escape(NO_REPLY_DOMAIN)
+    + r"$"
+)
+DEPENDABOT_MAILBOX = "support" + chr(64) + "github.com"
+DEPENDABOT_TRAILER = (
+    "Signed-off-by: dependabot[bot] <"
+    + DEPENDABOT_MAILBOX
+    + ">"
+)
 TOKEN_PATTERNS = [
     (
         "GitHub token",
         re.compile(
             r"(?<![A-Za-z0-9])"
-            + "(?:"
-            + "gh"
+            + "(?:gh"
             + "p_|github"
-            + "_pat_)[A-Za-z0-9_]{20,}"
+            + r"_pat_)[A-Za-z0-9_]{20,}"
         ),
     ),
-    ("private key", re.compile("-----" + "BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+    (
+        "private key",
+        re.compile(
+            "-----" + "BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
+        ),
+    ),
     (
         "cloud secret label",
         re.compile(
-            "(?i)(?:client" + r"_secret|clientsecret|subscription" + r"_key)\s*[:=]"
+            r"(?i)(?:client"
+            + r"_secret|clientsecret|subscription"
+            + r"_key)\s*[:=]"
         ),
     ),
     (
         "Azure storage account key",
         re.compile(r"(?i)AccountKey=[A-Za-z0-9+/]{20,}={0,2}"),
+    ),
+]
+PRIVATE_CONTENT_PATTERNS = [
+    (
+        "holdout evaluation marker",
+        re.compile(
+            r"(?i)\b(?:held"
+            + r"[\s-]+out|evaluation[\s-]+only|do[\s-]+not"
+            + r"[\s-]+publish)\b"
+        ),
+    ),
+    (
+        "personal conversation or review remark",
+        re.compile(
+            r"(?i)\b(?:owner"
+            + r"\s+said|user\s+said|conversation"
+            + r"\s+transcript|review\s+history|ai\s+working\s+note)\b"
+        ),
     ),
 ]
 
@@ -73,12 +120,16 @@ class ScanError(RuntimeError):
     pass
 
 
-def git(*arguments: str, binary: bool = False) -> str | bytes:
+def git(
+    *arguments: str,
+    root: Path = ROOT,
+    binary: bool = False,
+) -> str | bytes:
     environment = os.environ.copy()
     environment["GIT_NO_REPLACE_OBJECTS"] = "1"
     result = subprocess.run(
         ["git", *arguments],
-        cwd=ROOT,
+        cwd=root,
         capture_output=True,
         env=environment,
         check=False,
@@ -86,13 +137,54 @@ def git(*arguments: str, binary: bool = False) -> str | bytes:
     if result.returncode:
         message = result.stderr.decode("utf-8", errors="replace").strip()
         raise ScanError(f"git {' '.join(arguments[:2])}: {message}")
-    return result.stdout if binary else result.stdout.decode("utf-8", errors="strict")
+    return result.stdout if binary else result.stdout.decode(
+        "utf-8", errors="strict"
+    )
 
 
-def default_revision() -> str | None:
+def canonical_sha(value: object) -> bool:
+    return isinstance(value, str) and (
+        re.fullmatch(r"[0-9a-f]{40}", value) is not None
+    )
+
+
+def event_revision(root: Path = ROOT) -> str | None:
+    event_path_value = os.environ.get("GITHUB_EVENT_PATH")
+    event_name = os.environ.get("GITHUB_EVENT_NAME")
+    if not event_path_value or not event_name:
+        return None
+    event_path = Path(event_path_value)
+    try:
+        payload = json.loads(event_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ScanError(f"cannot read GitHub event: {error}") from error
+    if event_name == "pull_request":
+        pull_request = payload.get("pull_request")
+        if not isinstance(pull_request, dict):
+            raise ScanError("pull_request event has no pull request.")
+        base = pull_request.get("base", {}).get("sha")
+        head = pull_request.get("head", {}).get("sha")
+        if canonical_sha(base) and canonical_sha(head):
+            return f"{base}..{head}"
+        raise ScanError("pull_request event has no exact base and head.")
+    if event_name == "push":
+        before = payload.get("before")
+        after = payload.get("after")
+        if not canonical_sha(after):
+            raise ScanError("push event has no exact after commit.")
+        if not canonical_sha(before) or set(str(before)) == {"0"}:
+            return str(after)
+        return f"{before}..{after}"
+    return None
+
+
+def default_revision(root: Path = ROOT) -> str | None:
+    from_event = event_revision(root)
+    if from_event is not None:
+        return from_event
     result = subprocess.run(
         ["git", "show-ref", "--verify", "--hash", "refs/remotes/origin/main"],
-        cwd=ROOT,
+        cwd=root,
         capture_output=True,
         env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"},
         check=False,
@@ -100,12 +192,12 @@ def default_revision() -> str | None:
     if result.returncode != 0:
         return None
     commit = result.stdout.decode("utf-8", errors="strict").strip()
-    if re.fullmatch(r"[0-9a-f]{40}", commit) is None:
+    if not canonical_sha(commit):
         raise ScanError("origin/main did not resolve to one exact commit.")
     return commit + "..HEAD"
 
 
-def gh(endpoint: str) -> object:
+def gh(endpoint: str, root: Path = ROOT) -> object:
     result = subprocess.run(
         [
             "gh",
@@ -120,7 +212,7 @@ def gh(endpoint: str) -> object:
             "-H",
             f"X-GitHub-Api-Version: {API_VERSION}",
         ],
-        cwd=ROOT,
+        cwd=root,
         capture_output=True,
         text=True,
         check=False,
@@ -130,13 +222,22 @@ def gh(endpoint: str) -> object:
     return json.loads(result.stdout)
 
 
-def private_literals(*, required: bool = True) -> list[str]:
+def private_literals(
+    *,
+    required: bool = True,
+    root: Path = ROOT,
+) -> list[str]:
     words: set[str] = set()
-    for relative in ("local/estate-patterns.txt", "local/other-projects.txt"):
-        path = ROOT / relative
+    for relative in (
+        "local/estate-patterns.txt",
+        "local/other-projects.txt",
+    ):
+        path = root / relative
         if not path.is_file():
             if required:
-                raise ScanError(f"Required private word list is missing: {relative}")
+                raise ScanError(
+                    f"Required private word list is missing: {relative}"
+                )
             continue
         for line in path.read_text(encoding="utf-8").splitlines():
             value = line.strip()
@@ -145,11 +246,11 @@ def private_literals(*, required: bool = True) -> list[str]:
     return sorted(words, key=len, reverse=True)
 
 
-def no_reply_addresses() -> set[str]:
-    user = gh("user")
+def no_reply_addresses(root: Path = ROOT) -> set[str]:
+    user = gh("user", root)
     if not isinstance(user, dict) or not user.get("login"):
         raise ScanError("The authenticated GitHub user is not available.")
-    emails = gh("user/emails")
+    emails = gh("user/emails", root)
     if not isinstance(emails, list):
         raise ScanError("The authenticated user's e-mail list is not available.")
     return {
@@ -164,7 +265,6 @@ def scan_text(
     text: str,
     where: str,
     literals: Iterable[str],
-    allow_email: bool = False,
 ) -> list[str]:
     findings: list[str] = []
     if WINDOWS_PATH.search(text):
@@ -175,12 +275,28 @@ def scan_text(
         findings.append(f"{where}: absolute home path")
     if GUID.search(text):
         findings.append(f"{where}: GUID-like identifier")
-    if not allow_email and EMAIL.search(text):
+    if EMAIL.search(text):
         findings.append(f"{where}: e-mail address in tracked text")
+    if ARM_RESOURCE_ID.search(text):
+        findings.append(f"{where}: Azure resource identifier")
+    if AZURE_HOSTNAME.search(text):
+        findings.append(f"{where}: Azure resource hostname")
     for label, pattern in TOKEN_PATTERNS:
         if pattern.search(text):
             findings.append(f"{where}: {label}")
+    for label, pattern in PRIVATE_CONTENT_PATTERNS:
+        if pattern.search(text):
+            findings.append(f"{where}: {label}")
     folded = text.casefold()
+    if where.endswith(": .github/CODEOWNERS"):
+        folded = re.sub(
+            r"(?<![\w-])@"
+            + "tin"
+            + "odo"
+            + r"(?![\w-])",
+            "",
+            folded,
+        )
     for literal in literals:
         if literal.casefold() in folded:
             findings.append(f"{where}: private word-list match")
@@ -195,18 +311,54 @@ def scan_message(
 ) -> list[str]:
     public_lines: list[str] = []
     for line in body.splitlines():
-        trailer = TRAILER.fullmatch(line)
-        if trailer and trailer.group(2) in approved_mailboxes:
+        if line == DEPENDABOT_TRAILER:
             public_lines.append(
-                line.replace(f"<{trailer.group(2)}>", "<no-reply mailbox>")
+                "Signed-off-by: dependabot[bot] <GitHub bot mailbox>"
+            )
+            continue
+        trailer = TRAILER.fullmatch(line)
+        mailbox = trailer.group(2) if trailer else None
+        if mailbox and (
+            mailbox in approved_mailboxes or PUBLIC_NO_REPLY.fullmatch(mailbox)
+        ):
+            public_lines.append(
+                line.replace(f"<{mailbox}>", "<GitHub no-reply mailbox>")
             )
             continue
         public_lines.append(line)
     return scan_text("\n".join(public_lines), where, literals)
 
 
+def changed_paths(commit: str, root: Path = ROOT) -> list[str]:
+    raw = git(
+        "diff-tree",
+        "--root",
+        "--no-commit-id",
+        "--name-only",
+        "--diff-filter=ACMRT",
+        "-r",
+        "-m",
+        "-z",
+        commit,
+        root=root,
+        binary=True,
+    )
+    if not isinstance(raw, bytes):
+        raise ScanError("git returned the wrong changed-path data type.")
+    return sorted({
+        path
+        for path in raw.decode("utf-8", errors="strict").split("\0")
+        if path
+    })
+
+
 def scan_commit(
-    commit: str, owner_name: str, owner_email: str, literals: Iterable[str]
+    commit: str,
+    *,
+    owner_name: str | None,
+    owner_email: str | None,
+    literals: Iterable[str],
+    root: Path = ROOT,
 ) -> list[str]:
     metadata = str(
         git(
@@ -214,27 +366,31 @@ def scan_commit(
             "-s",
             "--format=%an%x00%ae%x00%cn%x00%ce%x00%B",
             commit,
+            root=root,
         )
     )
     author_name, author_email, committer_name, committer_email, message = (
         metadata.split("\0", 4)
     )
     findings: list[str] = []
-    if author_name != owner_name or author_email != owner_email:
-        findings.append(f"{commit}: author is not the owner's no-reply identity")
-    if committer_name != owner_name or committer_email != owner_email:
-        findings.append(f"{commit}: committer is not the owner's no-reply identity")
-    findings.extend(
-        scan_text(author_name, f"{commit}: author name", literals)
-    )
-    findings.extend(
-        scan_text(
-            committer_name,
-            f"{commit}: committer name",
-            literals,
+    if owner_name is not None and author_name != owner_name:
+        findings.append(f"{commit}: author is not the owner's identity")
+    if owner_email is not None and author_email != owner_email:
+        findings.append(f"{commit}: author e-mail is not the owner's identity")
+    if owner_name is not None and committer_name != owner_name:
+        findings.append(f"{commit}: committer is not the owner's identity")
+    if owner_email is not None and committer_email != owner_email:
+        findings.append(
+            f"{commit}: committer e-mail is not the owner's identity"
         )
-    )
-    approved_mailboxes = {owner_email}
+    if owner_name is not None:
+        findings.extend(
+            scan_text(author_name, f"{commit}: author name", literals)
+        )
+        findings.extend(
+            scan_text(committer_name, f"{commit}: committer name", literals)
+        )
+    approved_mailboxes = {owner_email} if owner_email else set()
     findings.extend(
         scan_message(
             message,
@@ -243,25 +399,19 @@ def scan_commit(
             approved_mailboxes,
         )
     )
-    tree = git("ls-tree", "-r", "--full-tree", "-z", commit, binary=True)
-    if not isinstance(tree, bytes):
-        raise ScanError("git returned the wrong tree data type.")
-    records = sorted(filter(None, tree.decode("utf-8", errors="strict").split("\0")))
-    for record in records:
-        try:
-            header, path = record.split("\t", 1)
-            _, object_type, object_id = header.split()
-        except ValueError as error:
-            raise ScanError(f"{commit}: malformed git tree record") from error
-        if object_type != "blob":
-            findings.append(f"{commit}: {path}: non-blob tree entry")
-            continue
+    for path in changed_paths(commit, root):
         findings.extend(scan_text(path, f"{commit}: path {path}", literals))
-        raw = git("cat-file", "blob", object_id, binary=True)
+        raw = git(
+            "cat-file",
+            "blob",
+            f"{commit}:{path}",
+            root=root,
+            binary=True,
+        )
         if not isinstance(raw, bytes):
-            raise ScanError("git returned the wrong file data type.")
+            raise ScanError("git returned the wrong blob data type.")
         if b"\0" in raw:
-            findings.append(f"{commit}: {path}: binary file is not eligible in WP-012")
+            findings.append(f"{commit}: {path}: binary file is not eligible")
             continue
         try:
             text = raw.decode("utf-8")
@@ -272,14 +422,40 @@ def scan_commit(
     return findings
 
 
+def scan_revision(
+    revision: str,
+    *,
+    owner_name: str | None,
+    owner_email: str | None,
+    literals: Iterable[str],
+    root: Path = ROOT,
+) -> list[str]:
+    revisions = str(
+        git("rev-list", "--reverse", revision, root=root)
+    ).splitlines()
+    if not revisions:
+        raise ScanError("The requested revision selects no commits.")
+    return [
+        finding
+        for commit in revisions
+        for finding in scan_commit(
+            commit,
+            owner_name=owner_name,
+            owner_email=owner_email,
+            literals=literals,
+            root=root,
+        )
+    ]
+
+
 def self_test() -> None:
     words = ["private-example-word"]
     clean = scan_text("A normal public sentence.", "test", words)
     if clean:
         raise ScanError(f"clean test failed: {clean}")
     negative = [
-        "C:" + "\\" + "Users" + "\\" + "someone",
-        "\\" + "\\" + "server" + "\\" + "share",
+        "C:" + BACKSLASH + "Users" + BACKSLASH + "someone",
+        BACKSLASH + BACKSLASH + "server" + BACKSLASH + "share",
         "12345678-"
         + "1234-"
         + "1234-"
@@ -287,22 +463,27 @@ def self_test() -> None:
         + "123456789abc",
         "name" + chr(64) + "example.invalid",
         "private-example-word",
+        "held" + "-out canary",
+        "owner" + " said",
     ]
-    labels = [
-        scan_text(value, "test", words)
-        for value in negative
-    ]
+    labels = [scan_text(value, "test", words) for value in negative]
     if any(not value for value in labels):
         raise ScanError("A seeded private-data test was not detected.")
     approved = {"owner-id+owner" + NO_REPLY_DOMAIN}
     allowed_trailer = (
-        "Co-authored-by: Maintainer "
-        "<owner-id+owner"
+        "Co-authored-by: Maintainer <owner-id+owner"
         + NO_REPLY_DOMAIN
         + ">"
     )
     if scan_message(allowed_trailer, "test trailer", words, approved):
         raise ScanError("An approved no-reply trailer was rejected.")
+    public_copilot_trailer = (
+        "Co-authored-by: Copilot App <223556219+Copilot"
+        + NO_REPLY_DOMAIN
+        + ">"
+    )
+    if scan_message(public_copilot_trailer, "test trailer", words, set()):
+        raise ScanError("A numeric GitHub no-reply trailer was rejected.")
     private_trailer = (
         "Co-authored-by: private-example-word "
         "<owner-id+owner"
@@ -320,55 +501,68 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--commit",
-        default=default_revision(),
-        help="A revision or revision range; defaults to outgoing commits after origin/main when available.",
+        default=None,
+        help="A revision or range; defaults to the GitHub event or outgoing commits.",
     )
     parser.add_argument(
-        "--self-test", action="store_true", help="Run fixed positive and negative checks."
+        "--self-test",
+        action="store_true",
+        help="Run fixed positive and negative checks.",
     )
     parser.add_argument(
         "--allow-missing-private-lists",
         action="store_true",
-        help="CI-only: allow the git-ignored owner word lists to be absent.",
+        help="Legacy CI spelling for pattern-only operation.",
+    )
+    parser.add_argument(
+        "--ci",
+        action="store_true",
+        help="Run pattern checks without private lists or live identity calls.",
     )
     args = parser.parse_args()
+    ci = args.ci or args.allow_missing_private_lists
     try:
         if args.self_test:
             self_test()
             return 0
-        if args.commit is None:
+        revision = args.commit or default_revision()
+        if revision is None:
             raise ScanError(
-                "No origin/main tracking ref exists; pass an explicit --commit."
+                "No GitHub event or origin/main ref exists; pass --commit."
             )
-        user = gh("user")
-        if not isinstance(user, dict) or not user.get("name"):
-            raise ScanError("The owner name is not available from GitHub.")
-        owner_emails = no_reply_addresses()
-        if len(owner_emails) != 1:
-            raise ScanError(
-                "Expected exactly one verified GitHub no-reply identity for the owner."
-            )
-        owner_email = next(iter(owner_emails))
-        revisions = str(git("rev-list", "--reverse", args.commit)).splitlines()
-        if not revisions:
-            raise ScanError("The requested revision selects no commits.")
-        literals = private_literals(required=not args.allow_missing_private_lists)
-        findings = [
-            finding
-            for revision in revisions
-            for finding in scan_commit(
-                revision, str(user["name"]), owner_email, literals
-            )
-        ]
-        if findings:
-            print("\n".join(f"FAIL: {finding}" for finding in findings), file=sys.stderr)
-            return 1
-        print(
-            f"Hygiene scan: pass ({len(revisions)} commit"
-            f"{'s' if len(revisions) != 1 else ''})."
+        owner_name: str | None = None
+        owner_email: str | None = None
+        if not ci:
+            user = gh("user")
+            if not isinstance(user, dict) or not user.get("name"):
+                raise ScanError("The owner name is not available from GitHub.")
+            owner_name = str(user["name"])
+            owner_emails = no_reply_addresses()
+            if len(owner_emails) != 1:
+                raise ScanError(
+                    "Expected exactly one verified GitHub no-reply owner identity."
+                )
+            owner_email = next(iter(owner_emails))
+        findings = scan_revision(
+            revision,
+            owner_name=owner_name,
+            owner_email=owner_email,
+            literals=private_literals(required=not ci),
         )
+        if findings:
+            print(
+                "\n".join(f"FAIL: {finding}" for finding in findings),
+                file=sys.stderr,
+            )
+            return 1
+        print("Hygiene scan: pass.")
         return 0
-    except (ScanError, UnicodeDecodeError, ValueError) as error:
+    except (
+        ScanError,
+        UnicodeDecodeError,
+        ValueError,
+        json.JSONDecodeError,
+    ) as error:
         print(f"Hygiene scan failed: {error}", file=sys.stderr)
         return 1
 

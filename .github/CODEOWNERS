@@ -1,0 +1,4 @@
+# The maintainer owns every path. This includes trust-boundary content under
+# .github, tools, iac, contracts, tests and AGENTS.md; CODEOWNERS documents
+# ownership and is not itself an approval gate.
+* @tinodo

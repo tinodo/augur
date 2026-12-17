@@ -1,0 +1,272 @@
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+from tools.github.scan import (  # noqa: E402
+    changed_paths,
+    private_literals,
+    scan_commit,
+    scan_message,
+    scan_text,
+    self_test,
+)
+
+
+OWNER_EMAIL = "owner" + chr(64) + "example.invalid"
+
+
+def run(repository: Path, *arguments: str) -> str:
+    completed = subprocess.run(
+        ["git", *arguments],
+        cwd=repository,
+        check=True,
+        capture_output=True,
+        text=True,
+        env=os.environ.copy(),
+    )
+    return completed.stdout.strip()
+
+
+class HygieneScannerTests(unittest.TestCase):
+    def test_seeded_private_patterns_fail_and_public_text_passes(
+        self,
+    ) -> None:
+        self.assertEqual(
+            scan_text("A normal public product sentence.", "test", []),
+            [],
+        )
+        backslash = chr(92)
+        seeded = [
+            "C:" + backslash + "Users" + backslash + "person",
+            backslash + backslash + "server" + backslash + "share",
+            "12345678-"
+            + "1234-"
+            + "1234-"
+            + "1234-"
+            + "123456789abc",
+            "person" + chr(64) + "example.invalid",
+            "/subscriptions/" + "12345678/resourceGroups/private",
+            "service." + "azurewebsites.net",
+            "held" + "-out marker",
+            "owner" + " said this privately",
+            "gh"
+            + "p_abcdefghijklmnopqrstuvwxyz",
+            "private-example-word",
+        ]
+        for value in seeded:
+            with self.subTest(value=value):
+                self.assertTrue(scan_text(value, "test", ["private-example-word"]))
+        owner_handle = "@" + "tin" + "odo"
+        owner_literal = "tin" + "odo"
+        self.assertEqual(
+            scan_text(
+                "* " + owner_handle,
+                "commit: .github/CODEOWNERS",
+                [owner_literal],
+            ),
+            [],
+        )
+        self.assertTrue(
+            scan_text(
+                "* " + owner_handle,
+                "commit: SECURITY.md",
+                [owner_literal],
+            )
+        )
+
+    def test_private_word_lists_are_local_and_case_insensitive(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+            local = repository / "local"
+            local.mkdir()
+            (local / "estate-patterns.txt").write_text(
+                "# comment\nPrivateEstate\n",
+                encoding="utf-8",
+            )
+            (local / "other-projects.txt").write_text(
+                "OtherProject\n",
+                encoding="utf-8",
+            )
+            literals = private_literals(root=repository)
+            self.assertTrue(
+                scan_text(
+                    "privateestate and otherproject",
+                    "test",
+                    literals,
+                )
+            )
+            (local / "other-projects.txt").unlink()
+            with self.assertRaises(Exception):
+                private_literals(root=repository)
+            self.assertEqual(
+                private_literals(required=False, root=repository),
+                ["PrivateEstate"],
+            )
+
+    def test_only_github_no_reply_trailers_are_normalized(
+        self,
+    ) -> None:
+        public = (
+            "Co-authored-by: Copilot App <223556219+Copilot"
+            + chr(64)
+            + "users.noreply.github.com>"
+        )
+        self.assertEqual(scan_message(public, "test", [], set()), [])
+        personal = (
+            "Co-authored-by: Person <person"
+            + chr(64)
+            + "example.invalid>"
+        )
+        self.assertTrue(scan_message(personal, "test", [], set()))
+        mixed = (
+            "Co-authored-by: private-example-word <1+reviewer"
+            + chr(64)
+            + "users.noreply.github.com>"
+        )
+        self.assertTrue(
+            scan_message(mixed, "test", ["private-example-word"], set())
+        )
+        dependabot_mailbox = "support" + chr(64) + "github.com"
+        dependabot = (
+            "Signed-off-by: dependabot[bot] <"
+            + dependabot_mailbox
+            + ">"
+        )
+        self.assertEqual(scan_message(dependabot, "test", [], set()), [])
+        self.assertTrue(
+            scan_message(
+                dependabot.replace("dependabot[bot]", "contributor"),
+                "test",
+                [],
+                set(),
+            )
+        )
+
+    def test_outgoing_commit_scans_changed_blobs_and_identity(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+            run(repository, "init", "-q")
+            run(repository, "config", "user.name", "Maintainer")
+            run(repository, "config", "user.email", OWNER_EMAIL)
+            unchanged = repository / "unchanged.txt"
+            unchanged.write_text(
+                "C:" + chr(92) + "Users" + chr(92) + "private",
+                encoding="utf-8",
+            )
+            changed = repository / "public.txt"
+            changed.write_text("A public sentence.\n", encoding="utf-8")
+            run(repository, "add", ".")
+            run(repository, "commit", "-q", "-m", "Initial test fixture")
+            changed.write_text("A changed public sentence.\n", encoding="utf-8")
+            run(repository, "add", "public.txt")
+            run(repository, "commit", "-q", "-m", "Clean outgoing commit")
+            commit = run(repository, "rev-parse", "HEAD")
+            self.assertEqual(
+                scan_commit(
+                    commit,
+                    owner_name="Maintainer",
+                    owner_email=OWNER_EMAIL,
+                    literals=[],
+                    root=repository,
+                ),
+                [],
+            )
+            changed.write_text(
+                "C:" + chr(92) + "Users" + chr(92) + "secret",
+                encoding="utf-8",
+            )
+            run(repository, "add", "public.txt")
+            run(repository, "commit", "-q", "-m", "Seeded outgoing commit")
+            seeded_commit = run(repository, "rev-parse", "HEAD")
+            findings = scan_commit(
+                seeded_commit,
+                owner_name="Maintainer",
+                owner_email=OWNER_EMAIL,
+                literals=[],
+                root=repository,
+            )
+            self.assertTrue(
+                any("absolute Windows path" in item for item in findings)
+            )
+            identity_findings = scan_commit(
+                seeded_commit,
+                owner_name="Other Maintainer",
+                owner_email="other" + chr(64) + "example.invalid",
+                literals=[],
+                root=repository,
+            )
+            self.assertTrue(
+                any("identity" in item for item in identity_findings)
+            )
+
+    def test_merge_commit_scans_content_introduced_by_any_parent(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+            run(repository, "init", "-q")
+            run(repository, "config", "user.name", "Maintainer")
+            run(repository, "config", "user.email", OWNER_EMAIL)
+            main = run(repository, "branch", "--show-current")
+            (repository / "initial.txt").write_text(
+                "A public initial file.\n",
+                encoding="utf-8",
+            )
+            run(repository, "add", ".")
+            run(repository, "commit", "-q", "-m", "Initial test fixture")
+            run(repository, "switch", "-q", "-c", "side")
+            side = repository / "side.txt"
+            side.write_text(
+                "C:"
+                + chr(92)
+                + "Users"
+                + chr(92)
+                + "private",
+                encoding="utf-8",
+            )
+            run(repository, "add", "side.txt")
+            run(repository, "commit", "-q", "-m", "Add side content")
+            run(repository, "switch", "-q", main)
+            run(repository, "merge", "--no-ff", "side", "--no-commit")
+            merge_only = repository / "merge-only.txt"
+            merge_only.write_text("A public merge resolution.\n", encoding="utf-8")
+            run(repository, "add", "merge-only.txt")
+            run(repository, "commit", "-q", "-m", "Merge side branch")
+            merge = run(repository, "rev-parse", "HEAD")
+            self.assertEqual(
+                changed_paths(merge, repository),
+                ["merge-only.txt", "side.txt"],
+            )
+            findings = scan_commit(
+                merge,
+                owner_name="Maintainer",
+                owner_email=OWNER_EMAIL,
+                literals=[],
+                root=repository,
+            )
+            self.assertTrue(
+                any(
+                    "absolute Windows path" in item
+                    for item in findings
+                )
+            )
+
+    def test_fixed_scanner_self_test_passes(self) -> None:
+        self_test()
+
+
+if __name__ == "__main__":
+    unittest.main()
