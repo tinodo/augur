@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -37,6 +38,7 @@ def api_get(token: str, url: str) -> dict[str, object]:
         OSError,
         UnicodeDecodeError,
         json.JSONDecodeError,
+        http.client.HTTPException,
         urllib.error.URLError,
     ) as error:
         raise RuntimeError(f"GitHub API read failed: {error}") from error
@@ -256,7 +258,11 @@ def set_status(
             request, timeout=30
         ) as response:
             response.read()
-    except (OSError, urllib.error.URLError) as error:
+    except (
+        OSError,
+        http.client.HTTPException,
+        urllib.error.URLError,
+    ) as error:
         raise RuntimeError(f"GitHub status write failed: {error}") from error
 
 

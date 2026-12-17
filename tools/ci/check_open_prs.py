@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -62,6 +63,7 @@ def api_get(
         OSError,
         UnicodeDecodeError,
         json.JSONDecodeError,
+        http.client.HTTPException,
         urllib.error.URLError,
     ) as error:
         raise RuntimeError(f"GitHub API read failed: {error}") from error
@@ -465,55 +467,17 @@ def publish_if_current(
     target_url: str,
     description: str | None = None,
 ) -> list[str]:
-    problems = current_binding_problems(
-        token,
-        repository,
-        identity,
-        policy_sha,
-    )
-    if problems:
-        return problems
-    if state == "success":
-        current_heads = {
-            current.number
-            for current in (
-                pull_identity(value, repository)
-                for value in open_pulls(token, repository)
-            )
-            if current.head_sha == identity.head_sha
-        }
-        if current_heads != {identity.number}:
-            return [
-                "Commit SHA is no longer unique among open PRs"
-            ]
-        if (
-            preview_status(
-                token,
-                repository,
-                identity.number,
-                identity.base_sha,
-                identity.head_sha,
-                identity.head_repository,
-            )
-            != "success"
-        ):
-            return ["Preview is no longer successful"]
-    set_status(
-        token,
-        repository,
-        identity.head_sha,
-        state,
-        target_url,
-        description,
-    )
-    if state == "success":
-        post = current_binding_problems(
+    success_attempted = False
+    try:
+        problems = current_binding_problems(
             token,
             repository,
             identity,
             policy_sha,
         )
-        if not post:
+        if problems:
+            return problems
+        if state == "success":
             current_heads = {
                 current.number
                 for current in (
@@ -523,33 +487,92 @@ def publish_if_current(
                 if current.head_sha == identity.head_sha
             }
             if current_heads != {identity.number}:
-                post.append(
+                return [
                     "Commit SHA is no longer unique among open PRs"
+                ]
+            if (
+                preview_status(
+                    token,
+                    repository,
+                    identity.number,
+                    identity.base_sha,
+                    identity.head_sha,
+                    identity.head_repository,
                 )
-        if (
-            not post
-            and preview_status(
+                != "success"
+            ):
+                return ["Preview is no longer successful"]
+        success_attempted = state == "success"
+        set_status(
+            token,
+            repository,
+            identity.head_sha,
+            state,
+            target_url,
+            description,
+        )
+        if state == "success":
+            post = current_binding_problems(
                 token,
                 repository,
-                identity.number,
-                identity.base_sha,
-                identity.head_sha,
-                identity.head_repository,
+                identity,
+                policy_sha,
             )
-            != "success"
-        ):
-            post.append("Preview is no longer successful")
-        if post:
+            if not post:
+                current_heads = {
+                    current.number
+                    for current in (
+                        pull_identity(value, repository)
+                        for value in open_pulls(token, repository)
+                    )
+                    if current.head_sha == identity.head_sha
+                }
+                if current_heads != {identity.number}:
+                    post.append(
+                        "Commit SHA is no longer unique among open PRs"
+                    )
+            if (
+                not post
+                and preview_status(
+                    token,
+                    repository,
+                    identity.number,
+                    identity.base_sha,
+                    identity.head_sha,
+                    identity.head_repository,
+                )
+                != "success"
+            ):
+                post.append("Preview is no longer successful")
+            if post:
+                set_status(
+                    token,
+                    repository,
+                    identity.head_sha,
+                    "pending",
+                    target_url,
+                    "Terminal trusted binding changed",
+                )
+                return post
+        return []
+    except Exception as error:
+        if not success_attempted:
+            raise
+        try:
             set_status(
                 token,
                 repository,
                 identity.head_sha,
                 "pending",
                 target_url,
-                "Terminal trusted binding changed",
+                "Trusted success publication is unverified",
             )
-            return post
-    return []
+        except Exception as rollback_error:
+            raise RuntimeError(
+                "Trusted success is unverified and pending rollback "
+                f"failed: {rollback_error}"
+            ) from error
+        raise
 
 
 def main() -> int:
