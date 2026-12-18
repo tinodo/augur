@@ -25,6 +25,18 @@ def load_tool(name: str) -> ModuleType:
 
 
 class FlexProofTests(unittest.TestCase):
+    def test_deploy_build_matches_trusted_source_workspace(self) -> None:
+        deploy = (
+            ROOT / ".github/workflows/deploy.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn("working-directory: source", deploy)
+        self.assertIn("global-json-file: source/global.json", deploy)
+        self.assertIn("          path: source\n", deploy)
+        self.assertIn(
+            "source/artifacts/flex-proof/augur-flex-proof.zip",
+            deploy,
+        )
+
     def test_owner_automation_uses_current_azure_cli_syntax(self) -> None:
         texts = {
             relative: (ROOT / relative).read_text(encoding="utf-8")
