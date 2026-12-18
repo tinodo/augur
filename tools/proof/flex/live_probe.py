@@ -495,6 +495,21 @@ def query_rows(workspace_id: str, query: str) -> list[dict[str, Any]]:
         ) from error
 
 
+def parse_operation_ids(value: Any) -> list[str]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as error:
+            raise TypeError(
+                "OperationIds is not a JSON string array"
+            ) from error
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) for item in value
+    ):
+        raise TypeError("OperationIds is not a string array")
+    return value
+
+
 def wait_for_telemetry(
     workspace_id: str,
     invocation_id: str,
@@ -531,12 +546,9 @@ def wait_for_telemetry(
             try:
                 worker_count = int(rows[0]["WorkerCount"])
                 request_count = int(rows[0]["RequestCount"])
-                raw_operation_ids = rows[0]["OperationIds"]
-                if not isinstance(raw_operation_ids, list) or not all(
-                    isinstance(value, str) for value in raw_operation_ids
-                ):
-                    raise TypeError("OperationIds is not a string array")
-                operation_ids = raw_operation_ids
+                operation_ids = parse_operation_ids(
+                    rows[0]["OperationIds"]
+                )
             except (KeyError, TypeError, ValueError) as error:
                 raise ProbeError(
                     "telemetry correlation returned an unexpected row"

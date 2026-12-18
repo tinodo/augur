@@ -227,6 +227,9 @@ def validate_source() -> list[str]:
     if (
         "AddApplicationInsightsTelemetryWorkerService" not in program_text
         or "ConfigureFunctionsApplicationInsights" not in program_text
+        or "LoggerFilterOptions" not in program_text
+        or "ApplicationInsightsLoggerProvider" not in program_text
+        or "options.Rules.Remove(toRemove)" not in program_text
     ):
         problems.append("proof does not publish worker telemetry")
     combined = "\n".join(
@@ -252,6 +255,7 @@ def validate_source() -> list[str]:
         .get("applicationInsights", {})
         .get("samplingSettings", {})
     )
+    log_levels = host.get("logging", {}).get("logLevel", {})
     if host.get("version") != "2.0" or queues != {
         "batchSize": 1,
         "maxDequeueCount": 1,
@@ -261,6 +265,12 @@ def validate_source() -> list[str]:
         problems.append("proof host queue bounds differ")
     if sampling.get("isEnabled") is not False:
         problems.append("proof telemetry sampling is enabled")
+    if log_levels != {
+        "default": "Warning",
+        "Function": "Information",
+        "Host.Results": "Information",
+    }:
+        problems.append("proof host log levels differ")
     return problems
 
 
@@ -308,6 +318,7 @@ def validate_tooling() -> list[str]:
         or "ProbeAcceptedError" not in probe_text
         or "probeContainerDeleted" not in probe_text
         or "join kind=inner worker on OperationId" not in probe_text
+        or "parse_operation_ids" not in probe_text
         or '"operationIds": operation_ids' not in probe_text
         or '"probeStartedAt": probe_started_at.isoformat()' not in probe_text
         or "--assignee-object-id" not in probe_text

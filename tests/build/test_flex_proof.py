@@ -124,12 +124,18 @@ class FlexProofTests(unittest.TestCase):
     def test_live_probe_correlates_worker_and_request_operation(self) -> None:
         probe = load_tool("live_probe.py")
         rows = [
-            [],
+            [
+                {
+                    "WorkerCount": 0,
+                    "RequestCount": 0,
+                    "OperationIds": "[]",
+                }
+            ],
             [
                 {
                     "WorkerCount": 1,
                     "RequestCount": 1,
-                    "OperationIds": ["operation-123"],
+                    "OperationIds": '["operation-123"]',
                 }
             ],
         ]
@@ -151,6 +157,34 @@ class FlexProofTests(unittest.TestCase):
         self.assertIn(f"PackageSha256={'b' * 64}", correlation)
         self.assertIn("datetime(2026-01-02T00:00:00Z)", correlation)
         self.assertIn("join kind=inner worker on OperationId", correlation)
+
+    def test_live_probe_rejects_malformed_operation_ids(self) -> None:
+        probe = load_tool("live_probe.py")
+        with (
+            mock.patch.object(
+                probe,
+                "query_rows",
+                return_value=[
+                    {
+                        "WorkerCount": 1,
+                        "RequestCount": 1,
+                        "OperationIds": "not-json",
+                    }
+                ],
+            ),
+            mock.patch.object(probe.time, "sleep"),
+        ):
+            with self.assertRaisesRegex(
+                probe.ProbeError,
+                "unexpected row",
+            ):
+                probe.wait_for_telemetry(
+                    "workspace-id",
+                    "invocation-123",
+                    "a" * 40,
+                    "b" * 64,
+                    datetime(2026, 1, 2, tzinfo=timezone.utc),
+                )
 
     def test_live_probe_creates_and_deletes_pinned_private_aci(self) -> None:
         probe = load_tool("live_probe.py")
