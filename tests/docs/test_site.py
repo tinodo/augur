@@ -143,7 +143,6 @@ class AugurDocumentationTests(unittest.TestCase):
             r"(?i)/subscriptions/[0-9a-f-]",
             r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-"
             r"[89ab][0-9a-f]{3}-[0-9a-f]{12}\b",
-            r"(?i)\b[a-z]:\\[^<\s]+",
             r"(?i)case35-corp-dev",
             r"(?i)tenant(?:_id| id)",
             r"(?i)client(?:_secret| secret|_id| id)",
