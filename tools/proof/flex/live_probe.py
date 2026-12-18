@@ -63,6 +63,15 @@ def same_resource_id(actual: Any, expected: str) -> bool:
     )
 
 
+def arm_resource_property(resource: Any, name: str) -> Any:
+    if not isinstance(resource, dict):
+        return None
+    properties = resource.get("properties")
+    if isinstance(properties, dict) and name in properties:
+        return properties[name]
+    return resource.get(name)
+
+
 def alert_resources(inventory: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
         item
@@ -1011,7 +1020,7 @@ def verify_inventory(resource_group: str) -> dict[str, Any]:
             values["functionAppName"],
         ]
     )
-    if app.get("httpsOnly") is not True:
+    if arm_resource_property(app, "httpsOnly") is not True:
         raise ProbeError("live function app does not require HTTPS")
     network = verify_network(resource_group, values)
     flex_subnet_id = (
@@ -1022,7 +1031,7 @@ def verify_inventory(resource_group: str) -> dict[str, Any]:
         f"{values['privateEndpointSubnetName']}"
     )
     if not same_resource_id(
-        app.get("virtualNetworkSubnetId"),
+        arm_resource_property(app, "virtualNetworkSubnetId"),
         flex_subnet_id,
     ):
         raise ProbeError("live function app is not integrated with the proof subnet")

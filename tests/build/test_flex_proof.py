@@ -176,6 +176,29 @@ class FlexProofTests(unittest.TestCase):
                 rows,
             )
 
+    def test_live_probe_reads_nested_arm_resource_properties(self) -> None:
+        probe = load_tool("live_probe.py")
+        subnet_id = "/subscriptions/proof/subnets/flex"
+        nested = {
+            "httpsOnly": False,
+            "properties": {
+                "httpsOnly": True,
+                "virtualNetworkSubnetId": subnet_id,
+            },
+        }
+        self.assertIs(probe.arm_resource_property(nested, "httpsOnly"), True)
+        self.assertEqual(
+            probe.arm_resource_property(nested, "virtualNetworkSubnetId"),
+            subnet_id,
+        )
+        self.assertIs(
+            probe.arm_resource_property({"httpsOnly": True}, "httpsOnly"),
+            True,
+        )
+        self.assertIsNone(
+            probe.arm_resource_property({"properties": {}}, "httpsOnly")
+        )
+
     def test_live_probe_rejects_malformed_operation_ids(self) -> None:
         probe = load_tool("live_probe.py")
         with (
