@@ -331,6 +331,16 @@ class BuildBoundaryTests(unittest.TestCase):
             "and resource collisions",
             validate_deploy_workflow(unchecked_collision),
         )
+        case_sensitive_type = valid.replace(
+            'test "${actual_type,,}" = "${resource_type,,}"',
+            'test "$actual_type" = "$resource_type"',
+            1,
+        )
+        self.assertIn(
+            "deploy workflow does not preflight exact proof identity "
+            "and resource collisions",
+            validate_deploy_workflow(case_sensitive_type),
+        )
         shared_runtime = valid.replace(
             'test "$(jq -r \'.[0].clientId\' <<<"$RUNTIME_IDENTITY")" '
             '!= "$AZURE_CLIENT_ID"',

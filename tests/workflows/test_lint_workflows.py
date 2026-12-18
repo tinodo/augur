@@ -212,6 +212,16 @@ jobs:
             "and resource collisions",
             self.lint(unchecked_collision, "deploy.yml"),
         )
+        case_sensitive_type = deploy.replace(
+            'test "${actual_type,,}" = "${resource_type,,}"',
+            'test "$actual_type" = "$resource_type"',
+            1,
+        )
+        self.assertIn(
+            "deploy workflow does not preflight exact proof identity "
+            "and resource collisions",
+            self.lint(case_sensitive_type, "deploy.yml"),
+        )
 
 
 if __name__ == "__main__":
