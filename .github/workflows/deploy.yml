@@ -184,6 +184,7 @@ jobs:
       EXPECTED_PACKAGE: ${{ inputs.package_sha256 }}
       OPERATION: ${{ inputs.operation }}
       PROOF_RESOURCE_GROUP: rg-monitoring-autopilot-proof
+      EXPECTED_FIC_SUBJECT: repo:${{ github.repository_owner }}@${{ github.repository_owner_id }}/${{ github.event.repository.name }}@${{ github.repository_id }}:environment:deploy
     steps:
       - name: Check out trusted main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -240,8 +241,7 @@ jobs:
           test -n "$IDENTITY_PRINCIPAL_ID"
           test "$(az identity federated-credential list --identity-name "$IDENTITY_NAME" --resource-group "$PROOF_RESOURCE_GROUP" --query 'length(@)' -o tsv)" = "1"
           test "$(az identity federated-credential list --identity-name "$IDENTITY_NAME" --resource-group "$PROOF_RESOURCE_GROUP" --query '[0].name' -o tsv)" = "github-deploy"
-          EXPECTED_SUBJECT="repo:${GITHUB_REPOSITORY}:environment:deploy"
-          test "$(az identity federated-credential list --identity-name "$IDENTITY_NAME" --resource-group "$PROOF_RESOURCE_GROUP" --query '[0].subject' -o tsv)" = "$EXPECTED_SUBJECT"
+          test "$(az identity federated-credential list --identity-name "$IDENTITY_NAME" --resource-group "$PROOF_RESOURCE_GROUP" --query '[0].subject' -o tsv)" = "$EXPECTED_FIC_SUBJECT"
           EXPECTED_ISSUER="https:""//token.actions.githubusercontent.com"
           test "$(az identity federated-credential list --identity-name "$IDENTITY_NAME" --resource-group "$PROOF_RESOURCE_GROUP" --query '[0].issuer' -o tsv)" = "$EXPECTED_ISSUER"
           test "$(az identity federated-credential list --identity-name "$IDENTITY_NAME" --resource-group "$PROOF_RESOURCE_GROUP" --query 'length([0].audiences)' -o tsv)" = "1"

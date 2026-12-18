@@ -16,6 +16,17 @@ $Account = az account show --output json | ConvertFrom-Json
 if ($Account.id -ne $SubscriptionId) {
     throw "The selected subscription does not match the requested subscription."
 }
+$OidcConfiguration = gh api `
+    "repos/$Repository/actions/oidc/customization/sub" | ConvertFrom-Json
+if (
+    $OidcConfiguration.use_default -ne $true -or
+    $OidcConfiguration.use_immutable_subject -ne $true -or
+    [string]::IsNullOrWhiteSpace($OidcConfiguration.sub_claim_prefix)
+) {
+    throw "The Augur GitHub Actions OIDC subject is not immutable."
+}
+$ExpectedSubject = `
+    "$($OidcConfiguration.sub_claim_prefix):environment:deploy"
 
 $Group = az group show `
     --name $ResourceGroup `
@@ -77,7 +88,7 @@ if ($Identity) {
         $Credentials.Count -gt 1 -or
         $Credentials.Count -eq 1 -and (
             $Credentials[0].name -ne "github-deploy" -or
-            $Credentials[0].subject -ne "repo:${Repository}:environment:deploy" -or
+            $Credentials[0].subject -ne $ExpectedSubject -or
             $Credentials[0].issuer -ne "https://token.actions.githubusercontent.com" -or
             @($Credentials[0].audiences).Count -ne 1 -or
             $Credentials[0].audiences[0] -ne "api://AzureADTokenExchange"

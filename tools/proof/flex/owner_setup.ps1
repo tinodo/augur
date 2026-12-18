@@ -11,11 +11,20 @@ $IdentityName = "uami-tinodo-augur-flex-proof-010"
 $RuntimeIdentityName = "uami-tinodo-augur-flex-runtime-010"
 $Repository = "tinodo/augur"
 $Location = "eastus2"
-$Subject = "repo:${Repository}:environment:deploy"
 $Issuer = "https://token.actions.githubusercontent.com"
 $Audience = "api://AzureADTokenExchange"
 
 $GitHubOwner = gh api user | ConvertFrom-Json
+$OidcConfiguration = gh api `
+    "repos/$Repository/actions/oidc/customization/sub" | ConvertFrom-Json
+if (
+    $OidcConfiguration.use_default -ne $true -or
+    $OidcConfiguration.use_immutable_subject -ne $true -or
+    [string]::IsNullOrWhiteSpace($OidcConfiguration.sub_claim_prefix)
+) {
+    throw "The Augur GitHub Actions OIDC subject is not immutable."
+}
+$Subject = "$($OidcConfiguration.sub_claim_prefix):environment:deploy"
 $DeployEnvironment = gh api `
     "repos/$Repository/environments/deploy" | ConvertFrom-Json
 if (
