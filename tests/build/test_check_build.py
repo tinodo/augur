@@ -20,6 +20,7 @@ from tools.ci.check_build import (  # noqa: E402
     validate_contract_pin,
     validate_contract_pin_value,
     validate_deploy_workflow,
+    validate_docs_workflow,
     compile_bicep,
     validate_compiled_iac,
     validate_evaluated_project,
@@ -57,14 +58,44 @@ class BuildBoundaryTests(unittest.TestCase):
             "tools/hygiene/check.py",
             "tools/github/verify.py",
             "docs/security/overview.md",
+            "docs/site/index.html",
+            "README.md",
             "tests/hygiene/test_check.py",
             "tests/workflows/test_lint.py",
+            "tests/docs/test_site.py",
             "tests/github/test_verify.py",
         )
         self.assertTrue(
             all(change_path_allowed(path) for path in allowed)
         )
         self.assertFalse(change_path_allowed("config/private.json"))
+
+    def test_documentation_workflow_is_pinned_to_public_site_boundary(
+        self,
+    ) -> None:
+        docs = (
+            ROOT / ".github/workflows/docs.yml"
+        ).read_text(encoding="utf-8")
+        self.assertEqual(validate_docs_workflow(docs), [])
+        automatic_pull_request = docs.replace(
+            "  workflow_dispatch:",
+            "  pull_request:\n  workflow_dispatch:",
+        )
+        self.assertIn(
+            "documentation workflow triggers are not exactly push and "
+            "workflow_dispatch",
+            validate_docs_workflow(automatic_pull_request),
+        )
+        redirected = docs.replace("path: docs/site", "path: docs/private")
+        self.assertIn(
+            "documentation workflow does not upload exactly docs/site",
+            validate_docs_workflow(redirected),
+        )
+        leaked = docs + "\n  token: ${{ secrets.SWA_TOKEN }}\n"
+        self.assertIn(
+            "documentation workflow references a secret",
+            validate_docs_workflow(leaked),
+        )
 
     def test_repository_hygiene_hook_fails_closed(
         self,
@@ -139,7 +170,12 @@ class BuildBoundaryTests(unittest.TestCase):
         )
         self.assertEqual(
             validate_workflow_names(
-                {"preview.yml", "validate.yml", "deploy.yml"}
+                {
+                    "preview.yml",
+                    "validate.yml",
+                    "deploy.yml",
+                    "docs.yml",
+                }
             ),
             [],
         )
