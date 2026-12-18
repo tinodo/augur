@@ -291,12 +291,17 @@ def validate_tooling() -> list[str]:
         or "rejected_status not in {401, 403}" not in probe_text
         or "workerTraceCount" not in probe_text
         or "requestCount" not in probe_text
-        or '"container",\n                "create"' not in probe_text
+        or '"container",\n                    "create"' not in probe_text
         or PROBE_IMAGE.rsplit(":", 1)[1] not in probe_text
-        or '"--assign-identity"' not in probe_text
+        or '"--file"' not in probe_text
+        or '"apiVersion": PROBE_API_VERSION' not in probe_text
+        or '"type": "Microsoft.ContainerInstance/containerGroups"' not in probe_text
+        or '"userAssignedIdentities"' not in probe_text
         or '"--client-id"' not in probe_text
-        or '"--subnet"' not in probe_text
-        or '"--ip-address"' not in probe_text
+        or '"subnetIds": [{"id": subnet_id}]' not in probe_text
+        or '"--assign-identity"' in probe_text
+        or '"--command-line"' in probe_text
+        or '"--tags"' in probe_text
         or "NETWORK_SECURITY_GROUP_NAME" not in probe_text
         or "networkSecurityGroup" not in probe_text
         or "delete_probe_resource" not in probe_text

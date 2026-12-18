@@ -11,6 +11,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -31,6 +32,7 @@ PROBE_IMAGE = (
     "mcr.microsoft.com/azure-cli@sha256:"
     "fc2ba105c07d67414ed306c4c13acddddcd3af2b73d1fd7af42fe48681e6278e"
 )
+PROBE_API_VERSION = "2023-05-01"
 PROBE_CONTAINER_GROUP_NAME = "aci-tinodo-augur-flex-probe-010"
 BLOB_PRIVATE_ENDPOINT_NAME = "pep-tinodo-augur-flex-blob-010"
 QUEUE_PRIVATE_ENDPOINT_NAME = "pep-tinodo-augur-flex-queue-010"
@@ -225,7 +227,7 @@ def probe_command(
     identity_client_id: str,
     storage_account: str,
     invocation_id: str,
-) -> str:
+) -> list[str]:
     inner = " && ".join(
         (
             shlex.join(
@@ -261,7 +263,57 @@ def probe_command(
             ),
         )
     )
-    return f"/bin/sh -c {shlex.quote(inner)}"
+    return ["/bin/sh", "-c", inner]
+
+
+def probe_document(
+    *,
+    values: dict[str, str],
+    identity: dict[str, Any],
+    subnet_id: str,
+    invocation_id: str,
+) -> dict[str, Any]:
+    return {
+        "apiVersion": PROBE_API_VERSION,
+        "type": "Microsoft.ContainerInstance/containerGroups",
+        "name": PROBE_CONTAINER_GROUP_NAME,
+        "location": values["location"],
+        "tags": {
+            "product": PRODUCT,
+            "purpose": "flex-proof",
+            "role": "probe",
+        },
+        "identity": {
+            "type": "UserAssigned",
+            "userAssignedIdentities": {
+                identity["id"]: {},
+            },
+        },
+        "properties": {
+            "containers": [
+                {
+                    "name": PROBE_CONTAINER_GROUP_NAME,
+                    "properties": {
+                        "image": PROBE_IMAGE,
+                        "command": probe_command(
+                            identity_client_id=identity["clientId"],
+                            storage_account=values["storageAccountName"],
+                            invocation_id=invocation_id,
+                        ),
+                        "resources": {
+                            "requests": {
+                                "cpu": 1.0,
+                                "memoryInGB": 1.5,
+                            },
+                        },
+                    },
+                }
+            ],
+            "osType": "Linux",
+            "restartPolicy": "Never",
+            "subnetIds": [{"id": subnet_id}],
+        },
+    }
 
 
 def run_probe_once(
@@ -286,49 +338,32 @@ def run_probe_once(
         f"{virtual_network['id']}/subnets/{values['probeSubnetName']}"
     )
     delete_probe_resource(resource_group)
-    command = probe_command(
-        identity_client_id=identity["clientId"],
-        storage_account=values["storageAccountName"],
+    document = probe_document(
+        values=values,
+        identity=identity,
+        subnet_id=subnet_id,
         invocation_id=invocation_id,
     )
     created = False
     message_accepted = False
     try:
-        az(
-            [
-                "container",
-                "create",
-                "--resource-group",
-                resource_group,
-                "--name",
-                PROBE_CONTAINER_GROUP_NAME,
-                "--location",
-                values["location"],
-                "--image",
-                PROBE_IMAGE,
-                "--os-type",
-                "Linux",
-                "--cpu",
-                "1",
-                "--memory",
-                "1.5",
-                "--restart-policy",
-                "Never",
-                "--subnet",
-                subnet_id,
-                "--ip-address",
-                "Private",
-                "--assign-identity",
-                identity["id"],
-                "--command-line",
-                command,
-                "--tags",
-                f"product={PRODUCT}",
-                "purpose=flex-proof",
-                "role=probe",
-            ],
-            timeout=600,
-        )
+        with tempfile.TemporaryDirectory(prefix="flex-probe-") as directory:
+            configuration = Path(directory) / "container-group.json"
+            configuration.write_text(
+                json.dumps(document, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            az(
+                [
+                    "container",
+                    "create",
+                    "--resource-group",
+                    resource_group,
+                    "--file",
+                    str(configuration),
+                ],
+                timeout=600,
+            )
         created = True
         for attempt in range(PROBE_STATE_ATTEMPTS):
             group = az(

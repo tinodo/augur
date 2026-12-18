@@ -203,15 +203,49 @@ class FlexProofTests(unittest.TestCase):
             for call in az.call_args_list
             if call.args[0][:2] == ["container", "create"]
         )
-        self.assertIn(probe.PROBE_IMAGE, create)
-        self.assertIn(
-            "/virtual/networks/proof-vnet/subnets/probe-subnet",
-            create,
+        self.assertEqual(
+            create[:4],
+            ["container", "create", "--resource-group", "rg-proof"],
         )
-        self.assertIn("Private", create)
-        self.assertIn("/runtime/id", create)
-        self.assertIn("product=augur", create)
-        command = create[create.index("--command-line") + 1]
+        self.assertIn("--file", create)
+        self.assertNotIn("--tags", create)
+        self.assertNotIn("--command-line", create)
+        document = probe.probe_document(
+            values=values,
+            identity=identity,
+            subnet_id=(
+                "/virtual/networks/proof-vnet/subnets/probe-subnet"
+            ),
+            invocation_id="invocation-123",
+        )
+        self.assertEqual(document["apiVersion"], probe.PROBE_API_VERSION)
+        self.assertEqual(
+            document["tags"],
+            {
+                "product": "augur",
+                "purpose": "flex-proof",
+                "role": "probe",
+            },
+        )
+        self.assertEqual(
+            document["identity"]["userAssignedIdentities"],
+            {"/runtime/id": {}},
+        )
+        properties = document["properties"]
+        self.assertEqual(
+            properties["subnetIds"],
+            [
+                {
+                    "id": (
+                        "/virtual/networks/proof-vnet/subnets/probe-subnet"
+                    )
+                }
+            ],
+        )
+        self.assertNotIn("ipAddress", properties)
+        container = properties["containers"][0]["properties"]
+        self.assertEqual(container["image"], probe.PROBE_IMAGE)
+        command = container["command"][-1]
         self.assertIn("az login --identity --client-id runtime-client", command)
         self.assertIn("augur|invocation-123", command)
         self.assertEqual(delete_probe.call_count, 2)
