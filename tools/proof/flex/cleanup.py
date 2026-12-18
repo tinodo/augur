@@ -193,10 +193,6 @@ def proof_role_assignments(
             "--assignee-object-id",
             principal_id,
             "--all",
-            "--include-inherited",
-            "false",
-            "--fill-principal-name",
-            "false",
         ]
     )
     if not isinstance(assignments, list):

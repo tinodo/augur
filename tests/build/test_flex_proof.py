@@ -42,6 +42,7 @@ class FlexProofTests(unittest.TestCase):
             relative: (ROOT / relative).read_text(encoding="utf-8")
             for relative in (
                 ".github/workflows/deploy.yml",
+                "tools/proof/flex/cleanup.py",
                 "tools/proof/flex/live_probe.py",
                 "tools/proof/flex/owner_setup.ps1",
                 "tools/proof/flex/owner_teardown.ps1",
