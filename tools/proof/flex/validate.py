@@ -474,6 +474,9 @@ def validate_inventory_and_iac() -> list[str]:
         "'pep-tinodo-augur-flex-queue-010'",
         "virtualNetwork 'Microsoft.Network/virtualNetworks@2024-05-01' existing",
         "AzureWebJobsStorage__credential: 'managedidentity'",
+        "storage.outputs.primaryBlobEndpoint",
+        "environment().suffixes.storage",
+        "applicationInsights.outputs.connectionString",
         f"var queueName = '{QUEUE_NAME}'",
         "name: queueName",
         "resource appServicePlan 'Microsoft.Web/serverfarms@2025-03-01'",
@@ -495,6 +498,8 @@ def validate_inventory_and_iac() -> list[str]:
         "Microsoft.AlertsManagement/",
         "WEBSITE_CONTENTSHARE",
         "WEBSITE_CONTENTAZUREFILECONNECTIONSTRING",
+        "storageAccount.properties.",
+        "applicationInsightsComponent.properties.",
     ):
         if forbidden in text:
             problems.append(f"Flex proof contains forbidden input {forbidden}")
