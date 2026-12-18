@@ -158,6 +158,23 @@ class FlexProofTests(unittest.TestCase):
         self.assertIn("datetime(2026-01-02T00:00:00Z)", correlation)
         self.assertIn("join kind=inner worker on OperationId", correlation)
 
+    def test_live_probe_accepts_simplified_azure_cli_query_rows(
+        self,
+    ) -> None:
+        probe = load_tool("live_probe.py")
+        rows = [
+            {
+                "WorkerCount": "0",
+                "RequestCount": "0",
+                "OperationIds": "[]",
+            }
+        ]
+        with mock.patch.object(probe, "az", return_value=rows):
+            self.assertIs(
+                probe.query_rows("workspace-id", "query"),
+                rows,
+            )
+
     def test_live_probe_rejects_malformed_operation_ids(self) -> None:
         probe = load_tool("live_probe.py")
         with (

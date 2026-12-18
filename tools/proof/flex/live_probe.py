@@ -546,6 +546,12 @@ def query_rows(workspace_id: str, query: str) -> list[dict[str, Any]]:
             query,
         ]
     )
+    if isinstance(document, list):
+        if all(isinstance(row, dict) for row in document):
+            return document
+        raise ProbeError(
+            f"telemetry query returned an unexpected row list: {document}"
+        )
     try:
         table = document["tables"][0]
         columns = [column["name"] for column in table["columns"]]
@@ -553,7 +559,7 @@ def query_rows(workspace_id: str, query: str) -> list[dict[str, Any]]:
             dict(zip(columns, row, strict=True))
             for row in table["rows"]
         ]
-    except (KeyError, TypeError, ValueError) as error:
+    except (IndexError, KeyError, TypeError, ValueError) as error:
         raise ProbeError(
             f"telemetry query returned an unexpected shape: {document}"
         ) from error
