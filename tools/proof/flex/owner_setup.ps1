@@ -69,9 +69,12 @@ if ($Account.id -ne $SubscriptionId) {
     throw "The selected subscription does not match the requested subscription."
 }
 
-$Group = az group show `
-    --name $ResourceGroup `
-    --output json 2>$null | ConvertFrom-Json
+$Group = $null
+if ((az group exists --name $ResourceGroup) -eq "true") {
+    $Group = az group show `
+        --name $ResourceGroup `
+        --output json | ConvertFrom-Json
+}
 if (-not $Group) {
     $Group = az group create `
         --name $ResourceGroup `
@@ -88,10 +91,10 @@ elseif (
     throw "The existing proof resource group is not owned by this proof."
 }
 
-$Identity = az identity show `
-    --name $IdentityName `
+$Identity = az identity list `
     --resource-group $ResourceGroup `
-    --output json 2>$null | ConvertFrom-Json
+    --query "[?name=='$IdentityName'] | [0]" `
+    --output json | ConvertFrom-Json
 if (-not $Identity) {
     $Identity = az identity create `
         --name $IdentityName `
@@ -109,10 +112,10 @@ elseif (
     throw "The existing deployment identity is not owned by this proof."
 }
 
-$RuntimeIdentity = az identity show `
-    --name $RuntimeIdentityName `
+$RuntimeIdentity = az identity list `
     --resource-group $ResourceGroup `
-    --output json 2>$null | ConvertFrom-Json
+    --query "[?name=='$RuntimeIdentityName'] | [0]" `
+    --output json | ConvertFrom-Json
 if (-not $RuntimeIdentity) {
     $RuntimeIdentity = az identity create `
         --name $RuntimeIdentityName `
@@ -130,21 +133,20 @@ elseif (
     throw "The existing runtime identity is not owned by this proof."
 }
 $RuntimeCredentials = @(az identity federated-credential list `
-    --name $RuntimeIdentityName `
+    --identity-name $RuntimeIdentityName `
     --resource-group $ResourceGroup `
     --output json | ConvertFrom-Json)
 $RuntimeAssignments = @(az role assignment list `
     --assignee-object-id $RuntimeIdentity.principalId `
     --all `
-    --include-inherited true `
-    --fill-principal-name false `
+    --include-inherited `
     --output json | ConvertFrom-Json)
 if ($RuntimeCredentials.Count -ne 0 -or $RuntimeAssignments.Count -ne 0) {
     throw "The runtime identity already has a federation or role assignment."
 }
 
 $Credentials = @(az identity federated-credential list `
-    --name $IdentityName `
+    --identity-name $IdentityName `
     --resource-group $ResourceGroup `
     --output json | ConvertFrom-Json)
 if ($Credentials.Count -eq 0) {
@@ -176,8 +178,7 @@ $GroupId = az group show `
 $ExistingAssignments = @(az role assignment list `
     --assignee-object-id $Identity.principalId `
     --all `
-    --include-inherited true `
-    --fill-principal-name false `
+    --include-inherited `
     --output json | ConvertFrom-Json)
 $UnexpectedAssignments = @(
     $ExistingAssignments | Where-Object {
@@ -200,8 +201,6 @@ foreach ($Role in @(
     $Matching = @(az role assignment list `
         --assignee-object-id $Identity.principalId `
         --scope $GroupId `
-        --include-inherited false `
-        --fill-principal-name false `
         --output json | ConvertFrom-Json)
     $Matching = @(
         $Matching | Where-Object { $_.roleDefinitionName -eq $Role }
@@ -225,8 +224,7 @@ foreach ($Role in @(
 $Assignments = @(az role assignment list `
     --assignee-object-id $Identity.principalId `
     --all `
-    --include-inherited true `
-    --fill-principal-name false `
+    --include-inherited `
     --output json | ConvertFrom-Json)
 if (
     $Assignments.Count -ne 3 -or
@@ -263,7 +261,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $VerifiedCredentials = @(az identity federated-credential list `
-    --name $IdentityName `
+    --identity-name $IdentityName `
     --resource-group $ResourceGroup `
     --output json | ConvertFrom-Json)
 if (

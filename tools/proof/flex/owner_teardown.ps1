@@ -40,11 +40,10 @@ if ($Inventory.name | Where-Object { $_ -in $OwnedProofNames }) {
     throw "The Augur teardown preflight found owned proof resources; run exact cleanup first."
 }
 
-$Identity = az identity show `
-    --name $IdentityName `
+$Identity = az identity list `
     --resource-group $ResourceGroup `
-    --query "{id:id,principalId:principalId,tags:tags}" `
-    --output json 2>$null | ConvertFrom-Json
+    --query "[?name=='$IdentityName'] | [0]" `
+    --output json | ConvertFrom-Json
 if ($Identity -and (
     $Identity.tags.product -ne "augur" -or
     $Identity.tags.purpose -ne "flex-proof" -or
@@ -52,11 +51,10 @@ if ($Identity -and (
 )) {
     throw "The Augur identity is not owned by the exact proof."
 }
-$RuntimeIdentity = az identity show `
-    --name $RuntimeIdentityName `
+$RuntimeIdentity = az identity list `
     --resource-group $ResourceGroup `
-    --query "{id:id,principalId:principalId,tags:tags}" `
-    --output json 2>$null | ConvertFrom-Json
+    --query "[?name=='$RuntimeIdentityName'] | [0]" `
+    --output json | ConvertFrom-Json
 if ($RuntimeIdentity -and (
     $RuntimeIdentity.tags.product -ne "augur" -or
     $RuntimeIdentity.tags.purpose -ne "flex-proof" -or
@@ -72,7 +70,7 @@ $Credentials = @()
 $Assignments = @()
 if ($Identity) {
     $Credentials = @(az identity federated-credential list `
-        --name $IdentityName `
+        --identity-name $IdentityName `
         --resource-group $ResourceGroup `
         --output json | ConvertFrom-Json)
     if (
@@ -90,8 +88,7 @@ if ($Identity) {
     $Assignments = @(az role assignment list `
         --assignee-object-id $Identity.principalId `
         --all `
-        --include-inherited true `
-        --fill-principal-name false `
+        --include-inherited `
         --output json | ConvertFrom-Json)
     $UnexpectedAssignments = @(
         $Assignments | Where-Object {
@@ -117,14 +114,13 @@ if ($Identity) {
 }
 if ($RuntimeIdentity) {
     $RuntimeCredentials = @(az identity federated-credential list `
-        --name $RuntimeIdentityName `
+        --identity-name $RuntimeIdentityName `
         --resource-group $ResourceGroup `
         --output json | ConvertFrom-Json)
     $RuntimeAssignments = @(az role assignment list `
         --assignee-object-id $RuntimeIdentity.principalId `
         --all `
-        --include-inherited true `
-        --fill-principal-name false `
+        --include-inherited `
         --output json | ConvertFrom-Json)
     if ($RuntimeCredentials.Count -ne 0 -or $RuntimeAssignments.Count -ne 0) {
         throw "The Augur runtime identity still has a federation or role assignment."
@@ -155,8 +151,6 @@ if ($Identity) {
     $PendingAssignments = @(az role assignment list `
         --assignee-object-id $Identity.principalId `
         --all `
-        --include-inherited false `
-        --fill-principal-name false `
         --output json | ConvertFrom-Json)
     if ($PendingAssignments.Count -ne 0) {
         throw "Augur role deletion did not converge; identity deletion is paused."
@@ -197,25 +191,23 @@ if ($Identity) {
     $RemainingAssignments = @(az role assignment list `
         --assignee-object-id $Identity.principalId `
         --all `
-        --include-inherited false `
-        --fill-principal-name false `
         --output json | ConvertFrom-Json)
     if ($RemainingAssignments.Count -ne 0) {
         throw "Augur role assignments remain after teardown."
     }
 }
-az identity show `
-    --name $IdentityName `
+$RemainingIdentity = @(az identity list `
     --resource-group $ResourceGroup `
-    --output none 2>$null
-if ($LASTEXITCODE -eq 0) {
+    --query "[?name=='$IdentityName']" `
+    --output json | ConvertFrom-Json)
+if ($RemainingIdentity.Count -ne 0) {
     throw "The Augur identity remains after teardown."
 }
-$RuntimeRemaining = az identity show `
-    --name $RuntimeIdentityName `
+$RuntimeRemaining = @(az identity list `
     --resource-group $ResourceGroup `
-    --output none 2>$null
-if ($LASTEXITCODE -eq 0) {
+    --query "[?name=='$RuntimeIdentityName']" `
+    --output json | ConvertFrom-Json)
+if ($RuntimeRemaining.Count -ne 0) {
     throw "The Augur runtime identity remains after teardown."
 }
 $RemainingSecrets = gh api `

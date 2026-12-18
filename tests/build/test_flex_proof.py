@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 import subprocess
 import sys
 import unittest
@@ -24,6 +25,34 @@ def load_tool(name: str) -> ModuleType:
 
 
 class FlexProofTests(unittest.TestCase):
+    def test_owner_automation_uses_current_azure_cli_syntax(self) -> None:
+        texts = {
+            relative: (ROOT / relative).read_text(encoding="utf-8")
+            for relative in (
+                ".github/workflows/deploy.yml",
+                "tools/proof/flex/owner_setup.ps1",
+                "tools/proof/flex/owner_teardown.ps1",
+            )
+        }
+        obsolete_list_name = re.compile(
+            r"az identity federated-credential list\s+`?\s*--name\b"
+        )
+        for relative, text in texts.items():
+            self.assertIsNone(
+                obsolete_list_name.search(text),
+                relative,
+            )
+            self.assertNotIn("--include-inherited true", text, relative)
+            self.assertNotIn("--include-inherited false", text, relative)
+            self.assertNotIn("--fill-principal-name false", text, relative)
+        setup = texts["tools/proof/flex/owner_setup.ps1"]
+        self.assertIn("az group exists", setup)
+        self.assertIn("az identity list", setup)
+        self.assertIn(
+            "--identity-name $IdentityName",
+            texts["tools/proof/flex/owner_setup.ps1"],
+        )
+
     def test_flex_proof_package_is_deterministic(self) -> None:
         completed = subprocess.run(
             [
