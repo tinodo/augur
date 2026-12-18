@@ -186,6 +186,99 @@ class FlexProofTests(unittest.TestCase):
                     datetime(2026, 1, 2, tzinfo=timezone.utc),
                 )
 
+    def test_live_probe_refreshes_github_oidc_login(self) -> None:
+        probe = load_tool("live_probe.py")
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = (
+            b'{"value":"fresh-federated-token"}'
+        )
+        environment = {
+            "ACTIONS_ID_TOKEN_REQUEST_URL": (
+                "https://token.actions.example.test?id=proof"
+            ),
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "github-request-token",
+            "AZURE_CLIENT_ID": "azure-client",
+            "AZURE_TENANT_ID": "azure-tenant",
+            "AZURE_SUBSCRIPTION_ID": "azure-subscription",
+        }
+        with (
+            mock.patch.dict(probe.os.environ, environment, clear=True),
+            mock.patch.object(
+                probe.urllib.request,
+                "urlopen",
+                return_value=response,
+            ) as urlopen,
+            mock.patch.object(probe, "az") as az,
+        ):
+            self.assertTrue(probe.refresh_github_oidc_login())
+        request = urlopen.call_args.args[0]
+        self.assertEqual(
+            request.full_url,
+            (
+                "https://token.actions.example.test?id=proof&"
+                "audience=api%3A%2F%2FAzureADTokenExchange"
+            ),
+        )
+        self.assertEqual(
+            request.get_header("Authorization"),
+            "bearer github-request-token",
+        )
+        self.assertEqual(
+            az.call_args_list[0].args[0],
+            [
+                "login",
+                "--service-principal",
+                "--username",
+                "azure-client",
+                "--tenant",
+                "azure-tenant",
+                "--federated-token",
+                "fresh-federated-token",
+            ],
+        )
+        self.assertEqual(
+            az.call_args_list[1].args[0],
+            [
+                "account",
+                "set",
+                "--subscription",
+                "azure-subscription",
+            ],
+        )
+
+    def test_live_probe_refreshes_before_long_poll_token_expiry(
+        self,
+    ) -> None:
+        probe = load_tool("live_probe.py")
+        empty = {
+            "WorkerCount": 0,
+            "RequestCount": 0,
+            "OperationIds": "[]",
+        }
+        rows = [[empty]] * probe.OIDC_REFRESH_ATTEMPT_INTERVAL + [
+            [
+                {
+                    "WorkerCount": 1,
+                    "RequestCount": 1,
+                    "OperationIds": '["operation-123"]',
+                }
+            ]
+        ]
+        with (
+            mock.patch.object(probe, "query_rows", side_effect=rows),
+            mock.patch.object(probe, "refresh_github_oidc_login") as refresh,
+            mock.patch.object(probe.time, "sleep"),
+        ):
+            probe.wait_for_telemetry(
+                "workspace-id",
+                "invocation-123",
+                "a" * 40,
+                "b" * 64,
+                datetime(2026, 1, 2, tzinfo=timezone.utc),
+                refresh_oidc=True,
+            )
+        refresh.assert_called_once_with()
+
     def test_live_probe_creates_and_deletes_pinned_private_aci(self) -> None:
         probe = load_tool("live_probe.py")
         identity = {

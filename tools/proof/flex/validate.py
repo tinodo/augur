@@ -317,6 +317,9 @@ def validate_tooling() -> list[str]:
         or "delete_probe_resource" not in probe_text
         or "ProbeAcceptedError" not in probe_text
         or "probeContainerDeleted" not in probe_text
+        or "refresh_github_oidc_login" not in probe_text
+        or "ACTIONS_ID_TOKEN_REQUEST_URL" not in probe_text
+        or "OIDC_REFRESH_ATTEMPT_INTERVAL" not in probe_text
         or "join kind=inner worker on OperationId" not in probe_text
         or "parse_operation_ids" not in probe_text
         or '"operationIds": operation_ids' not in probe_text

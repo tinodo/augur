@@ -28,6 +28,8 @@ RBAC_RETRY_ATTEMPTS = 3
 RETRY_SECONDS = 30
 PROBE_STATE_ATTEMPTS = 61
 PROBE_STATE_SECONDS = 10
+OIDC_REFRESH_ATTEMPT_INTERVAL = 24
+OIDC_AUDIENCE_QUERY = "audience=api%3A%2F%2FAzureADTokenExchange"
 PROBE_IMAGE = (
     "mcr.microsoft.com/azure-cli@sha256:"
     "fc2ba105c07d67414ed306c4c13acddddcd3af2b73d1fd7af42fe48681e6278e"
@@ -114,6 +116,68 @@ def az_text(arguments: list[str], *, timeout: int = 120) -> str:
             f"{completed.stderr.strip() or completed.stdout.strip()}"
         )
     return completed.stdout.strip()
+
+
+def refresh_github_oidc_login() -> bool:
+    names = (
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+        "AZURE_CLIENT_ID",
+        "AZURE_TENANT_ID",
+        "AZURE_SUBSCRIPTION_ID",
+    )
+    values = {name: os.environ.get(name) for name in names}
+    if all(value is None for value in values.values()):
+        return False
+    if not all(isinstance(value, str) and value for value in values.values()):
+        raise ProbeError("GitHub OIDC refresh configuration is incomplete")
+    request_url = values["ACTIONS_ID_TOKEN_REQUEST_URL"]
+    separator = "&" if "?" in request_url else "?"
+    token_request = urllib.request.Request(
+        f"{request_url}{separator}{OIDC_AUDIENCE_QUERY}",
+        headers={
+            "Accept": "application/json",
+            "Authorization": (
+                f"bearer {values['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}"
+            ),
+        },
+    )
+    try:
+        with urllib.request.urlopen(token_request, timeout=30) as response:
+            document = json.load(response)
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        urllib.error.URLError,
+    ) as error:
+        raise ProbeError(f"GitHub OIDC token refresh failed: {error}") from error
+    federated_token = (
+        document.get("value") if isinstance(document, dict) else None
+    )
+    if not isinstance(federated_token, str) or not federated_token:
+        raise ProbeError("GitHub OIDC token refresh returned no value")
+    az(
+        [
+            "login",
+            "--service-principal",
+            "--username",
+            values["AZURE_CLIENT_ID"],
+            "--tenant",
+            values["AZURE_TENANT_ID"],
+            "--federated-token",
+            federated_token,
+        ]
+    )
+    az(
+        [
+            "account",
+            "set",
+            "--subscription",
+            values["AZURE_SUBSCRIPTION_ID"],
+        ]
+    )
+    return True
 
 
 def exact_resource(
@@ -516,6 +580,8 @@ def wait_for_telemetry(
     commit: str,
     package_sha256: str,
     probe_started_at: datetime,
+    *,
+    refresh_oidc: bool = False,
 ) -> tuple[int, int, list[str]]:
     timestamp = probe_started_at.strftime("%Y-%m-%dT%H:%M:%SZ")
     correlation_query = (
@@ -541,6 +607,12 @@ def wait_for_telemetry(
     request_count = 0
     operation_ids: list[str] = []
     for attempt in range(31):
+        if (
+            refresh_oidc
+            and attempt > 0
+            and attempt % OIDC_REFRESH_ATTEMPT_INTERVAL == 0
+        ):
+            refresh_github_oidc_login()
         rows = query_rows(workspace_id, correlation_query)
         if rows:
             try:
@@ -1001,6 +1073,7 @@ def verify(
     if not MESSAGE_PATTERN.fullmatch(invocation_id):
         raise ProbeError("invocation ID must be a bounded ASCII token")
     probe_started_at = datetime.now(timezone.utc).replace(microsecond=0)
+    refresh_github_oidc_login()
     identity = runtime_identity(resource_group, values)
     storage = az(
         [
@@ -1026,6 +1099,7 @@ def verify(
         identity=identity,
         invocation_id=invocation_id,
     )
+    oidc_refreshed = refresh_github_oidc_login()
     workspace = az(
         [
             "monitor",
@@ -1044,6 +1118,7 @@ def verify(
         commit,
         package_sha256,
         probe_started_at,
+        refresh_oidc=oidc_refreshed,
     )
     inventory = verify_inventory(resource_group)
     return {
