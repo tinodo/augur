@@ -22,6 +22,24 @@
     },
     "logAnalyticsName": {
       "value": "log-tinodo-monitoring-proof-010"
+    },
+    "virtualNetworkName": {
+      "value": "vnet-tinodo-monitoring-flex-proof-010"
+    },
+    "flexSubnetName": {
+      "value": "snet-flex-app"
+    },
+    "privateEndpointSubnetName": {
+      "value": "snet-private-endpoints"
+    },
+    "probeSubnetName": {
+      "value": "snet-private-probe"
+    },
+    "blobPrivateDnsZoneName": {
+      "value": "privatelink.blob.core.windows.net"
+    },
+    "queuePrivateDnsZoneName": {
+      "value": "privatelink.queue.core.windows.net"
     }
   }
 }

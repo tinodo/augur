@@ -25,6 +25,10 @@ TEST_PROJECT = (
 )
 IAC = ROOT / "iac/proof/flex"
 QUEUE_NAME = "flex-proof-invocations"
+PROBE_IMAGE = (
+    "mcr.microsoft.com/azure-cli@sha256:"
+    "fc2ba105c07d67414ed306c4c13acddddcd3af2b73d1fd7af42fe48681e6278e"
+)
 PROOF_PACKAGES = {
     "Microsoft.ApplicationInsights.WorkerService": "2.23.0",
     "Microsoft.Azure.Functions.Worker": "2.52.0",
@@ -52,14 +56,28 @@ EXPECTED_PARAMETERS = {
     "appServicePlanName": "asp-tinodo-augur-proof-010",
     "applicationInsightsName": "appi-tinodo-augur-proof-010",
     "logAnalyticsName": "log-tinodo-monitoring-proof-010",
+    "virtualNetworkName": "vnet-tinodo-monitoring-flex-proof-010",
+    "flexSubnetName": "snet-flex-app",
+    "privateEndpointSubnetName": "snet-private-endpoints",
+    "probeSubnetName": "snet-private-probe",
+    "blobPrivateDnsZoneName": "privatelink.blob.core.windows.net",
+    "queuePrivateDnsZoneName": "privatelink.queue.core.windows.net",
 }
 EXPECTED_INVENTORY = {
-    "schemaVersion": 1,
+    "schemaVersion": 2,
     "scope": "resourceGroup",
     "product": "augur",
     "functionName": "tinodo-augur-flex-proof-010",
     "queueName": QUEUE_NAME,
     "identityMode": "existingUserAssigned",
+    "networkMode": "sharedPrivateNetwork",
+    "sharedNetworkOwner": "herald",
+    "privateEndpointServices": ["blob", "queue"],
+    "probe": {
+        "image": PROBE_IMAGE,
+        "mode": "oneShotAci",
+        "outbound": "natGateway",
+    },
     "modules": {module: 1 for module in EXPECTED_MODULES},
     "rawResourceTypes": {
         "Microsoft.Authorization/roleAssignments": 3,
@@ -273,6 +291,15 @@ def validate_tooling() -> list[str]:
         or "rejected_status not in {401, 403}" not in probe_text
         or "workerTraceCount" not in probe_text
         or "requestCount" not in probe_text
+        or '"container",\n                "create"' not in probe_text
+        or PROBE_IMAGE.rsplit(":", 1)[1] not in probe_text
+        or '"--assign-identity"' not in probe_text
+        or '"--client-id"' not in probe_text
+        or '"--subnet"' not in probe_text
+        or '"--ip-address"' not in probe_text
+        or "delete_probe_resource" not in probe_text
+        or "ProbeAcceptedError" not in probe_text
+        or "probeContainerDeleted" not in probe_text
         or "join kind=inner worker on OperationId" not in probe_text
         or '"operationIds": operation_ids' not in probe_text
         or '"probeStartedAt": probe_started_at.isoformat()' not in probe_text
@@ -286,6 +313,10 @@ def validate_tooling() -> list[str]:
         or "identityRetained" not in cleanup_text
         or "deletedRoleAssignments" not in cleanup_text
         or "alreadyAbsent" not in cleanup_text
+        or "PROBE_CONTAINER_GROUP_NAME" not in cleanup_text
+        or "BLOB_PRIVATE_ENDPOINT_NAME" not in cleanup_text
+        or "QUEUE_PRIVATE_ENDPOINT_NAME" not in cleanup_text
+        or "sharedNetworkRetained" not in cleanup_text
         or 'identity.get("clientId") == deployment_client_id' not in cleanup_text
         or "outside proof scopes" not in cleanup_text
     ):
@@ -308,6 +339,7 @@ def validate_tooling() -> list[str]:
             or "deployment-branch-policies" not in text
             or "Storage Queue Data Message Sender" not in text
             or "does not contain exactly the OIDC secrets" not in text
+            or "ExpectedRuntimeRoles" not in text
         ):
             problems.append(f"{path}: owner setup does not gate the environment")
         if name == "owner_teardown.ps1" and (
@@ -315,6 +347,9 @@ def validate_tooling() -> list[str]:
             or "unexpected direct role assignments" not in text
             or "unexpected secrets" not in text
             or "Storage Queue Data Message Sender" not in text
+            or "aci-tinodo-augur-flex-probe-010" not in text
+            or "pep-tinodo-augur-flex-blob-010" not in text
+            or "pep-tinodo-augur-flex-queue-010" not in text
         ):
             problems.append(f"{path}: owner teardown lacks exact preflight")
         if name == "owner_teardown.ps1":
@@ -402,11 +437,21 @@ def validate_inventory_and_iac() -> list[str]:
         "allowSharedKeyAccess: false",
         "defaultToOAuthAuthentication: true",
         "disableLocalAuth: true",
+        "publicNetworkAccess: 'Disabled'",
+        "defaultAction: 'Deny'",
+        "bypass: 'None'",
+        "privateEndpoints: [",
+        "service: 'blob'",
+        "service: 'queue'",
+        "virtualNetworkSubnetId:",
+        "var blobPrivateEndpointName = "
+        "'pep-tinodo-augur-flex-blob-010'",
+        "var queuePrivateEndpointName = "
+        "'pep-tinodo-augur-flex-queue-010'",
+        "virtualNetwork 'Microsoft.Network/virtualNetworks@2024-05-01' existing",
         "AzureWebJobsStorage__credential: 'managedidentity'",
         f"var queueName = '{QUEUE_NAME}'",
         "name: queueName",
-        "defaultAction: 'Allow'",
-        "bypass: 'AzureServices'",
         "resource appServicePlan 'Microsoft.Web/serverfarms@2025-03-01'",
         "kind: 'functionapp,linux'",
         "name: 'FC1'",

@@ -152,6 +152,90 @@ class FlexProofTests(unittest.TestCase):
         self.assertIn("datetime(2026-01-02T00:00:00Z)", correlation)
         self.assertIn("join kind=inner worker on OperationId", correlation)
 
+    def test_live_probe_creates_and_deletes_pinned_private_aci(self) -> None:
+        probe = load_tool("live_probe.py")
+        identity = {
+            "id": "/runtime/id",
+            "clientId": "runtime-client",
+        }
+        values = {
+            "location": "eastus2",
+            "virtualNetworkName": "proof-vnet",
+            "probeSubnetName": "probe-subnet",
+            "storageAccountName": "proofstorage",
+        }
+        group = {
+            "containers": [
+                {
+                    "name": "probe",
+                    "instanceView": {
+                        "currentState": {
+                            "state": "Terminated",
+                            "exitCode": 0,
+                        }
+                    },
+                }
+            ],
+            "instanceView": {"state": "Succeeded"},
+        }
+        with (
+            mock.patch.object(
+                probe,
+                "az",
+                side_effect=[
+                    {"id": "/virtual/networks/proof-vnet"},
+                    None,
+                    group,
+                ],
+            ) as az,
+            mock.patch.object(probe, "az_text", return_value="accepted"),
+            mock.patch.object(probe, "delete_probe_resource") as delete_probe,
+        ):
+            result = probe.run_probe_once(
+                resource_group="rg-proof",
+                values=values,
+                identity=identity,
+                invocation_id="invocation-123",
+            )
+        self.assertEqual(result, "accepted")
+        create = next(
+            call.args[0]
+            for call in az.call_args_list
+            if call.args[0][:2] == ["container", "create"]
+        )
+        self.assertIn(probe.PROBE_IMAGE, create)
+        self.assertIn(
+            "/virtual/networks/proof-vnet/subnets/probe-subnet",
+            create,
+        )
+        self.assertIn("Private", create)
+        self.assertIn("/runtime/id", create)
+        self.assertIn("product=augur", create)
+        command = create[create.index("--command-line") + 1]
+        self.assertIn("az login --identity --client-id runtime-client", command)
+        self.assertIn("augur|invocation-123", command)
+        self.assertEqual(delete_probe.call_count, 2)
+
+    def test_live_probe_does_not_retry_after_accepting_a_message(self) -> None:
+        probe = load_tool("live_probe.py")
+        with (
+            mock.patch.object(
+                probe,
+                "run_probe_once",
+                side_effect=probe.ProbeAcceptedError("accepted"),
+            ) as run_probe,
+            mock.patch.object(probe.time, "sleep") as sleep,
+        ):
+            with self.assertRaises(probe.ProbeAcceptedError):
+                probe.put_message(
+                    resource_group="rg-proof",
+                    values={},
+                    identity={},
+                    invocation_id="invocation-123",
+                )
+        run_probe.assert_called_once()
+        sleep.assert_not_called()
+
     def test_cleanup_is_idempotent_when_group_is_absent(self) -> None:
         cleanup = load_tool("cleanup.py")
         with mock.patch.object(cleanup, "group_id", return_value=None):
@@ -210,3 +294,82 @@ class FlexProofTests(unittest.TestCase):
                     {"/subscriptions/example/resourceGroups/proof": {"Reader"}},
                     "runtime-principal",
                 )
+
+    def test_cleanup_deletes_probe_and_private_endpoints_first(self) -> None:
+        cleanup = load_tool("cleanup.py")
+        values = {
+            "runtimeIdentityName": "runtime-identity",
+            "functionAppName": "proof-function",
+            "appServicePlanName": "proof-plan",
+            "applicationInsightsName": "proof-insights",
+            "storageAccountName": "proofstorage",
+            "logAnalyticsName": "proof-workspace",
+        }
+        resources = [
+            {
+                "id": "/subscriptions/example/probe",
+                "name": cleanup.PROBE_CONTAINER_GROUP_NAME,
+                "type": "Microsoft.ContainerInstance/containerGroups",
+                "tags": {
+                    "product": "augur",
+                    "purpose": "flex-proof",
+                    "role": "probe",
+                },
+            },
+            {
+                "id": "/subscriptions/example/blob-endpoint",
+                "name": cleanup.BLOB_PRIVATE_ENDPOINT_NAME,
+                "type": "Microsoft.Network/privateEndpoints",
+                "tags": {"product": "augur", "purpose": "flex-proof"},
+            },
+            {
+                "id": "/subscriptions/example/queue-endpoint",
+                "name": cleanup.QUEUE_PRIVATE_ENDPOINT_NAME,
+                "type": "Microsoft.Network/privateEndpoints",
+                "tags": {"product": "augur", "purpose": "flex-proof"},
+            },
+        ]
+        with (
+            mock.patch.object(cleanup, "parameters", return_value=values),
+            mock.patch.object(
+                cleanup,
+                "group_id",
+                return_value="/subscriptions/example/resourceGroups/proof",
+            ),
+            mock.patch.object(
+                cleanup,
+                "proof_identity",
+                return_value={"principalId": "runtime-principal"},
+            ),
+            mock.patch.object(
+                cleanup,
+                "resources",
+                side_effect=[resources, []],
+            ),
+            mock.patch.object(
+                cleanup,
+                "proof_role_assignments",
+                return_value=[],
+            ),
+            mock.patch.object(cleanup, "az") as az,
+        ):
+            evidence = cleanup.cleanup("rg-proof")
+        self.assertEqual(
+            [item["name"] for item in evidence["deleted"]],
+            [
+                cleanup.PROBE_CONTAINER_GROUP_NAME,
+                cleanup.BLOB_PRIVATE_ENDPOINT_NAME,
+                cleanup.QUEUE_PRIVATE_ENDPOINT_NAME,
+            ],
+        )
+        deleted_ids = [
+            call.args[0][-1]
+            for call in az.call_args_list
+            if call.args[0][:3] == ["resource", "delete", "--ids"]
+        ]
+        self.assertEqual(
+            deleted_ids,
+            ["/subscriptions/example/probe",
+             "/subscriptions/example/blob-endpoint",
+             "/subscriptions/example/queue-endpoint"],
+        )

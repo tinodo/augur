@@ -150,8 +150,33 @@ $RuntimeAssignments = @(az role assignment list `
     --all `
     --include-inherited `
     --output json | ConvertFrom-Json)
-if ($RuntimeCredentials.Count -ne 0 -or $RuntimeAssignments.Count -ne 0) {
-    throw "The runtime identity already has a federation or role assignment."
+$ExpectedRuntimeRoles = @{
+    "$($Group.id)/providers/Microsoft.Storage/storageAccounts/stinodoaugurp010" = @(
+        "Storage Blob Data Owner",
+        "Storage Queue Data Contributor"
+    )
+    "$($Group.id)/providers/Microsoft.Insights/components/appi-tinodo-augur-proof-010" = @(
+        "Monitoring Metrics Publisher"
+    )
+}
+$UnexpectedRuntimeAssignments = @(
+    $RuntimeAssignments | Where-Object {
+        $ExpectedRoles = $ExpectedRuntimeRoles[$_.scope]
+        -not $ExpectedRoles -or
+        $_.roleDefinitionName -notin $ExpectedRoles
+    }
+)
+$DuplicateRuntimeAssignments = @(
+    $RuntimeAssignments |
+        Group-Object scope, roleDefinitionName |
+        Where-Object { $_.Count -gt 1 }
+)
+if (
+    $RuntimeCredentials.Count -ne 0 -or
+    $UnexpectedRuntimeAssignments.Count -ne 0 -or
+    $DuplicateRuntimeAssignments.Count -ne 0
+) {
+    throw "The runtime identity has an unexpected federation or role assignment."
 }
 
 $Credentials = @(az identity federated-credential list `

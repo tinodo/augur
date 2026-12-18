@@ -45,7 +45,10 @@ $OwnedProofNames = @(
     "tinodo-augur-flex-proof-010",
     "asp-tinodo-augur-proof-010",
     "appi-tinodo-augur-proof-010",
-    "stinodoaugurp010"
+    "stinodoaugurp010",
+    "pep-tinodo-augur-flex-blob-010",
+    "pep-tinodo-augur-flex-queue-010",
+    "aci-tinodo-augur-flex-probe-010"
 )
 if ($Inventory.name | Where-Object { $_ -in $OwnedProofNames }) {
     throw "The Augur teardown preflight found owned proof resources; run exact cleanup first."

@@ -19,6 +19,9 @@ PARAMETERS = ROOT / "iac/proof/flex/parameters.proof.json"
 PRODUCT = "augur"
 CLEANUP_RETRY_ATTEMPTS = 21
 RETRY_SECONDS = 30
+PROBE_CONTAINER_GROUP_NAME = "aci-tinodo-augur-flex-probe-010"
+BLOB_PRIVATE_ENDPOINT_NAME = "pep-tinodo-augur-flex-blob-010"
+QUEUE_PRIVATE_ENDPOINT_NAME = "pep-tinodo-augur-flex-queue-010"
 
 
 class CleanupError(RuntimeError):
@@ -66,7 +69,7 @@ def exact_resource(
     matches = [
         item
         for item in inventory
-        if item.get("name") == name
+        if item.get("name", "").casefold() == name.casefold()
         and item.get("type", "").casefold() == resource_type.casefold()
     ]
     if len(matches) > 1:
@@ -79,6 +82,12 @@ def exact_resource(
     tags = item.get("tags") or {}
     if tags.get("product") != PRODUCT or tags.get("purpose") != "flex-proof":
         raise CleanupError(f"refusing to delete unowned resource {name}")
+    if (
+        resource_type.casefold()
+        == "Microsoft.ContainerInstance/containerGroups".casefold()
+        and tags.get("role") != "probe"
+    ):
+        raise CleanupError(f"refusing to delete an unowned probe resource {name}")
     resource_id = item.get("id")
     if not isinstance(resource_id, str) or not resource_id.startswith(
         "/subscriptions/"
@@ -183,13 +192,14 @@ def cleanup(resource_group: str) -> dict[str, Any]:
     current_group_id = group_id(resource_group)
     if current_group_id is None:
         return {
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "product": PRODUCT,
             "resourceGroup": resource_group,
             "deleted": [],
             "deletedRoleAssignments": [],
             "identityRetained": False,
             "resourceGroupRetained": False,
+            "sharedNetworkRetained": False,
             "alreadyAbsent": True,
         }
     runtime_identity = proof_identity(
@@ -198,6 +208,9 @@ def cleanup(resource_group: str) -> dict[str, Any]:
     )
     inventory = resources(resource_group)
     desired = (
+        ("Microsoft.ContainerInstance/containerGroups", PROBE_CONTAINER_GROUP_NAME),
+        ("Microsoft.Network/privateEndpoints", BLOB_PRIVATE_ENDPOINT_NAME),
+        ("Microsoft.Network/privateEndpoints", QUEUE_PRIVATE_ENDPOINT_NAME),
         ("Microsoft.Web/sites", values["functionAppName"]),
         ("Microsoft.Web/serverfarms", values["appServicePlanName"]),
         ("Microsoft.Insights/components", values["applicationInsightsName"]),
@@ -243,24 +256,29 @@ def cleanup(resource_group: str) -> dict[str, Any]:
     remaining_roles: list[dict[str, Any]] = []
     for attempt in range(CLEANUP_RETRY_ATTEMPTS):
         remaining_names = {
-            item.get("name") for item in resources(resource_group)
+            item.get("name", "").casefold()
+            for item in resources(resource_group)
         }
         remaining_roles = proof_role_assignments(
             expected_roles,
             runtime_identity["principalId"],
         )
         if (
-            not any(name in remaining_names for _, name in desired)
+            not any(
+                name.casefold() in remaining_names
+                for _, name in desired
+            )
             and not remaining_roles
         ):
             return {
-                "schemaVersion": 1,
+                "schemaVersion": 2,
                 "product": PRODUCT,
                 "resourceGroup": resource_group,
                 "deleted": deleted,
                 "deletedRoleAssignments": role_deletions,
                 "identityRetained": True,
                 "resourceGroupRetained": True,
+                "sharedNetworkRetained": True,
                 "alreadyAbsent": not deletions and not role_deletions,
             }
         if attempt != CLEANUP_RETRY_ATTEMPTS - 1:

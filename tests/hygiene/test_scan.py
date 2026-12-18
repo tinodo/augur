@@ -76,6 +76,38 @@ class HygieneScannerTests(unittest.TestCase):
         for value in seeded:
             with self.subTest(value=value):
                 self.assertTrue(scan_text(value, "test", ["private-example-word"]))
+        public_dns_zones = (
+            "privatelink.blob.core.windows.net",
+            "privatelink.queue.core.windows.net",
+        )
+        self.assertTrue(
+            all(
+                scan_text(value, "public-dns-zone", []) == []
+                for value in public_dns_zones
+            )
+        )
+        self.assertTrue(
+            scan_text(
+                "account." + "blob.core.windows.net",
+                "resource-hostname",
+                [],
+            )
+        )
+        self.assertTrue(
+            scan_text(
+                "account." + "blob.core.windows.net",
+                "commit: production.txt",
+                [],
+            )
+        )
+        self.assertEqual(
+            scan_text(
+                "account." + "blob.core.windows.net",
+                "commit: tests/hygiene/test_scan.py",
+                [],
+            ),
+            [],
+        )
         owner_handle = "@" + "tin" + "odo"
         owner_literal = "tin" + "odo"
         self.assertEqual(
