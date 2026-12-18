@@ -51,7 +51,7 @@ EXPECTED_MODULES = {
 EXPECTED_PARAMETERS = {
     "location": "eastus2",
     "runtimeIdentityName": "uami-tinodo-augur-flex-runtime-010",
-    "storageAccountName": "stinodoaugurp010",
+    "storageAccountName": "stinodoaugurp0101044bc",
     "functionAppName": "tinodo-augur-flex-proof-010",
     "appServicePlanName": "asp-tinodo-augur-proof-010",
     "applicationInsightsName": "appi-tinodo-augur-proof-010",

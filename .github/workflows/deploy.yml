@@ -282,7 +282,7 @@ jobs:
           preflight "tinodo-augur-flex-proof-010" "Microsoft.Web/sites" "augur"
           preflight "asp-tinodo-augur-proof-010" "Microsoft.Web/serverfarms" "augur"
           preflight "appi-tinodo-augur-proof-010" "Microsoft.Insights/components" "augur"
-          preflight "stinodoaugurp010" "Microsoft.Storage/storageAccounts" "augur"
+          preflight "stinodoaugurp0101044bc" "Microsoft.Storage/storageAccounts" "augur"
           preflight "log-tinodo-monitoring-proof-010" "Microsoft.OperationalInsights/workspaces" "herald" required
           preflight "pep-tinodo-augur-flex-blob-010" "Microsoft.Network/privateEndpoints" "augur"
           preflight "pep-tinodo-augur-flex-queue-010" "Microsoft.Network/privateEndpoints" "augur"

@@ -151,7 +151,7 @@ $RuntimeAssignments = @(az role assignment list `
     --include-inherited `
     --output json | ConvertFrom-Json)
 $ExpectedRuntimeRoles = @{
-    "$($Group.id)/providers/Microsoft.Storage/storageAccounts/stinodoaugurp010" = @(
+    "$($Group.id)/providers/Microsoft.Storage/storageAccounts/stinodoaugurp0101044bc" = @(
         "Storage Blob Data Owner",
         "Storage Queue Data Contributor"
     )
