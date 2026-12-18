@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "scope": "resourceGroup",
+  "product": "augur",
+  "functionName": "tinodo-augur-flex-proof-010",
+  "queueName": "flex-proof-invocations",
+  "identityMode": "existingUserAssigned",
+  "modules": {
+    "br/public:avm/res/insights/component:0.6.0": 1,
+    "br/public:avm/res/storage/storage-account:0.8.3": 1,
+    "br/public:avm/res/web/site:0.15.1": 1
+  },
+  "rawResourceTypes": {
+    "Microsoft.Authorization/roleAssignments": 3,
+    "Microsoft.Web/serverfarms": 1
+  }
+}

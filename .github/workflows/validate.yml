@@ -76,8 +76,27 @@ jobs:
         if: hashFiles('source/Augur.slnx') != ''
         working-directory: source
         run: |
+          mkdir -p artifacts/flex-proof
           az bicep restore --file iac/proof/main.bicep --force
           az bicep build --file iac/proof/main.bicep --stdout > /dev/null
+          az bicep restore --file iac/proof/flex/main.bicep --force
+          az bicep build \
+            --file iac/proof/flex/main.bicep \
+            --outfile artifacts/flex-proof/flex-proof-template.json
+          sha256sum artifacts/flex-proof/flex-proof-template.json > \
+            artifacts/flex-proof/flex-proof-template.json.sha256
+      - name: Build deterministic Flex proof package
+        if: hashFiles('source/Augur.slnx') != ''
+        working-directory: source
+        run: |
+          dotnet publish tools/proof/flex/Augur.FlexProof.csproj \
+            -c Release \
+            --no-restore \
+            -o artifacts/flex-proof/publish
+          python -B tools/proof/flex/package.py \
+            --source artifacts/flex-proof/publish \
+            --output artifacts/flex-proof/augur-flex-proof.zip \
+            --sha256 artifacts/flex-proof/augur-flex-proof.zip.sha256
       - name: Verify trusted scaffold and workflow boundaries
         env:
           AUGUR_WORKSPACE: ${{ github.workspace }}/source
@@ -97,6 +116,8 @@ jobs:
           git rev-parse HEAD > artifacts/commit.txt
           sha256sum iac/proof/main.bicep > artifacts/iac.sha256
           sha256sum iac/proof/parameters.proof.json >> artifacts/iac.sha256
+          sha256sum iac/proof/flex/main.bicep >> artifacts/iac.sha256
+          sha256sum iac/proof/flex/parameters.proof.json >> artifacts/iac.sha256
           sha256sum contracts/feed/herald-v2.pin.json > artifacts/contract.sha256
       - name: Upload build evidence
         if: hashFiles('source/Augur.slnx') != ''

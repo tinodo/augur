@@ -1782,6 +1782,10 @@ def self_test() -> None:
             raise BootstrapError(
                 f"{name} must require the owner and read back no administrator bypass."
             )
+    if environments["deploy"].get("branches") != [
+        {"name": "main", "type": "branch"}
+    ]:
+        raise BootstrapError("The deploy environment must accept main only.")
     if baseline["pages"]["build_type"] != "workflow" or "source" in baseline["pages"]:
         raise BootstrapError("Pages must use workflow mode without a branch source.")
     sample_wanted = rules["main"]

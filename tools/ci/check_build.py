@@ -70,6 +70,28 @@ EXPECTED_PACKAGES = {
     "xunit": "2.9.3",
     "xunit.runner.visualstudio": "4.0.2",
 }
+EXPECTED_FLEX_PROOF_FILE_SHA256 = {
+    "iac/proof/flex/expected-inventory.json": "5bb18eb57626bf5355b2211dc5e937d2f33b9d16744ccfcf8a8a183f3c67eeb2",
+    "iac/proof/flex/main.bicep": "5fd2acf14257e14603da5796e88a284222b20e1294118fdfaf0fa62099d7f2c3",
+    "iac/proof/flex/parameters.proof.json": "0aba3866027b133cee4b2a56303f35d885961435d47e3bccf89d84de41691ef0",
+    "tests/build/test_flex_proof.py": "54e9b55ef869d7f0c29fcff5949a5aa12baaf44415bd222cd5e940afcf9faa30",
+    "tests/proof/flex/Augur.FlexProof.Tests/Augur.FlexProof.Tests.csproj": "e02205bf64b24062f646e2a67afd6696b8fd8822f2894700a42da72645a89315",
+    "tests/proof/flex/Augur.FlexProof.Tests/ProofInvocationTests.cs": "ab2736aee2297b8ee70677af6c582b9788b50903fa1e3bf0eafdf3c708948dcd",
+    "tests/proof/flex/Augur.FlexProof.Tests/packages.lock.json": "82f95feeb277d471372005d70ae22a893a3c6870f6391c0cf383ced2a0a48d02",
+    "tools/proof/flex/Augur.FlexProof.csproj": "d0a5e725c260dd5fb7dc04152e6b9f7e74f5ebd25ef05d60877218316337d04f",
+    "tools/proof/flex/Directory.Packages.props": "3ff565ea56db39d19fa83ddd4c683aba95175e03dca16a7ff11a75b9eb7d4f92",
+    "tools/proof/flex/Program.cs": "5f90cebabbb60e4928be984afec8bd70895d54609534a01be252ddc959aa1391",
+    "tools/proof/flex/ProofInvocation.cs": "e7ae4380b6b918117a3b07342c5062f65bf00d752014d183890c3e53466e5e45",
+    "tools/proof/flex/SyntheticInvocationFunction.cs": "896fb7a41983024585343c73d6b7d733ed8661f5fc14225417de293ca5344b0f",
+    "tools/proof/flex/cleanup.py": "fcef8c61bd7cc36ae5f18a70d359e0b4d6335b81c7db5f52fc260a7d7f1d1acd",
+    "tools/proof/flex/host.json": "3dac548f4a3724fd99f0f83482bd3464666159b96d5412f10c0f35f2729a1778",
+    "tools/proof/flex/live_probe.py": "17386fdc58108eaf79097a5f9675e414c16d47306a9c4c6037cb697c4f4e282b",
+    "tools/proof/flex/owner_setup.ps1": "bc5bc722b1c1a6c8bc1d9d4d073c4cb31628375f662586a08db7ba104f520f5d",
+    "tools/proof/flex/owner_teardown.ps1": "58dde3b65c96cc1afb56ace015a89ab098c265ac2204a6897ad7784643873fbf",
+    "tools/proof/flex/package.py": "a5b53e5ecda118c3a1174c520063d13d7160150b0fde560e158e11be35cefaaa",
+    "tools/proof/flex/packages.lock.json": "e4cda87376a61829a4559544dc7b0cef3c0631b7aa0d240bb0d2a7bc419d8218",
+    "tools/proof/flex/validate.py": "e420395f7cc4a4a7230c0e5abf3828181a31284fa50f65f25bfb5de77ba2a1ee",
+}
 ALLOWED_MODULES = (
     "br/public:avm/res/web/site:0.24.1",
     "br/public:avm/res/storage/storage-account:0.33.4",
@@ -83,8 +105,10 @@ EXPECTED_WORKFLOWS = {
 }
 ALLOWED_ACTIONS = {
     "actions/checkout",
+    "actions/download-artifact",
     "actions/setup-dotnet",
     "actions/upload-artifact",
+    "azure/login",
 }
 EXPECTED_PYYAML_VERSION = "6.0.3"
 EXPECTED_COMPILED_IAC_SHA256 = (
@@ -92,16 +116,16 @@ EXPECTED_COMPILED_IAC_SHA256 = (
     "227f0e5ffb64954bb13789c6577b"
 )
 EXPECTED_VALIDATE_WORKFLOW_SHA256 = (
-    "bfee5e364bb0cfb4617bf018413f743232ee76e4"
-    "76c0babb32915cec2ea493f1"
+    "7f6d6b0a0b5f01bed91ab157a59bb796c1d2559c2"
+    "f8d692f3c3cab9e4cc0e8f9"
 )
 EXPECTED_PREVIEW_WORKFLOW_SHA256 = (
-    "b86093f5de74a8201d29e96a5c2956f7ad8eb5a"
-    "693729dc817697f9ab9c87634"
+    "99ab93c3128c1e17431daa18830efe1b9b1a7bb"
+    "3359a098192ae5edbf54c5b4b"
 )
 EXPECTED_DEPLOY_WORKFLOW_SHA256 = (
-    "3c0eb1b8dd89903f74b499531ce05ec8ee542506"
-    "75d286e1c0a2c52114ff4a5e"
+    "6495d3da3cf8795698fce25c6abc641a0f2456e"
+    "e408060cab9421128f05ab4a7"
 )
 EXPECTED_BICEP_SOURCE_SHA256 = (
     "e054383c5407a4b42b95656f2eaa3b8292d9d4a"
@@ -157,6 +181,8 @@ ALLOWED_CHANGE_PREFIXES = (
     "src/Registrar/",
     ".github/workflows/",
     "iac/proof/",
+    "iac/proof/flex/",
+    "tools/proof/flex/",
     "tools/ci/",
     ".github/ISSUE_TEMPLATE/",
     "tools/hygiene/",
@@ -166,6 +192,7 @@ ALLOWED_CHANGE_PREFIXES = (
     "tests/workflows/",
     "tests/github/",
     "tests/build/",
+    "tests/proof/flex/",
 )
 ALLOWED_CHANGE_FILES = {
     ".github/CODEOWNERS",
@@ -200,6 +227,41 @@ def public_text_problems(path: Path, text: str) -> list[str]:
         for pattern in FORBIDDEN_TEXT
         if pattern.search(text) is not None
     ]
+
+
+def validate_flex_proof_files() -> list[str]:
+    problems: list[str] = []
+    for relative, expected in EXPECTED_FLEX_PROOF_FILE_SHA256.items():
+        path = ROOT / relative
+        if not path.is_file() or path.is_symlink():
+            problems.append(f"{relative}: reviewed Flex proof file is missing or linked")
+            continue
+        if file_sha256(path) != expected:
+            problems.append(f"{relative}: reviewed Flex proof digest differs")
+    expected_paths = set(EXPECTED_FLEX_PROOF_FILE_SHA256)
+    actual_paths = {
+        str(path.relative_to(ROOT)).replace("\\", "/")
+        for root in (
+            ROOT / "iac/proof/flex",
+            ROOT / "tools/proof/flex",
+            ROOT / "tests/proof/flex",
+        )
+        if root.exists()
+        for path in root.rglob("*")
+        if path.is_file()
+        and not any(
+            part in {"bin", "obj", "__pycache__"}
+            for part in path.parts
+        )
+        and path.suffix != ".pyc"
+    }
+    actual_paths.add("tests/build/test_flex_proof.py")
+    unexpected = sorted(actual_paths - expected_paths)
+    if unexpected:
+        problems.append(
+            "unexpected reviewed Flex proof files: " + ", ".join(unexpected)
+        )
+    return problems
 
 
 def validate_project(path: Path) -> list[str]:
@@ -1024,22 +1086,45 @@ def validate_deploy_workflow(text: str) -> list[str]:
     if set(inputs) != {
         "commit",
         "template_sha256",
+        "compiled_template_sha256",
         "parameters_sha256",
+        "package_sha256",
         "operation",
     }:
         problems.append("deploy workflow inputs are not exact")
-    if set(jobs) != {"guard", "deploy_boundary"}:
+    if set(jobs) != {"guard", "build_package", "deploy_boundary"}:
         problems.append(
-            "deploy workflow jobs are not exactly guard and deploy_boundary"
+            "deploy workflow jobs are not exactly guard, build_package and deploy_boundary"
         )
     if document.get("permissions") != {"contents": "read"}:
         problems.append(
             "deploy workflow top-level permissions differ from contents: read"
         )
     guard = jobs.get("guard", {})
+    build = jobs.get("build_package", {})
     boundary = jobs.get("deploy_boundary", {})
     if guard.get("permissions") is not None:
         problems.append("deploy guard overrides permissions")
+    if (
+        build.get("permissions") is not None
+        or build.get("environment") is not None
+        or workflow_secret_refs(build)
+    ):
+        problems.append("deploy package build crosses the protected boundary")
+    if build.get("needs") != "guard" or (
+        isinstance(build.get("if"), str)
+        and "needs.guard.outputs.authorized == 'true'" not in build["if"]
+    ):
+        problems.append("deploy package build is not gated by the guard")
+    if boundary.get("needs") != ["guard", "build_package"]:
+        problems.append("deploy boundary does not require the guard and build")
+    boundary_condition = boundary.get("if")
+    if (
+        not isinstance(boundary_condition, str)
+        or "needs.guard.outputs.authorized == 'true'" not in boundary_condition
+        or "needs.build_package.result == 'success'" not in boundary_condition
+    ):
+        problems.append("deploy boundary dependencies are not exact")
     if boundary.get("environment") != "deploy":
         problems.append("deploy workflow has no protected deploy environment")
     if boundary.get("permissions") != {
@@ -1047,8 +1132,54 @@ def validate_deploy_workflow(text: str) -> list[str]:
         "id-token": "write",
     }:
         problems.append(
-            "deploy boundary permissions differ from the non-executing OIDC boundary"
+            "deploy boundary permissions differ from the WP-010 OIDC boundary"
         )
+    boundary_environment = boundary.get("env", {})
+    expected_secrets = {
+        "AZURE_CLIENT_ID": "${{ secrets.AZURE_CLIENT_ID }}",
+        "AZURE_TENANT_ID": "${{ secrets.AZURE_TENANT_ID }}",
+        "AZURE_SUBSCRIPTION_ID": "${{ secrets.AZURE_SUBSCRIPTION_ID }}",
+    }
+    if (
+        not isinstance(boundary_environment, dict)
+        or any(
+            boundary_environment.get(name) != value
+            for name, value in expected_secrets.items()
+        )
+    ):
+        problems.append(
+            "deploy boundary secret bindings differ from the OIDC allowlist"
+        )
+    all_secret_names: set[str] = set()
+    for reference in workflow_secret_refs(document):
+        all_secret_names.update(
+            re.findall(r"secrets\.([A-Za-z0-9_]+)", reference)
+        )
+    if (
+        all_secret_names != set(expected_secrets)
+        or len(workflow_secret_refs(document)) != 3
+    ):
+        problems.append(
+            "deploy workflow references secrets outside the exact OIDC set"
+        )
+    for step in boundary.get("steps", []):
+        if workflow_secret_refs(step):
+            problems.append("deploy step reads a secret expression directly")
+    boundary_scripts = [
+        step["run"]
+        for step in boundary.get("steps", [])
+        if isinstance(step, dict) and isinstance(step.get("run"), str)
+    ]
+    for build_input in (
+        "dotnet ",
+        "az bicep ",
+        "tools/proof/flex/package.py",
+        "--template-file iac/proof/flex/main.bicep",
+    ):
+        if any(build_input in script for script in boundary_scripts):
+            problems.append(
+                f"deploy boundary executes repository build input {build_input.strip()}"
+            )
     checkouts = [
         step
         for _, step in workflow_steps(document)
@@ -1079,11 +1210,13 @@ def validate_deploy_workflow(text: str) -> list[str]:
         'git cat-file -e "$EXPECTED_COMMIT^{commit}"',
         'git merge-base --is-ancestor "$EXPECTED_COMMIT" origin/main',
         'test "$EXPECTED_TEMPLATE" = "$(git show '
-        '"$EXPECTED_COMMIT:iac/proof/main.bicep" | '
+        '"$EXPECTED_COMMIT:iac/proof/flex/main.bicep" | '
         'sha256sum | cut -d\' \' -f1)"',
         'test "$EXPECTED_PARAMETERS" = "$(git show '
-        '"$EXPECTED_COMMIT:iac/proof/parameters.proof.json" | '
+        '"$EXPECTED_COMMIT:iac/proof/flex/parameters.proof.json" | '
         'sha256sum | cut -d\' \' -f1)"',
+        'test "$EXPECTED_PACKAGE" = "$ACTUAL_PACKAGE"',
+        'case "$OPERATION" in deploy|cleanup) ;; *) exit 1 ;; esac',
     }
     missing_lines = required_lines - active_lines
     if missing_lines:
@@ -1106,10 +1239,12 @@ def validate_deploy_workflow(text: str) -> list[str]:
     for command in (
         "terraform apply",
         "terraform destroy",
-        "az deployment",
         "az group delete",
         "az rest",
-        "az login",
+        "az identity create",
+        "az identity delete",
+        "az role assignment create",
+        "az role assignment delete",
         "gh release",
         "git push",
     ):
@@ -1120,13 +1255,67 @@ def validate_deploy_workflow(text: str) -> list[str]:
             problems.append(
                 f"deploy workflow contains forbidden command {command}"
             )
-    if workflow_secret_refs(document):
-        problems.append("deploy workflow references a secret")
-    if any(
-        re.search(r"(?i)(?:^|\n|[;&|]\s*)\s*az(?:\s|$)", script)
-        for script in scripts
+    required_markers = (
+        "azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906",
+        "az extension add --name log-analytics --version 1.0.0b3",
+        "Storage Queue Data Message Sender",
+        "az role definition list",
+        "Storage Blob Data Owner",
+        'storageBlobDataOwnerRoleId="$STORAGE_BLOB_DATA_OWNER_ROLE_ID"',
+        'storageQueueDataContributorRoleId="$STORAGE_QUEUE_DATA_CONTRIBUTOR_ROLE_ID"',
+        'monitoringMetricsPublisherRoleId="$MONITORING_METRICS_PUBLISHER_ROLE_ID"',
+        "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+        "for attempt in $(seq 1 21)",
+        "sleep 30",
+        "compiled_template_sha256",
+        "Verify downloaded package before login",
+        "flex-proof-template.json.sha256",
+        "--template-file artifacts/flex-proof/flex-proof-template.json",
+        "az deployment group create",
+        "az functionapp deployment source config-zip",
+        "tools/proof/flex/live_probe.py",
+        "tools/proof/flex/cleanup.py",
+        'git checkout --detach "$EXPECTED_COMMIT"',
+    )
+    if any(marker not in text for marker in required_markers):
+        problems.append("deploy workflow is missing exact WP-010 execution")
+    if text.find("Build the exact deployment package") > text.find(
+        "Log in with GitHub OIDC"
     ):
-        problems.append("deploy workflow executes Azure in WP-006")
+        problems.append("deploy workflow authenticates before package verification")
+    if text.find("Verify downloaded package before login") > text.find(
+        "Log in with GitHub OIDC"
+    ):
+        problems.append("deploy workflow authenticates before artifact verification")
+    if document.get("concurrency") != {
+        "group": "wp010-flex-proof-deploy",
+        "cancel-in-progress": "false",
+    }:
+        problems.append("deploy workflow concurrency is not serialized")
+    if re.search(
+        r"az role assignment list[^\n]*--assignee(?:\s+|=)",
+        text,
+    ):
+        problems.append("deploy workflow resolves RBAC through Microsoft Graph")
+    collision_markers = (
+        "Refuse resource collisions before deployment",
+        'required="${4:-optional}"',
+        'test "$(jq \'length\' <<<"$matches")" -le 1',
+        'preflight "log-tinodo-monitoring-proof-010" '
+        '"Microsoft.OperationalInsights/workspaces" "herald" required',
+        'test "$(jq -r \'.[0].tags.role\' <<<"$RUNTIME_IDENTITY")" = "runtime"',
+        'test "$(jq -r \'.[0].clientId\' <<<"$RUNTIME_IDENTITY")" '
+        '!= "$AZURE_CLIENT_ID"',
+    )
+    if (
+        any(marker not in text for marker in collision_markers)
+        or text.find("Refuse resource collisions before deployment")
+        > text.find("az deployment group create")
+    ):
+        problems.append(
+            "deploy workflow does not preflight exact proof identity "
+            "and resource collisions"
+        )
     problems.extend(
         validate_action_steps("<deploy workflow>", document)
     )
@@ -2174,6 +2363,7 @@ def run_checks(
     problems.extend(validate_package_pins())
     problems.extend(validate_workflows())
     problems.extend(validate_iac(data_only=data_only))
+    problems.extend(validate_flex_proof_files())
     problems.extend(validate_contract_pin())
     problems.extend(validate_no_herald_network_dependency())
     problems.extend(validate_no_runtime_configuration())

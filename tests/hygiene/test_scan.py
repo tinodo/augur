@@ -44,6 +44,17 @@ class HygieneScannerTests(unittest.TestCase):
             scan_text("A normal public product sentence.", "test", []),
             [],
         )
+        public_role_ids = (
+            "b7e6dc6d" + "-f1e8-" + "4753-8033-0f276bb0955b",
+            "974c5e8b" + "-45b9-" + "4653-ba55-5f855dd0fb88",
+            "3913510d" + "-42f4-" + "4e42-8a64-420c390055eb",
+        )
+        self.assertTrue(
+            all(
+                scan_text(role_id, "public-role-definition", []) == []
+                for role_id in public_role_ids
+            )
+        )
         backslash = chr(92)
         seeded = [
             "C:" + backslash + "Users" + backslash + "person",

@@ -114,6 +114,14 @@ PRIVATE_CONTENT_PATTERNS = [
         ),
     ),
 ]
+PUBLIC_AZURE_BUILT_IN_ROLE_IDS = frozenset(
+    "-".join(parts).casefold()
+    for parts in (
+        ("b7e6dc6d", "f1e8", "4753", "8033", "0f276bb0955b"),
+        ("974c5e8b", "45b9", "4653", "ba55", "5f855dd0fb88"),
+        ("3913510d", "42f4", "4e42", "8a64", "420c390055eb"),
+    )
+)
 
 
 class ScanError(RuntimeError):
@@ -273,7 +281,11 @@ def scan_text(
         findings.append(f"{where}: UNC path")
     if POSIX_PATH.search(text):
         findings.append(f"{where}: absolute home path")
-    if GUID.search(text):
+    if any(
+        match.group(0).casefold()
+        not in PUBLIC_AZURE_BUILT_IN_ROLE_IDS
+        for match in GUID.finditer(text)
+    ):
         findings.append(f"{where}: GUID-like identifier")
     if EMAIL.search(text):
         findings.append(f"{where}: e-mail address in tracked text")
