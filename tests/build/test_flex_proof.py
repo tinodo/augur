@@ -392,6 +392,18 @@ class FlexProofTests(unittest.TestCase):
             ):
                 probe.verify_inventory("rg-proof")
 
+    def test_live_probe_rejects_untagged_alert_resources(self) -> None:
+        probe = load_tool("live_probe.py")
+        alerts = [
+            {
+                "type": (
+                    "Microsoft.AlertsManagement/smartDetectorAlertRules"
+                ),
+                "tags": {},
+            }
+        ]
+        self.assertEqual(probe.alert_resources(alerts), alerts)
+
     def test_cleanup_refuses_roles_outside_exact_proof_scopes(self) -> None:
         cleanup = load_tool("cleanup.py")
         assignment = {
@@ -420,6 +432,12 @@ class FlexProofTests(unittest.TestCase):
             "logAnalyticsName": "proof-workspace",
         }
         resources = [
+            {
+                "id": "/subscriptions/example/failure-anomalies",
+                "name": "Failure Anomalies - proof-insights",
+                "type": cleanup.SMART_DETECTOR_RESOURCE_TYPE,
+                "tags": {"SecurityControl": "Ignore"},
+            },
             {
                 "id": "/subscriptions/example/probe",
                 "name": cleanup.PROBE_CONTAINER_GROUP_NAME,
@@ -465,25 +483,55 @@ class FlexProofTests(unittest.TestCase):
                 "proof_role_assignments",
                 return_value=[],
             ),
-            mock.patch.object(cleanup, "az") as az,
+            mock.patch.object(
+                cleanup,
+                "az",
+                side_effect=[
+                    {
+                        "properties": {
+                            "scope": [
+                                "/subscriptions/example/resourceGroups/proof/"
+                                "providers/Microsoft.Insights/components/"
+                                "proof-insights"
+                            ]
+                        }
+                    },
+                    None,
+                    None,
+                    None,
+                    None,
+                ],
+            ) as az,
         ):
             evidence = cleanup.cleanup("rg-proof")
         self.assertEqual(
             [item["name"] for item in evidence["deleted"]],
             [
+                "Failure Anomalies - proof-insights",
                 cleanup.PROBE_CONTAINER_GROUP_NAME,
                 cleanup.BLOB_PRIVATE_ENDPOINT_NAME,
                 cleanup.QUEUE_PRIVATE_ENDPOINT_NAME,
             ],
         )
         deleted_ids = [
-            call.args[0][-1]
+            call.args[0][3]
             for call in az.call_args_list
             if call.args[0][:3] == ["resource", "delete", "--ids"]
         ]
         self.assertEqual(
             deleted_ids,
-            ["/subscriptions/example/probe",
+            ["/subscriptions/example/failure-anomalies",
+             "/subscriptions/example/probe",
              "/subscriptions/example/blob-endpoint",
              "/subscriptions/example/queue-endpoint"],
+        )
+        alert_delete = next(
+            call.args[0]
+            for call in az.call_args_list
+            if call.args[0][3:4]
+            == ["/subscriptions/example/failure-anomalies"]
+        )
+        self.assertEqual(
+            alert_delete[-2:],
+            ["--api-version", cleanup.SMART_DETECTOR_API_VERSION],
         )

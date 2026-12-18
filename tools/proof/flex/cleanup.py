@@ -22,6 +22,10 @@ RETRY_SECONDS = 30
 PROBE_CONTAINER_GROUP_NAME = "aci-tinodo-augur-flex-probe-010"
 BLOB_PRIVATE_ENDPOINT_NAME = "pep-tinodo-augur-flex-blob-010"
 QUEUE_PRIVATE_ENDPOINT_NAME = "pep-tinodo-augur-flex-queue-010"
+SMART_DETECTOR_RESOURCE_TYPE = (
+    "Microsoft.AlertsManagement/smartDetectorAlertRules"
+)
+SMART_DETECTOR_API_VERSION = "2021-04-01"
 
 
 class CleanupError(RuntimeError):
@@ -93,6 +97,47 @@ def exact_resource(
         "/subscriptions/"
     ):
         raise CleanupError(f"resource {name} has no exact ARM ID")
+    return item
+
+
+def application_insights_smart_detector(
+    inventory: list[dict[str, Any]],
+    application_insights_id: str,
+) -> dict[str, Any] | None:
+    name = f"Failure Anomalies - {application_insights_id.rsplit('/', 1)[-1]}"
+    matches = [
+        item
+        for item in inventory
+        if item.get("name", "").casefold() == name.casefold()
+        and item.get("type", "").casefold()
+        == SMART_DETECTOR_RESOURCE_TYPE.casefold()
+    ]
+    if len(matches) > 1:
+        raise CleanupError(
+            f"expected one {SMART_DETECTOR_RESOURCE_TYPE} named {name}; "
+            f"found {len(matches)}"
+        )
+    if not matches:
+        return None
+    item = matches[0]
+    detail = az(
+        [
+            "resource",
+            "show",
+            "--ids",
+            item["id"],
+            "--api-version",
+            SMART_DETECTOR_API_VERSION,
+        ]
+    )
+    scopes = (detail.get("properties") or {}).get("scope") if detail else None
+    if (
+        not isinstance(scopes, list)
+        or len(scopes) != 1
+        or not isinstance(scopes[0], str)
+        or scopes[0].casefold() != application_insights_id.casefold()
+    ):
+        raise CleanupError(f"refusing to delete unrelated alert resource {name}")
     return item
 
 
@@ -207,6 +252,14 @@ def cleanup(resource_group: str) -> dict[str, Any]:
         values["runtimeIdentityName"],
     )
     inventory = resources(resource_group)
+    application_insights_id = (
+        f"{current_group_id}/providers/Microsoft.Insights/components/"
+        f"{values['applicationInsightsName']}"
+    )
+    smart_detector = application_insights_smart_detector(
+        inventory,
+        application_insights_id,
+    )
     desired = (
         ("Microsoft.ContainerInstance/containerGroups", PROBE_CONTAINER_GROUP_NAME),
         ("Microsoft.Network/privateEndpoints", BLOB_PRIVATE_ENDPOINT_NAME),
@@ -220,10 +273,6 @@ def cleanup(resource_group: str) -> dict[str, Any]:
         f"{current_group_id}/providers/Microsoft.Storage/storageAccounts/"
         f"{values['storageAccountName']}"
     )
-    application_insights_id = (
-        f"{current_group_id}/providers/Microsoft.Insights/components/"
-        f"{values['applicationInsightsName']}"
-    )
     expected_roles = {
         storage_id: {
             "Storage Blob Data Owner",
@@ -235,7 +284,8 @@ def cleanup(resource_group: str) -> dict[str, Any]:
         expected_roles,
         runtime_identity["principalId"],
     )
-    deletions = [
+    deletions = [smart_detector] if smart_detector is not None else []
+    deletions.extend([
         item
         for resource_type, name in desired
         if (
@@ -246,12 +296,20 @@ def cleanup(resource_group: str) -> dict[str, Any]:
             )
         )
         is not None
-    ]
+    ])
     for assignment in role_deletions:
         az(["role", "assignment", "delete", "--ids", assignment["id"]])
     deleted = []
     for item in deletions:
-        az(["resource", "delete", "--ids", item["id"]])
+        arguments = ["resource", "delete", "--ids", item["id"]]
+        if (
+            item.get("type", "").casefold()
+            == SMART_DETECTOR_RESOURCE_TYPE.casefold()
+        ):
+            arguments.extend(
+                ["--api-version", SMART_DETECTOR_API_VERSION]
+            )
+        az(arguments)
         deleted.append({"name": item["name"], "resourceId": item["id"]})
     remaining_roles: list[dict[str, Any]] = []
     for attempt in range(CLEANUP_RETRY_ATTEMPTS):
@@ -267,6 +325,10 @@ def cleanup(resource_group: str) -> dict[str, Any]:
             not any(
                 name.casefold() in remaining_names
                 for _, name in desired
+            )
+            and (
+                smart_detector is None
+                or smart_detector["name"].casefold() not in remaining_names
             )
             and not remaining_roles
         ):

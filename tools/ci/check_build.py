@@ -71,10 +71,10 @@ EXPECTED_PACKAGES = {
     "xunit.runner.visualstudio": "4.0.2",
 }
 EXPECTED_FLEX_PROOF_FILE_SHA256 = {
-    "iac/proof/flex/expected-inventory.json": "aec8d92f7b9b21cafa0f61f22b13247bb7461acba662bc11805d2c908817986a",
+    "iac/proof/flex/expected-inventory.json": "8b2cf001999c1591a3e4a8224189480212ed773599099ac981e9fb9b6323a077",
     "iac/proof/flex/main.bicep": "7b2446e5bb0f01742293a50ed7cd3c4bb1bbac221aa6510b1124590ec3fff0e8",
-    "iac/proof/flex/parameters.proof.json": "6e1e165508566f7196310ad3532ba153df3c92394e82d2325613b3c247898c63",
-    "tests/build/test_flex_proof.py": "416bec873b520c70b34c43184af18fb4650fd6438423f744b9b4188d00cf4a88",
+    "iac/proof/flex/parameters.proof.json": "1976bd8d11f99b73d4e3bb8dbaf6ac29b29cbea17cee0f4cab35529f42983c12",
+    "tests/build/test_flex_proof.py": "fd042cfa91cf64a5d7e1cb55183517660c5c55038811a96638576fdff984c1eb",
     "tests/proof/flex/Augur.FlexProof.Tests/Augur.FlexProof.Tests.csproj": "e02205bf64b24062f646e2a67afd6696b8fd8822f2894700a42da72645a89315",
     "tests/proof/flex/Augur.FlexProof.Tests/ProofInvocationTests.cs": "ab2736aee2297b8ee70677af6c582b9788b50903fa1e3bf0eafdf3c708948dcd",
     "tests/proof/flex/Augur.FlexProof.Tests/packages.lock.json": "82f95feeb277d471372005d70ae22a893a3c6870f6391c0cf383ced2a0a48d02",
@@ -83,14 +83,14 @@ EXPECTED_FLEX_PROOF_FILE_SHA256 = {
     "tools/proof/flex/Program.cs": "5f90cebabbb60e4928be984afec8bd70895d54609534a01be252ddc959aa1391",
     "tools/proof/flex/ProofInvocation.cs": "e7ae4380b6b918117a3b07342c5062f65bf00d752014d183890c3e53466e5e45",
     "tools/proof/flex/SyntheticInvocationFunction.cs": "896fb7a41983024585343c73d6b7d733ed8661f5fc14225417de293ca5344b0f",
-    "tools/proof/flex/cleanup.py": "12f9e4eac6f944574cf9d329ab641bff2ad0f86d0dde5957eeee4ef940e189ca",
+    "tools/proof/flex/cleanup.py": "d39f69552b41d51e6d8ec1dd158f829b302520830c37aaed034e25ff9f2fd33b",
     "tools/proof/flex/host.json": "3dac548f4a3724fd99f0f83482bd3464666159b96d5412f10c0f35f2729a1778",
-    "tools/proof/flex/live_probe.py": "c2900cfeefa5549703997d2bc981ca6076892cd95e400fd6df4479f49046f775",
+    "tools/proof/flex/live_probe.py": "551dc3b50de6041b7eb6640f250d952cd73fd389fb51ee29a71cb70fa64a398d",
     "tools/proof/flex/owner_setup.ps1": "4ff01896631793c8ab74c7441393038be1fc07fde8960b48e39ec8eff1eff6ee",
-    "tools/proof/flex/owner_teardown.ps1": "a60c0cd16e09d0b1e0441ecc366421ab8c2609aa055dfe814df43b067a3ce4c5",
+    "tools/proof/flex/owner_teardown.ps1": "55890754c9b08c777a2d00601aae84640aa029e7e3617cd5bab7d4e0ae75111e",
     "tools/proof/flex/package.py": "a5b53e5ecda118c3a1174c520063d13d7160150b0fde560e158e11be35cefaaa",
     "tools/proof/flex/packages.lock.json": "e4cda87376a61829a4559544dc7b0cef3c0631b7aa0d240bb0d2a7bc419d8218",
-    "tools/proof/flex/validate.py": "62647b353aa376d42e2e494de1f0b59bc9ce109ae213f0cf59f691594006fd70",
+    "tools/proof/flex/validate.py": "eefafce41bcca091b0c4a69a7f6e55739a6465da5c9f9ad05c00b9b87efb645b",
 }
 ALLOWED_MODULES = (
     "br/public:avm/res/web/site:0.24.1",
@@ -124,8 +124,8 @@ EXPECTED_PREVIEW_WORKFLOW_SHA256 = (
     "3359a098192ae5edbf54c5b4b"
 )
 EXPECTED_DEPLOY_WORKFLOW_SHA256 = (
-    "8d6a169fe550bb8e5273874d7b0afff283536d"
-    "7208db9b8b096a7d39fea4a8c4"
+    "54a2585e1b8b44724d1a6d21e1fc2af9e7cdd"
+    "055a650f2e5d672a916389fdd4a"
 )
 EXPECTED_BICEP_SOURCE_SHA256 = (
     "e054383c5407a4b42b95656f2eaa3b8292d9d4a"

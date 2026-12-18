@@ -37,6 +37,11 @@ QUEUE_PRIVATE_ENDPOINT_NAME = "pep-tinodo-augur-flex-queue-010"
 NAT_PUBLIC_IP_NAME = "pip-tinodo-monitoring-flex-proof-010"
 NAT_GATEWAY_NAME = "nat-tinodo-monitoring-flex-proof-010"
 NETWORK_SECURITY_GROUP_NAME = "nsg-tinodo-monitoring-flex-proof-010"
+ALERT_RESOURCE_TYPE_PREFIXES = (
+    "microsoft.insights/metricalerts",
+    "microsoft.insights/scheduledqueryrules",
+    "microsoft.alertsmanagement/",
+)
 
 
 class ProbeError(RuntimeError):
@@ -52,6 +57,17 @@ def same_resource_id(actual: Any, expected: str) -> bool:
         isinstance(actual, str)
         and actual.casefold() == expected.casefold()
     )
+
+
+def alert_resources(inventory: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        item
+        for item in inventory
+        if any(
+            item.get("type", "").casefold().startswith(prefix)
+            for prefix in ALERT_RESOURCE_TYPE_PREFIXES
+        )
+    ]
 
 
 def parameters() -> dict[str, str]:
@@ -775,21 +791,7 @@ def verify_inventory(resource_group: str) -> dict[str, Any]:
         resource_type="Microsoft.OperationalInsights/workspaces",
         product="herald",
     )
-    alert_types = (
-        "microsoft.insights/metricalerts",
-        "microsoft.insights/scheduledqueryrules",
-        "microsoft.alertsmanagement/",
-    )
-    alert_count = sum(
-        1
-        for item in inventory
-        if (item.get("tags") or {}).get("product") == PRODUCT
-        and (item.get("tags") or {}).get("purpose") == "flex-proof"
-        and any(
-            item.get("type", "").casefold().startswith(prefix)
-            for prefix in alert_types
-        )
-    )
+    alert_count = len(alert_resources(inventory))
     if alert_count:
         raise ProbeError(f"proof resource group contains {alert_count} alert resources")
     storage = az(
