@@ -64,6 +64,24 @@ class FlexProofTests(unittest.TestCase):
             "--identity-name $IdentityName",
             texts["tools/proof/flex/owner_setup.ps1"],
         )
+        self.assertIn(
+            "repos/$Repository/actions/oidc/customization/sub",
+            setup,
+        )
+        self.assertIn("use_immutable_subject", setup)
+        self.assertIn("sub_claim_prefix", setup)
+        self.assertIn(
+            "github.repository_owner_id",
+            texts[".github/workflows/deploy.yml"],
+        )
+        self.assertIn(
+            "github.repository_id",
+            texts[".github/workflows/deploy.yml"],
+        )
+        self.assertNotIn(
+            'EXPECTED_SUBJECT="repo:${GITHUB_REPOSITORY}',
+            texts[".github/workflows/deploy.yml"],
+        )
 
     def test_flex_proof_package_is_deterministic(self) -> None:
         completed = subprocess.run(
