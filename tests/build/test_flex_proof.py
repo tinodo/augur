@@ -416,8 +416,35 @@ class FlexProofTests(unittest.TestCase):
         self.assertEqual(container["image"], probe.PROBE_IMAGE)
         command = container["command"][-1]
         self.assertIn("az login --identity --client-id runtime-client", command)
+        self.assertIn("az storage queue exists", command)
+        self.assertLess(
+            command.index("az storage queue exists"),
+            command.index("az storage message put"),
+        )
+        self.assertEqual(command.count("az storage message put"), 1)
+        self.assertIn(f"sleep {probe.PROBE_READY_SECONDS}", command)
         self.assertIn("augur|invocation-123", command)
         self.assertEqual(delete_probe.call_count, 2)
+
+    def test_live_probe_does_not_retry_a_failed_probe_attempt(self) -> None:
+        probe = load_tool("live_probe.py")
+        with (
+            mock.patch.object(
+                probe,
+                "run_probe_once",
+                side_effect=probe.ProbeError("ambiguous failure"),
+            ) as run_probe,
+            mock.patch.object(probe.time, "sleep") as sleep,
+        ):
+            with self.assertRaisesRegex(probe.ProbeError, "ambiguous failure"):
+                probe.put_message(
+                    resource_group="rg-proof",
+                    values={},
+                    identity={},
+                    invocation_id="invocation-123",
+                )
+        run_probe.assert_called_once()
+        sleep.assert_not_called()
 
     def test_live_probe_does_not_retry_after_accepting_a_message(self) -> None:
         probe = load_tool("live_probe.py")
