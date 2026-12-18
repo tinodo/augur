@@ -71,10 +71,10 @@ EXPECTED_PACKAGES = {
     "xunit.runner.visualstudio": "4.0.2",
 }
 EXPECTED_FLEX_PROOF_FILE_SHA256 = {
-    "iac/proof/flex/expected-inventory.json": "5bb18eb57626bf5355b2211dc5e937d2f33b9d16744ccfcf8a8a183f3c67eeb2",
-    "iac/proof/flex/main.bicep": "5fd2acf14257e14603da5796e88a284222b20e1294118fdfaf0fa62099d7f2c3",
-    "iac/proof/flex/parameters.proof.json": "0aba3866027b133cee4b2a56303f35d885961435d47e3bccf89d84de41691ef0",
-    "tests/build/test_flex_proof.py": "957d13bd9ba6096cad8e358e759d7d1d941b12cc294532d57500a45721453404",
+    "iac/proof/flex/expected-inventory.json": "aec8d92f7b9b21cafa0f61f22b13247bb7461acba662bc11805d2c908817986a",
+    "iac/proof/flex/main.bicep": "7b2446e5bb0f01742293a50ed7cd3c4bb1bbac221aa6510b1124590ec3fff0e8",
+    "iac/proof/flex/parameters.proof.json": "64ee02dbc4bb5b2ef7926c7018536f2cd254fd6c101cea0d569fa5265fc3d32c",
+    "tests/build/test_flex_proof.py": "f043feeda6a45940c31a7cd35530be12190e7d873169b90462fb5a6ed7b8a70f",
     "tests/proof/flex/Augur.FlexProof.Tests/Augur.FlexProof.Tests.csproj": "e02205bf64b24062f646e2a67afd6696b8fd8822f2894700a42da72645a89315",
     "tests/proof/flex/Augur.FlexProof.Tests/ProofInvocationTests.cs": "ab2736aee2297b8ee70677af6c582b9788b50903fa1e3bf0eafdf3c708948dcd",
     "tests/proof/flex/Augur.FlexProof.Tests/packages.lock.json": "82f95feeb277d471372005d70ae22a893a3c6870f6391c0cf383ced2a0a48d02",
@@ -83,14 +83,14 @@ EXPECTED_FLEX_PROOF_FILE_SHA256 = {
     "tools/proof/flex/Program.cs": "5f90cebabbb60e4928be984afec8bd70895d54609534a01be252ddc959aa1391",
     "tools/proof/flex/ProofInvocation.cs": "e7ae4380b6b918117a3b07342c5062f65bf00d752014d183890c3e53466e5e45",
     "tools/proof/flex/SyntheticInvocationFunction.cs": "896fb7a41983024585343c73d6b7d733ed8661f5fc14225417de293ca5344b0f",
-    "tools/proof/flex/cleanup.py": "fcef8c61bd7cc36ae5f18a70d359e0b4d6335b81c7db5f52fc260a7d7f1d1acd",
+    "tools/proof/flex/cleanup.py": "12f9e4eac6f944574cf9d329ab641bff2ad0f86d0dde5957eeee4ef940e189ca",
     "tools/proof/flex/host.json": "3dac548f4a3724fd99f0f83482bd3464666159b96d5412f10c0f35f2729a1778",
-    "tools/proof/flex/live_probe.py": "17386fdc58108eaf79097a5f9675e414c16d47306a9c4c6037cb697c4f4e282b",
-    "tools/proof/flex/owner_setup.ps1": "6d7c20a0dd2240c557c1d7d4155191e67ef9002f297c48635af4a7fdfdcd9066",
-    "tools/proof/flex/owner_teardown.ps1": "bdf7941444e0adae15d4b2853dacdfac0b5b5f8b327cedbbd408e547c079fcd5",
+    "tools/proof/flex/live_probe.py": "8d4f037ac67ccb228db3866a46584a9dd0ed6f94ed6967e9fa36e908b4c7051a",
+    "tools/proof/flex/owner_setup.ps1": "0344f0f637ba5e2f99a660d80bbc6bd2237713f466bf35becd915c8c7839f2a8",
+    "tools/proof/flex/owner_teardown.ps1": "34d2fc648c2de2e9c83c795ba1868678d1d4cf638009034748e93f7b4d753b30",
     "tools/proof/flex/package.py": "a5b53e5ecda118c3a1174c520063d13d7160150b0fde560e158e11be35cefaaa",
     "tools/proof/flex/packages.lock.json": "e4cda87376a61829a4559544dc7b0cef3c0631b7aa0d240bb0d2a7bc419d8218",
-    "tools/proof/flex/validate.py": "e420395f7cc4a4a7230c0e5abf3828181a31284fa50f65f25bfb5de77ba2a1ee",
+    "tools/proof/flex/validate.py": "85bd646dcc890eb37412aa3701e626d87f03232fc523e0ffd70b3d3e7b15ad6a",
 }
 ALLOWED_MODULES = (
     "br/public:avm/res/web/site:0.24.1",
@@ -124,8 +124,8 @@ EXPECTED_PREVIEW_WORKFLOW_SHA256 = (
     "3359a098192ae5edbf54c5b4b"
 )
 EXPECTED_DEPLOY_WORKFLOW_SHA256 = (
-    "59b4f8874ca0e94beb53275fb9c15444b43de154"
-    "edcdf07454afca3ad58c6d59"
+    "bc84c1b0fd0695be0f5b24c5b78d5065a5239d573"
+    "e4e95e522bc66cdcbccbb54"
 )
 EXPECTED_BICEP_SOURCE_SHA256 = (
     "e054383c5407a4b42b95656f2eaa3b8292d9d4a"
@@ -1304,6 +1304,10 @@ def validate_deploy_workflow(text: str) -> list[str]:
         'test "${actual_type,,}" = "${resource_type,,}"',
         'preflight "log-tinodo-monitoring-proof-010" '
         '"Microsoft.OperationalInsights/workspaces" "herald" required',
+        "vnet-tinodo-monitoring-flex-proof-010",
+        "Microsoft.Network/privateEndpoints",
+        "Microsoft.ContainerInstance/containerGroups",
+        "snet-private-probe",
         'test "$(jq -r \'.[0].tags.role\' <<<"$RUNTIME_IDENTITY")" = "runtime"',
         'test "$(jq -r \'.[0].clientId\' <<<"$RUNTIME_IDENTITY")" '
         '!= "$AZURE_CLIENT_ID"',

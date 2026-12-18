@@ -1,10 +1,21 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "scope": "resourceGroup",
   "product": "augur",
   "functionName": "tinodo-augur-flex-proof-010",
   "queueName": "flex-proof-invocations",
   "identityMode": "existingUserAssigned",
+  "networkMode": "sharedPrivateNetwork",
+  "sharedNetworkOwner": "herald",
+  "privateEndpointServices": [
+    "blob",
+    "queue"
+  ],
+  "probe": {
+    "image": "mcr.microsoft.com/azure-cli@sha256:fc2ba105c07d67414ed306c4c13acddddcd3af2b73d1fd7af42fe48681e6278e",
+    "mode": "oneShotAci",
+    "outbound": "natGateway"
+  },
   "modules": {
     "br/public:avm/res/insights/component:0.6.0": 1,
     "br/public:avm/res/storage/storage-account:0.8.3": 1,

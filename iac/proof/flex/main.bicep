@@ -7,6 +7,12 @@ param functionAppName string
 param appServicePlanName string
 param applicationInsightsName string
 param logAnalyticsName string
+param virtualNetworkName string
+param flexSubnetName string
+param privateEndpointSubnetName string
+param probeSubnetName string
+param blobPrivateDnsZoneName string
+param queuePrivateDnsZoneName string
 param storageBlobDataOwnerRoleId string
 param storageQueueDataContributorRoleId string
 param monitoringMetricsPublisherRoleId string
@@ -14,6 +20,8 @@ param monitoringMetricsPublisherRoleId string
 var product = 'augur'
 var queueName = 'flex-proof-invocations'
 var deploymentStorageContainerName = 'app-package-augur-flex-proof'
+var blobPrivateEndpointName = 'pep-tinodo-augur-flex-blob-010'
+var queuePrivateEndpointName = 'pep-tinodo-augur-flex-queue-010'
 var tags = {
   product: product
   purpose: 'flex-proof'
@@ -21,6 +29,18 @@ var tags = {
 
 resource runtimeIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = {
   name: runtimeIdentityName
+}
+
+resource virtualNetwork 'Microsoft.Network/virtualNetworks@2024-05-01' existing = {
+  name: virtualNetworkName
+}
+
+resource blobPrivateDnsZone 'Microsoft.Network/privateDnsZones@2024-06-01' existing = {
+  name: blobPrivateDnsZoneName
+}
+
+resource queuePrivateDnsZone 'Microsoft.Network/privateDnsZones@2024-06-01' existing = {
+  name: queuePrivateDnsZoneName
 }
 
 resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2023-09-01' existing = {
@@ -49,12 +69,32 @@ module storage 'br/public:avm/res/storage/storage-account:0.8.3' = {
     allowSharedKeyAccess: false
     defaultToOAuthAuthentication: true
     allowBlobPublicAccess: false
-    publicNetworkAccess: 'Enabled'
+    publicNetworkAccess: 'Disabled'
     networkAcls: {
-      bypass: 'AzureServices'
-      defaultAction: 'Allow'
+      bypass: 'None'
+      defaultAction: 'Deny'
     }
     minimumTlsVersion: 'TLS1_2'
+    privateEndpoints: [
+      {
+        name: blobPrivateEndpointName
+        service: 'blob'
+        subnetResourceId: '${virtualNetwork.id}/subnets/${privateEndpointSubnetName}'
+        privateDnsZoneGroupName: 'default'
+        privateDnsZoneResourceIds: [
+          blobPrivateDnsZone.id
+        ]
+      }
+      {
+        name: queuePrivateEndpointName
+        service: 'queue'
+        subnetResourceId: '${virtualNetwork.id}/subnets/${privateEndpointSubnetName}'
+        privateDnsZoneGroupName: 'default'
+        privateDnsZoneResourceIds: [
+          queuePrivateDnsZone.id
+        ]
+      }
+    ]
     blobServices: {
       containers: [
         {
@@ -110,6 +150,7 @@ module functionApp 'br/public:avm/res/web/site:0.15.1' = {
     location: location
     kind: 'functionapp,linux'
     serverFarmResourceId: appServicePlan.id
+    virtualNetworkSubnetId: '${virtualNetwork.id}/subnets/${flexSubnetName}'
     managedIdentities: {
       userAssignedResourceIds: [
         runtimeIdentity.id
@@ -212,3 +253,5 @@ output storageResourceId string = storage.outputs.resourceId
 output queueName string = queueName
 output applicationInsightsResourceId string = applicationInsights.outputs.resourceId
 output logAnalyticsResourceId string = logAnalytics.id
+output virtualNetworkResourceId string = virtualNetwork.id
+output probeSubnetResourceId string = '${virtualNetwork.id}/subnets/${probeSubnetName}'

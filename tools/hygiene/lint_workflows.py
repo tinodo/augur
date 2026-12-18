@@ -230,6 +230,10 @@ def lint_workflow(path: Path, text: str) -> list[str]:
             'test "$(jq \'length\' <<<"$matches")" -le 1',
             'test "${actual_type,,}" = "${resource_type,,}"',
             'log-tinodo-monitoring-proof-010',
+            "vnet-tinodo-monitoring-flex-proof-010",
+            "Microsoft.Network/privateEndpoints",
+            "Microsoft.ContainerInstance/containerGroups",
+            "snet-private-probe",
             'test "$(jq -r \'.[0].tags.role\' <<<"$RUNTIME_IDENTITY")" '
             '= "runtime"',
             'test "$(jq -r \'.[0].clientId\' <<<"$RUNTIME_IDENTITY")" '

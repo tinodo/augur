@@ -258,6 +258,7 @@ jobs:
             resource_type="$2"
             product="$3"
             required="${4:-optional}"
+            role="${5:-}"
             inventory="$(az resource list \
               --resource-group "$PROOF_RESOURCE_GROUP" \
               -o json)"
@@ -273,6 +274,9 @@ jobs:
               test "${actual_type,,}" = "${resource_type,,}"
               test "$(jq -r '.[0].tags.product' <<<"$matches")" = "$product"
               test "$(jq -r '.[0].tags.purpose' <<<"$matches")" = "flex-proof"
+              if [ -n "$role" ]; then
+                test "$(jq -r '.[0].tags.role' <<<"$matches")" = "$role"
+              fi
             fi
           }
           preflight "tinodo-augur-flex-proof-010" "Microsoft.Web/sites" "augur"
@@ -280,6 +284,22 @@ jobs:
           preflight "appi-tinodo-augur-proof-010" "Microsoft.Insights/components" "augur"
           preflight "stinodoaugurp010" "Microsoft.Storage/storageAccounts" "augur"
           preflight "log-tinodo-monitoring-proof-010" "Microsoft.OperationalInsights/workspaces" "herald" required
+          preflight "pep-tinodo-augur-flex-blob-010" "Microsoft.Network/privateEndpoints" "augur"
+          preflight "pep-tinodo-augur-flex-queue-010" "Microsoft.Network/privateEndpoints" "augur"
+          preflight "aci-tinodo-augur-flex-probe-010" "Microsoft.ContainerInstance/containerGroups" "augur" optional "probe"
+          preflight "vnet-tinodo-monitoring-flex-proof-010" "Microsoft.Network/virtualNetworks" "monitoring-autopilot" required "shared-network"
+          preflight "nat-tinodo-monitoring-flex-proof-010" "Microsoft.Network/natGateways" "monitoring-autopilot" required "shared-network"
+          preflight "pip-tinodo-monitoring-flex-proof-010" "Microsoft.Network/publicIPAddresses" "monitoring-autopilot" required "shared-network"
+          preflight "privatelink.blob.core.windows.net" "Microsoft.Network/privateDnsZones" "monitoring-autopilot" required "shared-dns"
+          preflight "privatelink.queue.core.windows.net" "Microsoft.Network/privateDnsZones" "monitoring-autopilot" required "shared-dns"
+          VNET="$(az network vnet show \
+            --resource-group "$PROOF_RESOURCE_GROUP" \
+            --name vnet-tinodo-monitoring-flex-proof-010 \
+            --only-show-errors -o json)"
+          test "$(jq -r '[.subnets[].name] | sort | join(",")' <<<"$VNET")" = "snet-flex-app,snet-private-endpoints,snet-private-probe"
+          test "$(jq -r '.subnets[] | select(.name=="snet-flex-app") | .delegations[0].serviceName' <<<"$VNET")" = "Microsoft.App/environments"
+          test "$(jq -r '.subnets[] | select(.name=="snet-private-probe") | .delegations[0].serviceName' <<<"$VNET")" = "Microsoft.ContainerInstance/containerGroups"
+          test "$(jq -r '.subnets[] | select(.name=="snet-private-probe") | .natGateway.id' <<<"$VNET")" != "null"
           RUNTIME_IDENTITY="$(az identity list \
             --resource-group "$PROOF_RESOURCE_GROUP" \
             -o json | jq \

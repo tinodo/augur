@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -22,12 +23,34 @@ PARAMETERS = ROOT / "iac/proof/flex/parameters.proof.json"
 PRODUCT = "augur"
 QUEUE_NAME = "flex-proof-invocations"
 MESSAGE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
-RBAC_RETRY_ATTEMPTS = 21
+RBAC_RETRY_ATTEMPTS = 3
 RETRY_SECONDS = 30
+PROBE_STATE_ATTEMPTS = 61
+PROBE_STATE_SECONDS = 10
+PROBE_IMAGE = (
+    "mcr.microsoft.com/azure-cli@sha256:"
+    "fc2ba105c07d67414ed306c4c13acddddcd3af2b73d1fd7af42fe48681e6278e"
+)
+PROBE_CONTAINER_GROUP_NAME = "aci-tinodo-augur-flex-probe-010"
+BLOB_PRIVATE_ENDPOINT_NAME = "pep-tinodo-augur-flex-blob-010"
+QUEUE_PRIVATE_ENDPOINT_NAME = "pep-tinodo-augur-flex-queue-010"
+NAT_PUBLIC_IP_NAME = "pip-tinodo-monitoring-flex-proof-010"
+NAT_GATEWAY_NAME = "nat-tinodo-monitoring-flex-proof-010"
 
 
 class ProbeError(RuntimeError):
     pass
+
+
+class ProbeAcceptedError(ProbeError):
+    pass
+
+
+def same_resource_id(actual: Any, expected: str) -> bool:
+    return (
+        isinstance(actual, str)
+        and actual.casefold() == expected.casefold()
+    )
 
 
 def parameters() -> dict[str, str]:
@@ -38,14 +61,14 @@ def parameters() -> dict[str, str]:
     }
 
 
-def az(arguments: list[str]) -> Any:
+def az(arguments: list[str], *, timeout: int = 120) -> Any:
     completed = subprocess.run(
         ["az", *arguments, "--only-show-errors", "-o", "json"],
         cwd=ROOT,
         check=False,
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=timeout,
     )
     if completed.returncode != 0:
         raise ProbeError(
@@ -57,16 +80,152 @@ def az(arguments: list[str]) -> Any:
     return json.loads(completed.stdout)
 
 
-def put_message(
+def az_text(arguments: list[str], *, timeout: int = 120) -> str:
+    completed = subprocess.run(
+        ["az", *arguments, "--only-show-errors"],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if completed.returncode != 0:
+        raise ProbeError(
+            f"Azure CLI command failed: {' '.join(arguments[:3])}: "
+            f"{completed.stderr.strip() or completed.stdout.strip()}"
+        )
+    return completed.stdout.strip()
+
+
+def exact_resource(
+    inventory: list[dict[str, Any]],
+    *,
+    name: str,
+    resource_type: str,
+    product: str = PRODUCT,
+) -> dict[str, Any]:
+    matches = [
+        item
+        for item in inventory
+        if item.get("name", "").casefold() == name.casefold()
+        and item.get("type", "").casefold() == resource_type.casefold()
+    ]
+    if len(matches) != 1:
+        raise ProbeError(
+            f"expected one {resource_type} named {name}; found {len(matches)}"
+        )
+    item = matches[0]
+    tags = item.get("tags") or {}
+    if tags.get("product") != product or tags.get("purpose") != "flex-proof":
+        raise ProbeError(f"resource {name} is not tagged as owned proof")
+    return item
+
+
+def runtime_identity(
+    resource_group: str,
+    values: dict[str, str],
+) -> dict[str, Any]:
+    deployment_client_id = os.environ.get("AZURE_CLIENT_ID", "")
+    if not deployment_client_id:
+        raise ProbeError("AZURE_CLIENT_ID is required for identity verification")
+    identity = az(
+        [
+            "identity",
+            "show",
+            "--resource-group",
+            resource_group,
+            "--name",
+            values["runtimeIdentityName"],
+        ]
+    )
+    if (
+        not isinstance(identity, dict)
+        or identity.get("clientId") == deployment_client_id
+        or identity.get("tags", {}).get("product") != PRODUCT
+        or identity.get("tags", {}).get("purpose") != "flex-proof"
+        or identity.get("tags", {}).get("role") != "runtime"
+        or not isinstance(identity.get("clientId"), str)
+        or not isinstance(identity.get("principalId"), str)
+        or not isinstance(identity.get("id"), str)
+    ):
+        raise ProbeError("the exact separate runtime identity was not found")
+    return identity
+
+
+def probe_resources(resource_group: str) -> list[dict[str, Any]]:
+    value = az(["container", "list", "--resource-group", resource_group])
+    return value if isinstance(value, list) else []
+
+
+def exact_probe_resource(resource_group: str) -> dict[str, Any] | None:
+    matches = [
+        item
+        for item in probe_resources(resource_group)
+        if item.get("name", "").casefold()
+        == PROBE_CONTAINER_GROUP_NAME.casefold()
+    ]
+    if len(matches) > 1:
+        raise ProbeError("multiple exact probe container groups were found")
+    if not matches:
+        return None
+    item = matches[0]
+    tags = item.get("tags") or {}
+    if (
+        tags.get("product") != PRODUCT
+        or tags.get("purpose") != "flex-proof"
+        or tags.get("role") != "probe"
+        or not isinstance(item.get("id"), str)
+    ):
+        raise ProbeError("the existing probe container group is not owned proof")
+    return item
+
+
+def delete_probe_resource(resource_group: str) -> bool:
+    if exact_probe_resource(resource_group) is None:
+        return False
+    az(
+        [
+            "container",
+            "delete",
+            "--resource-group",
+            resource_group,
+            "--name",
+            PROBE_CONTAINER_GROUP_NAME,
+            "--yes",
+        ],
+        timeout=300,
+    )
+    for attempt in range(PROBE_STATE_ATTEMPTS):
+        if exact_probe_resource(resource_group) is None:
+            return True
+        if attempt != PROBE_STATE_ATTEMPTS - 1:
+            time.sleep(PROBE_STATE_SECONDS)
+    raise ProbeError("the exact probe container group did not delete")
+
+
+def probe_command(
+    *,
+    identity_client_id: str,
     storage_account: str,
     invocation_id: str,
-) -> None:
-    message = f"{PRODUCT}|{invocation_id}"
-    last_error: Exception | None = None
-    for attempt in range(RBAC_RETRY_ATTEMPTS):
-        try:
-            az(
+) -> str:
+    inner = " && ".join(
+        (
+            shlex.join(
                 [
+                    "az",
+                    "login",
+                    "--identity",
+                    "--client-id",
+                    identity_client_id,
+                    "--allow-no-subscriptions",
+                    "--output",
+                    "none",
+                ]
+            ),
+            shlex.join(
+                [
+                    "az",
                     "storage",
                     "message",
                     "put",
@@ -77,10 +236,167 @@ def put_message(
                     "--auth-mode",
                     "login",
                     "--content",
-                    message,
+                    f"{PRODUCT}|{invocation_id}",
+                    "--only-show-errors",
+                    "--output",
+                    "none",
+                ]
+            ),
+        )
+    )
+    return f"/bin/sh -c {shlex.quote(inner)}"
+
+
+def run_probe_once(
+    *,
+    resource_group: str,
+    values: dict[str, str],
+    identity: dict[str, Any],
+    invocation_id: str,
+) -> str:
+    virtual_network = az(
+        [
+            "network",
+            "vnet",
+            "show",
+            "--resource-group",
+            resource_group,
+            "--name",
+            values["virtualNetworkName"],
+        ]
+    )
+    subnet_id = (
+        f"{virtual_network['id']}/subnets/{values['probeSubnetName']}"
+    )
+    delete_probe_resource(resource_group)
+    command = probe_command(
+        identity_client_id=identity["clientId"],
+        storage_account=values["storageAccountName"],
+        invocation_id=invocation_id,
+    )
+    created = False
+    message_accepted = False
+    try:
+        az(
+            [
+                "container",
+                "create",
+                "--resource-group",
+                resource_group,
+                "--name",
+                PROBE_CONTAINER_GROUP_NAME,
+                "--location",
+                values["location"],
+                "--image",
+                PROBE_IMAGE,
+                "--os-type",
+                "Linux",
+                "--cpu",
+                "1",
+                "--memory",
+                "1.5",
+                "--restart-policy",
+                "Never",
+                "--subnet",
+                subnet_id,
+                "--ip-address",
+                "Private",
+                "--assign-identity",
+                identity["id"],
+                "--command-line",
+                command,
+                "--tags",
+                f"product={PRODUCT}",
+                "purpose=flex-proof",
+                "role=probe",
+            ],
+            timeout=600,
+        )
+        created = True
+        for attempt in range(PROBE_STATE_ATTEMPTS):
+            group = az(
+                [
+                    "container",
+                    "show",
+                    "--resource-group",
+                    resource_group,
+                    "--name",
+                    PROBE_CONTAINER_GROUP_NAME,
                 ]
             )
-            return
+            containers = group.get("containers") if isinstance(group, dict) else None
+            if not isinstance(containers, list) or len(containers) != 1:
+                raise ProbeError("probe container group has an unexpected shape")
+            current = (
+                containers[0]
+                .get("instanceView", {})
+                .get("currentState", {})
+            )
+            exit_code = current.get("exitCode")
+            state = current.get("state")
+            if isinstance(exit_code, int):
+                if exit_code == 0:
+                    message_accepted = True
+                logs = az_text(
+                    [
+                        "container",
+                        "logs",
+                        "--resource-group",
+                        resource_group,
+                        "--name",
+                        PROBE_CONTAINER_GROUP_NAME,
+                        "--container-name",
+                        containers[0].get("name", PROBE_CONTAINER_GROUP_NAME),
+                    ]
+                )
+                if exit_code != 0:
+                    raise ProbeError(
+                        "private probe container failed with "
+                        f"exitCode={exit_code}: {logs[-2000:]}"
+                    )
+                return logs
+            if group.get("instanceView", {}).get("state") == "Failed":
+                raise ProbeError(f"private probe container failed in {state}")
+            if attempt != PROBE_STATE_ATTEMPTS - 1:
+                time.sleep(PROBE_STATE_SECONDS)
+        raise ProbeError("private probe container did not terminate")
+    except ProbeError as error:
+        if message_accepted:
+            raise ProbeAcceptedError(
+                "the queue message was accepted but probe evidence is incomplete"
+            ) from error
+        raise
+    finally:
+        try:
+            if created or exact_probe_resource(resource_group) is not None:
+                delete_probe_resource(resource_group)
+        except ProbeError as error:
+            if message_accepted:
+                raise ProbeAcceptedError(
+                    "the queue message was accepted but probe cleanup failed"
+                ) from error
+            raise
+
+
+def put_message(
+    *,
+    resource_group: str,
+    values: dict[str, str],
+    identity: dict[str, Any],
+    invocation_id: str,
+) -> tuple[str, int]:
+    last_error: Exception | None = None
+    for attempt in range(RBAC_RETRY_ATTEMPTS):
+        try:
+            logs = run_probe_once(
+                resource_group=resource_group,
+                values=values,
+                identity=identity,
+                invocation_id=invocation_id,
+            )
+            return logs, attempt + 1
+        except ProbeAcceptedError:
+            raise
         except ProbeError as error:
             last_error = error
             if attempt != RBAC_RETRY_ATTEMPTS - 1:
@@ -184,55 +500,248 @@ def wait_for_telemetry(
     )
 
 
-def verify_inventory(resource_group: str) -> dict[str, Any]:
-    values = parameters()
-    deployment_client_id = os.environ.get("AZURE_CLIENT_ID", "")
-    if not deployment_client_id:
-        raise ProbeError("AZURE_CLIENT_ID is required for inventory verification")
-    identity = az(
+def verify_network(
+    resource_group: str,
+    values: dict[str, str],
+) -> dict[str, Any]:
+    virtual_network = az(
         [
-            "identity",
+            "network",
+            "vnet",
             "show",
             "--resource-group",
             resource_group,
             "--name",
-            values["runtimeIdentityName"],
+            values["virtualNetworkName"],
         ]
     )
     if (
-        not isinstance(identity, dict)
-        or identity.get("clientId") == deployment_client_id
-        or identity.get("tags", {}).get("product") != PRODUCT
-        or identity.get("tags", {}).get("purpose") != "flex-proof"
-        or identity.get("tags", {}).get("role") != "runtime"
+        virtual_network.get("tags", {}).get("product")
+        != "monitoring-autopilot"
+        or virtual_network.get("tags", {}).get("purpose") != "flex-proof"
+        or virtual_network.get("tags", {}).get("role") != "shared-network"
     ):
-        raise ProbeError("the exact separate runtime identity was not found")
-    expected = (
+        raise ProbeError("the shared virtual network is not owned proof")
+    subnet_by_name = {
+        subnet.get("name"): subnet
+        for subnet in virtual_network.get("subnets", [])
+        if isinstance(subnet, dict)
+    }
+    expected_subnets = {
+        values["flexSubnetName"]: ("10.210.1.0/24", "Microsoft.App/environments"),
+        values["privateEndpointSubnetName"]: ("10.210.2.0/24", None),
+        values["probeSubnetName"]: (
+            "10.210.3.0/24",
+            "Microsoft.ContainerInstance/containerGroups",
+        ),
+    }
+    if set(subnet_by_name) != set(expected_subnets):
+        raise ProbeError("the shared virtual network subnet set differs")
+    for name, (prefix, delegation_service) in expected_subnets.items():
+        subnet = subnet_by_name[name]
+        if subnet.get("addressPrefix") != prefix:
+            raise ProbeError(f"subnet {name} has an unexpected address space")
+        if delegation_service is None:
+            if subnet.get("privateEndpointNetworkPolicies") != "Disabled":
+                raise ProbeError(
+                    "the private endpoint subnet does not disable network policies"
+                )
+            continue
+        services = {
+            delegation.get("serviceName")
+            for delegation in subnet.get("delegations", [])
+        }
+        if services != {delegation_service}:
+            raise ProbeError(f"subnet {name} has an unexpected delegation")
+    probe_subnet = subnet_by_name[values["probeSubnetName"]]
+    expected_nat_gateway_id = (
+        f"{az(['group', 'show', '--name', resource_group])['id']}"
+        f"/providers/Microsoft.Network/natGateways/{NAT_GATEWAY_NAME}"
+    )
+    if not same_resource_id(
+        (probe_subnet.get("natGateway") or {}).get("id"),
+        expected_nat_gateway_id,
+    ):
+        raise ProbeError("the probe subnet is not bound to the proof NAT gateway")
+    public_ip = az(
+        [
+            "network",
+            "public-ip",
+            "show",
+            "--resource-group",
+            resource_group,
+            "--name",
+            NAT_PUBLIC_IP_NAME,
+        ]
+    )
+    if (
+        public_ip.get("sku", {}).get("name") != "Standard"
+        or public_ip.get("publicIPAllocationMethod") != "Static"
+        or public_ip.get("publicIPAddressVersion") != "IPv4"
+    ):
+        raise ProbeError("the NAT public IP differs from the proof")
+    nat_gateway = az(
+        [
+            "network",
+            "nat",
+            "gateway",
+            "show",
+            "--resource-group",
+            resource_group,
+            "--name",
+            NAT_GATEWAY_NAME,
+        ]
+    )
+    public_ip_ids = [
+        item.get("id") for item in nat_gateway.get("publicIpAddresses", [])
+    ]
+    if (
+        len(public_ip_ids) != 1
+        or not same_resource_id(public_ip_ids[0], public_ip["id"])
+    ):
+        raise ProbeError("the NAT gateway is not bound to the proof public IP")
+    for zone_name in (
+        values["blobPrivateDnsZoneName"],
+        values["queuePrivateDnsZoneName"],
+    ):
+        links = az(
+            [
+                "network",
+                "private-dns",
+                "link",
+                "vnet",
+                "list",
+                "--resource-group",
+                resource_group,
+                "--zone-name",
+                zone_name,
+            ]
+        )
+        if (
+            not isinstance(links, list)
+            or len(links) != 1
+            or links[0].get("name") != f"lnk-{values['virtualNetworkName']}"
+            or not same_resource_id(
+                (links[0].get("virtualNetwork") or {}).get("id"),
+                virtual_network["id"],
+            )
+            or links[0].get("registrationEnabled") is not False
+        ):
+            raise ProbeError(f"private DNS link differs for {zone_name}")
+    return {
+        "virtualNetworkResourceId": virtual_network["id"],
+        "probeSubnetResourceId": (
+            f"{virtual_network['id']}/subnets/{values['probeSubnetName']}"
+        ),
+        "natGatewayResourceId": nat_gateway["id"],
+    }
+
+
+def verify_private_endpoints(
+    resource_group: str,
+    private_endpoint_subnet_id: str,
+) -> None:
+    for name, service in (
+        (BLOB_PRIVATE_ENDPOINT_NAME, "blob"),
+        (QUEUE_PRIVATE_ENDPOINT_NAME, "queue"),
+    ):
+        endpoint = az(
+            [
+                "network",
+                "private-endpoint",
+                "show",
+                "--resource-group",
+                resource_group,
+                "--name",
+                name,
+            ]
+        )
+        if (
+            endpoint.get("tags", {}).get("product") != PRODUCT
+            or endpoint.get("tags", {}).get("purpose") != "flex-proof"
+            or not same_resource_id(
+                (endpoint.get("subnet") or {}).get("id"),
+                private_endpoint_subnet_id,
+            )
+            or endpoint.get("provisioningState") != "Succeeded"
+        ):
+            raise ProbeError(f"private endpoint {name} differs from the proof")
+        connections = endpoint.get("privateLinkServiceConnections") or []
+        if (
+            len(connections) != 1
+            or connections[0].get("groupIds") != [service]
+            or connections[0].get("privateLinkServiceConnectionState", {}).get(
+                "status"
+            )
+            != "Approved"
+        ):
+            raise ProbeError(f"private endpoint {name} is not approved")
+
+
+def verify_inventory(resource_group: str) -> dict[str, Any]:
+    values = parameters()
+    identity = runtime_identity(resource_group, values)
+    inventory = az(["resource", "list", "--resource-group", resource_group])
+    if not isinstance(inventory, list):
+        raise ProbeError("resource inventory is not a list")
+    product_resources = (
         ("Microsoft.Web/sites", values["functionAppName"]),
         ("Microsoft.Web/serverfarms", values["appServicePlanName"]),
         ("Microsoft.Insights/components", values["applicationInsightsName"]),
         ("Microsoft.Storage/storageAccounts", values["storageAccountName"]),
+        ("Microsoft.Network/privateEndpoints", BLOB_PRIVATE_ENDPOINT_NAME),
+        ("Microsoft.Network/privateEndpoints", QUEUE_PRIVATE_ENDPOINT_NAME),
     )
-    inventory = az(["resource", "list", "--resource-group", resource_group])
-    if not isinstance(inventory, list):
-        raise ProbeError("resource inventory is not a list")
-    selected: list[dict[str, Any]] = []
-    for resource_type, name in expected:
-        matches = [
-            item
-            for item in inventory
-            if item.get("name") == name
-            and item.get("type", "").casefold() == resource_type.casefold()
-        ]
-        if len(matches) != 1:
-            raise ProbeError(
-                f"expected one {resource_type} named {name}; found {len(matches)}"
-            )
-        item = matches[0]
-        tags = item.get("tags") or {}
-        if tags.get("product") != PRODUCT or tags.get("purpose") != "flex-proof":
-            raise ProbeError(f"resource {name} is not tagged as owned proof")
-        selected.append({"name": name, "type": resource_type})
+    selected = [
+        {
+            "name": exact_resource(
+                inventory,
+                name=name,
+                resource_type=resource_type,
+            )["name"],
+            "type": resource_type,
+        }
+        for resource_type, name in product_resources
+    ]
+    shared_resources = (
+        (
+            "Microsoft.Network/virtualNetworks",
+            values["virtualNetworkName"],
+            "shared-network",
+        ),
+        ("Microsoft.Network/natGateways", NAT_GATEWAY_NAME, "shared-network"),
+        (
+            "Microsoft.Network/publicIPAddresses",
+            NAT_PUBLIC_IP_NAME,
+            "shared-network",
+        ),
+        (
+            "Microsoft.Network/privateDnsZones",
+            values["blobPrivateDnsZoneName"],
+            "shared-dns",
+        ),
+        (
+            "Microsoft.Network/privateDnsZones",
+            values["queuePrivateDnsZoneName"],
+            "shared-dns",
+        ),
+    )
+    for resource_type, name, role in shared_resources:
+        shared = exact_resource(
+            inventory,
+            name=name,
+            resource_type=resource_type,
+            product="monitoring-autopilot",
+        )
+        if shared.get("tags", {}).get("role") != role:
+            raise ProbeError(f"shared resource {name} has an unexpected role")
+        selected.append({"name": shared["name"], "type": resource_type})
+    exact_resource(
+        inventory,
+        name=values["logAnalyticsName"],
+        resource_type="Microsoft.OperationalInsights/workspaces",
+        product="herald",
+    )
     alert_types = (
         "microsoft.insights/metricalerts",
         "microsoft.insights/scheduledqueryrules",
@@ -261,12 +770,16 @@ def verify_inventory(resource_group: str) -> dict[str, Any]:
             values["storageAccountName"],
         ]
     )
+    network_rules = storage.get("networkRuleSet") or {}
     if (
         storage.get("allowSharedKeyAccess") is not False
         or storage.get("allowBlobPublicAccess") is not False
         or storage.get("minimumTlsVersion") != "TLS1_2"
+        or storage.get("publicNetworkAccess") != "Disabled"
+        or network_rules.get("defaultAction") != "Deny"
+        or network_rules.get("bypass") != "None"
     ):
-        raise ProbeError("live storage is not identity-only and TLS-restricted")
+        raise ProbeError("live storage is not private, identity-only, and TLS-restricted")
     storage_id = storage["id"]
     storage_roles = az(
         [
@@ -348,6 +861,23 @@ def verify_inventory(resource_group: str) -> dict[str, Any]:
     )
     if app.get("httpsOnly") is not True:
         raise ProbeError("live function app does not require HTTPS")
+    network = verify_network(resource_group, values)
+    flex_subnet_id = (
+        f"{network['virtualNetworkResourceId']}/subnets/{values['flexSubnetName']}"
+    )
+    private_endpoint_subnet_id = (
+        f"{network['virtualNetworkResourceId']}/subnets/"
+        f"{values['privateEndpointSubnetName']}"
+    )
+    if not same_resource_id(
+        app.get("virtualNetworkSubnetId"),
+        flex_subnet_id,
+    ):
+        raise ProbeError("live function app is not integrated with the proof subnet")
+    verify_private_endpoints(
+        resource_group,
+        private_endpoint_subnet_id,
+    )
     app_identity = az(
         [
             "functionapp",
@@ -362,14 +892,19 @@ def verify_inventory(resource_group: str) -> dict[str, Any]:
     user_assigned = app_identity.get("userAssignedIdentities") or {}
     if len(user_assigned) != 1 or identity.get("id") not in user_assigned:
         raise ProbeError("function app does not have exactly the proof identity")
+    if exact_probe_resource(resource_group) is not None:
+        raise ProbeError("the one-shot probe container group remains after probing")
     return {
         "identityResourceId": identity["id"],
         "resources": selected,
         "storageIdentityOnly": True,
+        "storagePrivateAccess": True,
         "storageRoles": storage_role_names,
         "telemetryRoles": metrics_role_names,
         "planSku": "FC1",
         "alertResourceCount": 0,
+        "network": network,
+        "probeContainerDeleted": True,
     }
 
 
@@ -384,7 +919,7 @@ def verify(
     if not MESSAGE_PATTERN.fullmatch(invocation_id):
         raise ProbeError("invocation ID must be a bounded ASCII token")
     probe_started_at = datetime.now(timezone.utc).replace(microsecond=0)
-    storage_account = values["storageAccountName"]
+    identity = runtime_identity(resource_group, values)
     storage = az(
         [
             "storage",
@@ -393,7 +928,7 @@ def verify(
             "--resource-group",
             resource_group,
             "--name",
-            storage_account,
+            values["storageAccountName"],
         ]
     )
     queue_endpoint = storage["primaryEndpoints"]["queue"]
@@ -403,7 +938,12 @@ def verify(
             "unauthenticated queue access was not rejected: "
             f"status={rejected_status}"
         )
-    put_message(storage_account, invocation_id)
+    probe_logs, probe_attempts = put_message(
+        resource_group=resource_group,
+        values=values,
+        identity=identity,
+        invocation_id=invocation_id,
+    )
     workspace = az(
         [
             "monitor",
@@ -425,7 +965,7 @@ def verify(
     )
     inventory = verify_inventory(resource_group)
     return {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "product": PRODUCT,
         "invocationId": invocation_id,
         "probeStartedAt": probe_started_at.isoformat(),
@@ -435,6 +975,10 @@ def verify(
         "requestCount": request_count,
         "operationIds": operation_ids,
         "unauthorizedStatus": rejected_status,
+        "probeContainerGroupName": PROBE_CONTAINER_GROUP_NAME,
+        "probeContainerImage": PROBE_IMAGE,
+        "probeAttempts": probe_attempts,
+        "probeLogBytes": len(probe_logs.encode("utf-8")),
         "inventory": inventory,
     }
 
