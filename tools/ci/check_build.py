@@ -102,12 +102,16 @@ EXPECTED_WORKFLOWS = {
     "preview.yml",
     "validate.yml",
     "deploy.yml",
+    "docs.yml",
 }
 ALLOWED_ACTIONS = {
     "actions/checkout",
+    "actions/configure-pages",
+    "actions/deploy-pages",
     "actions/download-artifact",
     "actions/setup-dotnet",
     "actions/upload-artifact",
+    "actions/upload-pages-artifact",
     "azure/login",
 }
 EXPECTED_PYYAML_VERSION = "6.0.3"
@@ -126,6 +130,10 @@ EXPECTED_PREVIEW_WORKFLOW_SHA256 = (
 EXPECTED_DEPLOY_WORKFLOW_SHA256 = (
     "54a2585e1b8b44724d1a6d21e1fc2af9e7cdd"
     "055a650f2e5d672a916389fdd4a"
+)
+EXPECTED_DOCS_WORKFLOW_SHA256 = (
+    "43286812d17a3921c149c4ebed990e5283a7359"
+    "fc6c772b49ab7fd63d0d1ca95"
 )
 EXPECTED_BICEP_SOURCE_SHA256 = (
     "e054383c5407a4b42b95656f2eaa3b8292d9d4a"
@@ -188,8 +196,11 @@ ALLOWED_CHANGE_PREFIXES = (
     "tools/hygiene/",
     "tools/github/",
     "docs/security/",
+    "docs/site/",
+    "tools/docs/",
     "tests/hygiene/",
     "tests/workflows/",
+    "tests/docs/",
     "tests/github/",
     "tests/build/",
     "tests/proof/flex/",
@@ -205,11 +216,13 @@ ALLOWED_CHANGE_FILES = {
     "Augur.sln",
     "Augur.slnx",
     "packages.lock.json",
+    "README.md",
 }
 PROTECTED_POLICY_PATHS = {
     ".github/workflows/preview.yml",
     ".github/workflows/validate.yml",
     ".github/workflows/deploy.yml",
+    ".github/workflows/docs.yml",
     "tools/ci/check_build.py",
     "tools/ci/check_preview.py",
     "tools/ci/test_check_open_prs.py",
@@ -1060,6 +1073,117 @@ def validate_pr_workflow(text: str) -> list[str]:
     return validate_preview_workflow(text)
 
 
+def validate_docs_workflow(text: str) -> list[str]:
+    document, problems = load_workflow(text)
+    if document is None:
+        return problems
+    if canonical_sha256(document) != EXPECTED_DOCS_WORKFLOW_SHA256:
+        problems.append(
+            "documentation workflow structure differs from the reviewed policy"
+        )
+    if workflow_triggers(document) != {"push", "workflow_dispatch"}:
+        problems.append(
+            "documentation workflow triggers are not exactly push and workflow_dispatch"
+        )
+    triggers = document.get("on")
+    if (
+        not isinstance(triggers, dict)
+        or triggers.get("push") != {"branches": ["main"]}
+    ):
+        problems.append(
+            "documentation workflow push scope is not exactly main"
+        )
+    if document.get("permissions") != {"contents": "read"}:
+        problems.append(
+            "documentation workflow top-level permissions differ from contents: read"
+        )
+    if document.get("concurrency") != {
+        "group": "pages",
+        "cancel-in-progress": "false",
+    }:
+        problems.append(
+            "documentation workflow concurrency is not serialized for Pages"
+        )
+    jobs = workflow_jobs(document)
+    if set(jobs) != {"build", "deploy"}:
+        problems.append(
+            "documentation workflow jobs are not exactly build and deploy"
+        )
+    build = jobs.get("build", {})
+    deploy = jobs.get("deploy", {})
+    if "permissions" in build or "environment" in build:
+        problems.append(
+            "documentation build crosses the Pages identity boundary"
+        )
+    if deploy.get("needs") != "build":
+        problems.append("documentation deploy is not gated by the build")
+    if deploy.get("environment") != "github-pages":
+        problems.append(
+            "documentation deploy does not use the github-pages environment"
+        )
+    if deploy.get("permissions") != {
+        "pages": "write",
+        "id-token": "write",
+    }:
+        problems.append(
+            "documentation deploy permissions differ from the Pages boundary"
+        )
+    if workflow_secret_refs(document):
+        problems.append("documentation workflow references a secret")
+    checkouts = [
+        step
+        for _, step in workflow_steps(document)
+        if isinstance(step.get("uses"), str)
+        and step["uses"].startswith("actions/checkout@")
+    ]
+    if not checkouts or any(
+        not isinstance(step.get("with"), dict)
+        or step["with"].get("persist-credentials") != "false"
+        for step in checkouts
+    ):
+        problems.append(
+            "documentation checkout persists credentials or is missing"
+        )
+    scripts = workflow_run_scripts(document)
+    if scripts != [
+        "python -B -m unittest discover -q -s tests/docs -p 'test_*.py'"
+    ]:
+        problems.append(
+            "documentation workflow runs an unexpected script or omits site validation"
+        )
+    actions = {
+        step.get("uses")
+        for _, step in workflow_steps(document)
+        if isinstance(step.get("uses"), str)
+    }
+    expected_actions = {
+        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d",
+        "actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf",
+        "actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346",
+    }
+    if actions != expected_actions:
+        problems.append(
+            "documentation workflow action set differs from the reviewed Pages boundary"
+        )
+    uploads = [
+        step
+        for _, step in workflow_steps(document)
+        if step.get("uses")
+        == "actions/upload-pages-artifact@"
+        "184611a949513b20f61dfa428290541c8711cfdf"
+    ]
+    if (
+        len(uploads) != 1
+        or uploads[0].get("with") != {"path": "docs/site"}
+    ):
+        problems.append(
+            "documentation workflow does not upload exactly docs/site"
+        )
+    problems.extend(validate_action_steps("<documentation workflow>", document))
+    return problems
+
+
 def validate_deploy_workflow(text: str) -> list[str]:
     document, problems = load_workflow(text)
     if document is None:
@@ -1351,6 +1475,7 @@ def validate_workflows() -> list[str]:
         ("preview.yml", validate_preview_workflow),
         ("validate.yml", validate_trusted_workflow),
         ("deploy.yml", validate_deploy_workflow),
+        ("docs.yml", validate_docs_workflow),
     )
     for filename, validator in specifications:
         path = ROOT / ".github/workflows" / filename
