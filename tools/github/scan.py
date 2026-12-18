@@ -122,6 +122,12 @@ PUBLIC_AZURE_BUILT_IN_ROLE_IDS = frozenset(
         ("3913510d", "42f4", "4e42", "8a64", "420c390055eb"),
     )
 )
+PUBLIC_AZURE_DNS_ZONES = frozenset(
+    {
+        "privatelink.blob.core.windows.net",
+        "privatelink.queue.core.windows.net",
+    }
+)
 
 
 class ScanError(RuntimeError):
@@ -291,7 +297,10 @@ def scan_text(
         findings.append(f"{where}: e-mail address in tracked text")
     if ARM_RESOURCE_ID.search(text):
         findings.append(f"{where}: Azure resource identifier")
-    if AZURE_HOSTNAME.search(text):
+    if any(
+        match.group(0).casefold() not in PUBLIC_AZURE_DNS_ZONES
+        for match in AZURE_HOSTNAME.finditer(text)
+    ):
         findings.append(f"{where}: Azure resource hostname")
     for label, pattern in TOKEN_PATTERNS:
         if pattern.search(text):
@@ -462,9 +471,17 @@ def scan_revision(
 
 def self_test() -> None:
     words = ["private-example-word"]
-    clean = scan_text("A normal public sentence.", "test", words)
-    if clean:
-        raise ScanError(f"clean test failed: {clean}")
+    clean = (
+        "A normal public sentence.",
+        "privatelink.blob.core.windows.net",
+        "privatelink.queue.core.windows.net",
+    )
+    findings = [
+        scan_text(value, "test", words)
+        for value in clean
+    ]
+    if any(findings):
+        raise ScanError(f"clean test failed: {findings}")
     negative = [
         "C:" + BACKSLASH + "Users" + BACKSLASH + "someone",
         BACKSLASH + BACKSLASH + "server" + BACKSLASH + "share",
@@ -477,6 +494,7 @@ def self_test() -> None:
         "private-example-word",
         "held" + "-out canary",
         "owner" + " said",
+        "account.blob.core.windows.net",
     ]
     labels = [scan_text(value, "test", words) for value in negative]
     if any(not value for value in labels):
