@@ -74,7 +74,7 @@ EXPECTED_FLEX_PROOF_FILE_SHA256 = {
     "iac/proof/flex/expected-inventory.json": "8b2cf001999c1591a3e4a8224189480212ed773599099ac981e9fb9b6323a077",
     "iac/proof/flex/main.bicep": "7b2446e5bb0f01742293a50ed7cd3c4bb1bbac221aa6510b1124590ec3fff0e8",
     "iac/proof/flex/parameters.proof.json": "1976bd8d11f99b73d4e3bb8dbaf6ac29b29cbea17cee0f4cab35529f42983c12",
-    "tests/build/test_flex_proof.py": "cff0e94bdf2aa88c2a1ec29f8481e0880916d2385e692b5a5c0cdf770b5d5dfa",
+    "tests/build/test_flex_proof.py": "911684d92df6309cdbac92a6967885502944be5cb5ea415f3328e8fe69bb1dec",
     "tests/proof/flex/Augur.FlexProof.Tests/Augur.FlexProof.Tests.csproj": "e02205bf64b24062f646e2a67afd6696b8fd8822f2894700a42da72645a89315",
     "tests/proof/flex/Augur.FlexProof.Tests/ProofInvocationTests.cs": "ab2736aee2297b8ee70677af6c582b9788b50903fa1e3bf0eafdf3c708948dcd",
     "tests/proof/flex/Augur.FlexProof.Tests/packages.lock.json": "82f95feeb277d471372005d70ae22a893a3c6870f6391c0cf383ced2a0a48d02",
@@ -85,12 +85,12 @@ EXPECTED_FLEX_PROOF_FILE_SHA256 = {
     "tools/proof/flex/SyntheticInvocationFunction.cs": "896fb7a41983024585343c73d6b7d733ed8661f5fc14225417de293ca5344b0f",
     "tools/proof/flex/cleanup.py": "d39f69552b41d51e6d8ec1dd158f829b302520830c37aaed034e25ff9f2fd33b",
     "tools/proof/flex/host.json": "3d7d9bdda35a1cbf9ef729d304e075cf64cc47cbf45b35610085e1b8fbf1e902",
-    "tools/proof/flex/live_probe.py": "bc652c5d45229711e4d53bdc8fae9cb2b9cc7b724dca057f2bab8221b4143c29",
+    "tools/proof/flex/live_probe.py": "43e7e4b15173b8f08ce25fa0766629329b1f4b313c36525879cfa069cb93bcff",
     "tools/proof/flex/owner_setup.ps1": "4ff01896631793c8ab74c7441393038be1fc07fde8960b48e39ec8eff1eff6ee",
     "tools/proof/flex/owner_teardown.ps1": "55890754c9b08c777a2d00601aae84640aa029e7e3617cd5bab7d4e0ae75111e",
     "tools/proof/flex/package.py": "a5b53e5ecda118c3a1174c520063d13d7160150b0fde560e158e11be35cefaaa",
     "tools/proof/flex/packages.lock.json": "e4cda87376a61829a4559544dc7b0cef3c0631b7aa0d240bb0d2a7bc419d8218",
-    "tools/proof/flex/validate.py": "5d94710c1306dcb2cd8e3e55aefb3352a5fdba3144db959e0ab9b1d54c9c8eec",
+    "tools/proof/flex/validate.py": "a2c065007a4f38a6d1c5d2ae24f224b386ac6dd5ee8d790652f5bdaca625dfc8",
 }
 ALLOWED_MODULES = (
     "br/public:avm/res/web/site:0.24.1",

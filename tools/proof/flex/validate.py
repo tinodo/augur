@@ -312,6 +312,8 @@ def validate_tooling() -> list[str]:
         or '"--assign-identity"' in probe_text
         or '"--command-line"' in probe_text
         or '"--tags"' in probe_text
+        or '"--include-inherited"' in probe_text
+        or '"--fill-principal-name"' in probe_text
         or "NETWORK_SECURITY_GROUP_NAME" not in probe_text
         or "networkSecurityGroup" not in probe_text
         or "delete_probe_resource" not in probe_text

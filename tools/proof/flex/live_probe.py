@@ -950,10 +950,6 @@ def verify_inventory(resource_group: str) -> dict[str, Any]:
             identity["principalId"],
             "--scope",
             storage_id,
-            "--include-inherited",
-            "false",
-            "--fill-principal-name",
-            "false",
         ]
     )
     storage_role_names = sorted(
@@ -985,10 +981,6 @@ def verify_inventory(resource_group: str) -> dict[str, Any]:
             identity["principalId"],
             "--scope",
             app_insights["id"],
-            "--include-inherited",
-            "false",
-            "--fill-principal-name",
-            "false",
         ]
     )
     metrics_role_names = sorted(
