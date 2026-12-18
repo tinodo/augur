@@ -51,8 +51,8 @@ EXPECTED_MODULES = {
 EXPECTED_PARAMETERS = {
     "location": "eastus2",
     "runtimeIdentityName": "uami-tinodo-augur-flex-runtime-010",
-    "storageAccountName": "stinodoaugurp010",
-    "functionAppName": "tinodo-augur-flex-proof-010",
+    "storageAccountName": "stinodoaugurp0101044bc",
+    "functionAppName": "tinodo-augur-flex-proof-010-1044bc",
     "appServicePlanName": "asp-tinodo-augur-proof-010",
     "applicationInsightsName": "appi-tinodo-augur-proof-010",
     "logAnalyticsName": "log-tinodo-monitoring-proof-010",
@@ -67,7 +67,7 @@ EXPECTED_INVENTORY = {
     "schemaVersion": 2,
     "scope": "resourceGroup",
     "product": "augur",
-    "functionName": "tinodo-augur-flex-proof-010",
+    "functionName": "tinodo-augur-flex-proof-010-1044bc",
     "queueName": QUEUE_NAME,
     "identityMode": "existingUserAssigned",
     "networkMode": "sharedPrivateNetwork",
@@ -227,6 +227,9 @@ def validate_source() -> list[str]:
     if (
         "AddApplicationInsightsTelemetryWorkerService" not in program_text
         or "ConfigureFunctionsApplicationInsights" not in program_text
+        or "LoggerFilterOptions" not in program_text
+        or "ApplicationInsightsLoggerProvider" not in program_text
+        or "options.Rules.Remove(toRemove)" not in program_text
     ):
         problems.append("proof does not publish worker telemetry")
     combined = "\n".join(
@@ -252,6 +255,7 @@ def validate_source() -> list[str]:
         .get("applicationInsights", {})
         .get("samplingSettings", {})
     )
+    log_levels = host.get("logging", {}).get("logLevel", {})
     if host.get("version") != "2.0" or queues != {
         "batchSize": 1,
         "maxDequeueCount": 1,
@@ -261,6 +265,12 @@ def validate_source() -> list[str]:
         problems.append("proof host queue bounds differ")
     if sampling.get("isEnabled") is not False:
         problems.append("proof telemetry sampling is enabled")
+    if log_levels != {
+        "default": "Warning",
+        "Function": "Information",
+        "Host.Results": "Information",
+    }:
+        problems.append("proof host log levels differ")
     return problems
 
 
@@ -291,16 +301,30 @@ def validate_tooling() -> list[str]:
         or "rejected_status not in {401, 403}" not in probe_text
         or "workerTraceCount" not in probe_text
         or "requestCount" not in probe_text
-        or '"container",\n                "create"' not in probe_text
+        or '"container",\n                    "create"' not in probe_text
         or PROBE_IMAGE.rsplit(":", 1)[1] not in probe_text
-        or '"--assign-identity"' not in probe_text
+        or '"--file"' not in probe_text
+        or '"apiVersion": PROBE_API_VERSION' not in probe_text
+        or '"type": "Microsoft.ContainerInstance/containerGroups"' not in probe_text
+        or '"userAssignedIdentities"' not in probe_text
         or '"--client-id"' not in probe_text
-        or '"--subnet"' not in probe_text
-        or '"--ip-address"' not in probe_text
+        or '"subnetIds": [{"id": subnet_id}]' not in probe_text
+        or '"--assign-identity"' in probe_text
+        or '"--command-line"' in probe_text
+        or '"--tags"' in probe_text
+        or '"--include-inherited"' in probe_text
+        or '"--fill-principal-name"' in probe_text
+        or "NETWORK_SECURITY_GROUP_NAME" not in probe_text
+        or "networkSecurityGroup" not in probe_text
         or "delete_probe_resource" not in probe_text
         or "ProbeAcceptedError" not in probe_text
         or "probeContainerDeleted" not in probe_text
+        or "refresh_github_oidc_login" not in probe_text
+        or "ACTIONS_ID_TOKEN_REQUEST_URL" not in probe_text
+        or "OIDC_REFRESH_ATTEMPT_INTERVAL" not in probe_text
+        or "isinstance(document, list)" not in probe_text
         or "join kind=inner worker on OperationId" not in probe_text
+        or "parse_operation_ids" not in probe_text
         or '"operationIds": operation_ids' not in probe_text
         or '"probeStartedAt": probe_started_at.isoformat()' not in probe_text
         or "--assignee-object-id" not in probe_text

@@ -42,10 +42,10 @@ $Inventory = @(az resource list `
     --resource-group $ResourceGroup `
     --output json | ConvertFrom-Json)
 $OwnedProofNames = @(
-    "tinodo-augur-flex-proof-010",
+    "tinodo-augur-flex-proof-010-1044bc",
     "asp-tinodo-augur-proof-010",
     "appi-tinodo-augur-proof-010",
-    "stinodoaugurp010",
+    "stinodoaugurp0101044bc",
     "pep-tinodo-augur-flex-blob-010",
     "pep-tinodo-augur-flex-queue-010",
     "aci-tinodo-augur-flex-probe-010"

@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "scope": "resourceGroup",
   "product": "augur",
-  "functionName": "tinodo-augur-flex-proof-010",
+  "functionName": "tinodo-augur-flex-proof-010-1044bc",
   "queueName": "flex-proof-invocations",
   "identityMode": "existingUserAssigned",
   "networkMode": "sharedPrivateNetwork",

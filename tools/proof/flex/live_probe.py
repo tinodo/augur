@@ -11,6 +11,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -27,15 +28,24 @@ RBAC_RETRY_ATTEMPTS = 3
 RETRY_SECONDS = 30
 PROBE_STATE_ATTEMPTS = 61
 PROBE_STATE_SECONDS = 10
+OIDC_REFRESH_ATTEMPT_INTERVAL = 24
+OIDC_AUDIENCE_QUERY = "audience=api%3A%2F%2FAzureADTokenExchange"
 PROBE_IMAGE = (
     "mcr.microsoft.com/azure-cli@sha256:"
     "fc2ba105c07d67414ed306c4c13acddddcd3af2b73d1fd7af42fe48681e6278e"
 )
+PROBE_API_VERSION = "2023-05-01"
 PROBE_CONTAINER_GROUP_NAME = "aci-tinodo-augur-flex-probe-010"
 BLOB_PRIVATE_ENDPOINT_NAME = "pep-tinodo-augur-flex-blob-010"
 QUEUE_PRIVATE_ENDPOINT_NAME = "pep-tinodo-augur-flex-queue-010"
 NAT_PUBLIC_IP_NAME = "pip-tinodo-monitoring-flex-proof-010"
 NAT_GATEWAY_NAME = "nat-tinodo-monitoring-flex-proof-010"
+NETWORK_SECURITY_GROUP_NAME = "nsg-tinodo-monitoring-flex-proof-010"
+ALERT_RESOURCE_TYPE_PREFIXES = (
+    "microsoft.insights/metricalerts",
+    "microsoft.insights/scheduledqueryrules",
+    "microsoft.alertsmanagement/",
+)
 
 
 class ProbeError(RuntimeError):
@@ -51,6 +61,26 @@ def same_resource_id(actual: Any, expected: str) -> bool:
         isinstance(actual, str)
         and actual.casefold() == expected.casefold()
     )
+
+
+def arm_resource_property(resource: Any, name: str) -> Any:
+    if not isinstance(resource, dict):
+        return None
+    properties = resource.get("properties")
+    if isinstance(properties, dict) and name in properties:
+        return properties[name]
+    return resource.get(name)
+
+
+def alert_resources(inventory: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        item
+        for item in inventory
+        if any(
+            item.get("type", "").casefold().startswith(prefix)
+            for prefix in ALERT_RESOURCE_TYPE_PREFIXES
+        )
+    ]
 
 
 def parameters() -> dict[str, str]:
@@ -95,6 +125,68 @@ def az_text(arguments: list[str], *, timeout: int = 120) -> str:
             f"{completed.stderr.strip() or completed.stdout.strip()}"
         )
     return completed.stdout.strip()
+
+
+def refresh_github_oidc_login() -> bool:
+    names = (
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+        "AZURE_CLIENT_ID",
+        "AZURE_TENANT_ID",
+        "AZURE_SUBSCRIPTION_ID",
+    )
+    values = {name: os.environ.get(name) for name in names}
+    if all(value is None for value in values.values()):
+        return False
+    if not all(isinstance(value, str) and value for value in values.values()):
+        raise ProbeError("GitHub OIDC refresh configuration is incomplete")
+    request_url = values["ACTIONS_ID_TOKEN_REQUEST_URL"]
+    separator = "&" if "?" in request_url else "?"
+    token_request = urllib.request.Request(
+        f"{request_url}{separator}{OIDC_AUDIENCE_QUERY}",
+        headers={
+            "Accept": "application/json",
+            "Authorization": (
+                f"bearer {values['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}"
+            ),
+        },
+    )
+    try:
+        with urllib.request.urlopen(token_request, timeout=30) as response:
+            document = json.load(response)
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        urllib.error.URLError,
+    ) as error:
+        raise ProbeError(f"GitHub OIDC token refresh failed: {error}") from error
+    federated_token = (
+        document.get("value") if isinstance(document, dict) else None
+    )
+    if not isinstance(federated_token, str) or not federated_token:
+        raise ProbeError("GitHub OIDC token refresh returned no value")
+    az(
+        [
+            "login",
+            "--service-principal",
+            "--username",
+            values["AZURE_CLIENT_ID"],
+            "--tenant",
+            values["AZURE_TENANT_ID"],
+            "--federated-token",
+            federated_token,
+        ]
+    )
+    az(
+        [
+            "account",
+            "set",
+            "--subscription",
+            values["AZURE_SUBSCRIPTION_ID"],
+        ]
+    )
+    return True
 
 
 def exact_resource(
@@ -208,7 +300,7 @@ def probe_command(
     identity_client_id: str,
     storage_account: str,
     invocation_id: str,
-) -> str:
+) -> list[str]:
     inner = " && ".join(
         (
             shlex.join(
@@ -244,7 +336,57 @@ def probe_command(
             ),
         )
     )
-    return f"/bin/sh -c {shlex.quote(inner)}"
+    return ["/bin/sh", "-c", inner]
+
+
+def probe_document(
+    *,
+    values: dict[str, str],
+    identity: dict[str, Any],
+    subnet_id: str,
+    invocation_id: str,
+) -> dict[str, Any]:
+    return {
+        "apiVersion": PROBE_API_VERSION,
+        "type": "Microsoft.ContainerInstance/containerGroups",
+        "name": PROBE_CONTAINER_GROUP_NAME,
+        "location": values["location"],
+        "tags": {
+            "product": PRODUCT,
+            "purpose": "flex-proof",
+            "role": "probe",
+        },
+        "identity": {
+            "type": "UserAssigned",
+            "userAssignedIdentities": {
+                identity["id"]: {},
+            },
+        },
+        "properties": {
+            "containers": [
+                {
+                    "name": PROBE_CONTAINER_GROUP_NAME,
+                    "properties": {
+                        "image": PROBE_IMAGE,
+                        "command": probe_command(
+                            identity_client_id=identity["clientId"],
+                            storage_account=values["storageAccountName"],
+                            invocation_id=invocation_id,
+                        ),
+                        "resources": {
+                            "requests": {
+                                "cpu": 1.0,
+                                "memoryInGB": 1.5,
+                            },
+                        },
+                    },
+                }
+            ],
+            "osType": "Linux",
+            "restartPolicy": "Never",
+            "subnetIds": [{"id": subnet_id}],
+        },
+    }
 
 
 def run_probe_once(
@@ -269,49 +411,32 @@ def run_probe_once(
         f"{virtual_network['id']}/subnets/{values['probeSubnetName']}"
     )
     delete_probe_resource(resource_group)
-    command = probe_command(
-        identity_client_id=identity["clientId"],
-        storage_account=values["storageAccountName"],
+    document = probe_document(
+        values=values,
+        identity=identity,
+        subnet_id=subnet_id,
         invocation_id=invocation_id,
     )
     created = False
     message_accepted = False
     try:
-        az(
-            [
-                "container",
-                "create",
-                "--resource-group",
-                resource_group,
-                "--name",
-                PROBE_CONTAINER_GROUP_NAME,
-                "--location",
-                values["location"],
-                "--image",
-                PROBE_IMAGE,
-                "--os-type",
-                "Linux",
-                "--cpu",
-                "1",
-                "--memory",
-                "1.5",
-                "--restart-policy",
-                "Never",
-                "--subnet",
-                subnet_id,
-                "--ip-address",
-                "Private",
-                "--assign-identity",
-                identity["id"],
-                "--command-line",
-                command,
-                "--tags",
-                f"product={PRODUCT}",
-                "purpose=flex-proof",
-                "role=probe",
-            ],
-            timeout=600,
-        )
+        with tempfile.TemporaryDirectory(prefix="flex-probe-") as directory:
+            configuration = Path(directory) / "container-group.json"
+            configuration.write_text(
+                json.dumps(document, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            az(
+                [
+                    "container",
+                    "create",
+                    "--resource-group",
+                    resource_group,
+                    "--file",
+                    str(configuration),
+                ],
+                timeout=600,
+            )
         created = True
         for attempt in range(PROBE_STATE_ATTEMPTS):
             group = az(
@@ -430,6 +555,12 @@ def query_rows(workspace_id: str, query: str) -> list[dict[str, Any]]:
             query,
         ]
     )
+    if isinstance(document, list):
+        if all(isinstance(row, dict) for row in document):
+            return document
+        raise ProbeError(
+            f"telemetry query returned an unexpected row list: {document}"
+        )
     try:
         table = document["tables"][0]
         columns = [column["name"] for column in table["columns"]]
@@ -437,10 +568,25 @@ def query_rows(workspace_id: str, query: str) -> list[dict[str, Any]]:
             dict(zip(columns, row, strict=True))
             for row in table["rows"]
         ]
-    except (KeyError, TypeError, ValueError) as error:
+    except (IndexError, KeyError, TypeError, ValueError) as error:
         raise ProbeError(
             f"telemetry query returned an unexpected shape: {document}"
         ) from error
+
+
+def parse_operation_ids(value: Any) -> list[str]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as error:
+            raise TypeError(
+                "OperationIds is not a JSON string array"
+            ) from error
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) for item in value
+    ):
+        raise TypeError("OperationIds is not a string array")
+    return value
 
 
 def wait_for_telemetry(
@@ -449,6 +595,8 @@ def wait_for_telemetry(
     commit: str,
     package_sha256: str,
     probe_started_at: datetime,
+    *,
+    refresh_oidc: bool = False,
 ) -> tuple[int, int, list[str]]:
     timestamp = probe_started_at.strftime("%Y-%m-%dT%H:%M:%SZ")
     correlation_query = (
@@ -474,17 +622,20 @@ def wait_for_telemetry(
     request_count = 0
     operation_ids: list[str] = []
     for attempt in range(31):
+        if (
+            refresh_oidc
+            and attempt > 0
+            and attempt % OIDC_REFRESH_ATTEMPT_INTERVAL == 0
+        ):
+            refresh_github_oidc_login()
         rows = query_rows(workspace_id, correlation_query)
         if rows:
             try:
                 worker_count = int(rows[0]["WorkerCount"])
                 request_count = int(rows[0]["RequestCount"])
-                raw_operation_ids = rows[0]["OperationIds"]
-                if not isinstance(raw_operation_ids, list) or not all(
-                    isinstance(value, str) for value in raw_operation_ids
-                ):
-                    raise TypeError("OperationIds is not a string array")
-                operation_ids = raw_operation_ids
+                operation_ids = parse_operation_ids(
+                    rows[0]["OperationIds"]
+                )
             except (KeyError, TypeError, ValueError) as error:
                 raise ProbeError(
                     "telemetry correlation returned an unexpected row"
@@ -522,6 +673,25 @@ def verify_network(
         or virtual_network.get("tags", {}).get("role") != "shared-network"
     ):
         raise ProbeError("the shared virtual network is not owned proof")
+    network_security_group = az(
+        [
+            "network",
+            "nsg",
+            "show",
+            "--resource-group",
+            resource_group,
+            "--name",
+            NETWORK_SECURITY_GROUP_NAME,
+        ]
+    )
+    if (
+        network_security_group.get("tags", {}).get("product")
+        != "monitoring-autopilot"
+        or network_security_group.get("tags", {}).get("purpose") != "flex-proof"
+        or network_security_group.get("tags", {}).get("role") != "shared-network"
+        or network_security_group.get("securityRules") != []
+    ):
+        raise ProbeError("the shared network security group is not owned proof")
     subnet_by_name = {
         subnet.get("name"): subnet
         for subnet in virtual_network.get("subnets", [])
@@ -541,6 +711,13 @@ def verify_network(
         subnet = subnet_by_name[name]
         if subnet.get("addressPrefix") != prefix:
             raise ProbeError(f"subnet {name} has an unexpected address space")
+        if not same_resource_id(
+            (subnet.get("networkSecurityGroup") or {}).get("id"),
+            network_security_group["id"],
+        ):
+            raise ProbeError(
+                f"subnet {name} is not bound to the proof network security group"
+            )
         if delegation_service is None:
             if subnet.get("privateEndpointNetworkPolicies") != "Disabled":
                 raise ProbeError(
@@ -630,6 +807,7 @@ def verify_network(
             raise ProbeError(f"private DNS link differs for {zone_name}")
     return {
         "virtualNetworkResourceId": virtual_network["id"],
+        "networkSecurityGroupResourceId": network_security_group["id"],
         "probeSubnetResourceId": (
             f"{virtual_network['id']}/subnets/{values['probeSubnetName']}"
         ),
@@ -711,6 +889,11 @@ def verify_inventory(resource_group: str) -> dict[str, Any]:
         ),
         ("Microsoft.Network/natGateways", NAT_GATEWAY_NAME, "shared-network"),
         (
+            "Microsoft.Network/networkSecurityGroups",
+            NETWORK_SECURITY_GROUP_NAME,
+            "shared-network",
+        ),
+        (
             "Microsoft.Network/publicIPAddresses",
             NAT_PUBLIC_IP_NAME,
             "shared-network",
@@ -742,21 +925,7 @@ def verify_inventory(resource_group: str) -> dict[str, Any]:
         resource_type="Microsoft.OperationalInsights/workspaces",
         product="herald",
     )
-    alert_types = (
-        "microsoft.insights/metricalerts",
-        "microsoft.insights/scheduledqueryrules",
-        "microsoft.alertsmanagement/",
-    )
-    alert_count = sum(
-        1
-        for item in inventory
-        if (item.get("tags") or {}).get("product") == PRODUCT
-        and (item.get("tags") or {}).get("purpose") == "flex-proof"
-        and any(
-            item.get("type", "").casefold().startswith(prefix)
-            for prefix in alert_types
-        )
-    )
+    alert_count = len(alert_resources(inventory))
     if alert_count:
         raise ProbeError(f"proof resource group contains {alert_count} alert resources")
     storage = az(
@@ -790,10 +959,6 @@ def verify_inventory(resource_group: str) -> dict[str, Any]:
             identity["principalId"],
             "--scope",
             storage_id,
-            "--include-inherited",
-            "false",
-            "--fill-principal-name",
-            "false",
         ]
     )
     storage_role_names = sorted(
@@ -825,10 +990,6 @@ def verify_inventory(resource_group: str) -> dict[str, Any]:
             identity["principalId"],
             "--scope",
             app_insights["id"],
-            "--include-inherited",
-            "false",
-            "--fill-principal-name",
-            "false",
         ]
     )
     metrics_role_names = sorted(
@@ -859,7 +1020,7 @@ def verify_inventory(resource_group: str) -> dict[str, Any]:
             values["functionAppName"],
         ]
     )
-    if app.get("httpsOnly") is not True:
+    if arm_resource_property(app, "httpsOnly") is not True:
         raise ProbeError("live function app does not require HTTPS")
     network = verify_network(resource_group, values)
     flex_subnet_id = (
@@ -870,7 +1031,7 @@ def verify_inventory(resource_group: str) -> dict[str, Any]:
         f"{values['privateEndpointSubnetName']}"
     )
     if not same_resource_id(
-        app.get("virtualNetworkSubnetId"),
+        arm_resource_property(app, "virtualNetworkSubnetId"),
         flex_subnet_id,
     ):
         raise ProbeError("live function app is not integrated with the proof subnet")
@@ -919,6 +1080,7 @@ def verify(
     if not MESSAGE_PATTERN.fullmatch(invocation_id):
         raise ProbeError("invocation ID must be a bounded ASCII token")
     probe_started_at = datetime.now(timezone.utc).replace(microsecond=0)
+    refresh_github_oidc_login()
     identity = runtime_identity(resource_group, values)
     storage = az(
         [
@@ -944,6 +1106,7 @@ def verify(
         identity=identity,
         invocation_id=invocation_id,
     )
+    oidc_refreshed = refresh_github_oidc_login()
     workspace = az(
         [
             "monitor",
@@ -962,6 +1125,7 @@ def verify(
         commit,
         package_sha256,
         probe_started_at,
+        refresh_oidc=oidc_refreshed,
     )
     inventory = verify_inventory(resource_group)
     return {

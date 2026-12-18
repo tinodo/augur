@@ -9,6 +9,11 @@
     }
   },
   "logging": {
+    "logLevel": {
+      "default": "Warning",
+      "Function": "Information",
+      "Host.Results": "Information"
+    },
     "applicationInsights": {
       "samplingSettings": {
         "isEnabled": false

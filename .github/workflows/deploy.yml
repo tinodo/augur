@@ -279,15 +279,16 @@ jobs:
               fi
             fi
           }
-          preflight "tinodo-augur-flex-proof-010" "Microsoft.Web/sites" "augur"
+          preflight "tinodo-augur-flex-proof-010-1044bc" "Microsoft.Web/sites" "augur"
           preflight "asp-tinodo-augur-proof-010" "Microsoft.Web/serverfarms" "augur"
           preflight "appi-tinodo-augur-proof-010" "Microsoft.Insights/components" "augur"
-          preflight "stinodoaugurp010" "Microsoft.Storage/storageAccounts" "augur"
+          preflight "stinodoaugurp0101044bc" "Microsoft.Storage/storageAccounts" "augur"
           preflight "log-tinodo-monitoring-proof-010" "Microsoft.OperationalInsights/workspaces" "herald" required
           preflight "pep-tinodo-augur-flex-blob-010" "Microsoft.Network/privateEndpoints" "augur"
           preflight "pep-tinodo-augur-flex-queue-010" "Microsoft.Network/privateEndpoints" "augur"
           preflight "aci-tinodo-augur-flex-probe-010" "Microsoft.ContainerInstance/containerGroups" "augur" optional "probe"
           preflight "vnet-tinodo-monitoring-flex-proof-010" "Microsoft.Network/virtualNetworks" "monitoring-autopilot" required "shared-network"
+          preflight "nsg-tinodo-monitoring-flex-proof-010" "Microsoft.Network/networkSecurityGroups" "monitoring-autopilot" required "shared-network"
           preflight "nat-tinodo-monitoring-flex-proof-010" "Microsoft.Network/natGateways" "monitoring-autopilot" required "shared-network"
           preflight "pip-tinodo-monitoring-flex-proof-010" "Microsoft.Network/publicIPAddresses" "monitoring-autopilot" required "shared-network"
           preflight "privatelink.blob.core.windows.net" "Microsoft.Network/privateDnsZones" "monitoring-autopilot" required "shared-dns"
@@ -300,6 +301,8 @@ jobs:
           test "$(jq -r '.subnets[] | select(.name=="snet-flex-app") | .delegations[0].serviceName' <<<"$VNET")" = "Microsoft.App/environments"
           test "$(jq -r '.subnets[] | select(.name=="snet-private-probe") | .delegations[0].serviceName' <<<"$VNET")" = "Microsoft.ContainerInstance/containerGroups"
           test "$(jq -r '.subnets[] | select(.name=="snet-private-probe") | .natGateway.id' <<<"$VNET")" != "null"
+          test "$(jq -r '[.subnets[].networkSecurityGroup.id] | unique | length' <<<"$VNET")" = "1"
+          test "$(jq -r '[.subnets[].networkSecurityGroup.id] | unique[0] | split("/")[-1]' <<<"$VNET")" = "nsg-tinodo-monitoring-flex-proof-010"
           RUNTIME_IDENTITY="$(az identity list \
             --resource-group "$PROOF_RESOURCE_GROUP" \
             -o json | jq \
@@ -341,13 +344,53 @@ jobs:
               monitoringMetricsPublisherRoleId="$MONITORING_METRICS_PUBLISHER_ROLE_ID" \
             --only-show-errors \
             --output json > artifacts/evidence/deployment.json
+      - name: Remove auto-created Application Insights alert
+        if: env.OPERATION == 'deploy'
+        run: |
+          APPLICATION_INSIGHTS_NAME="appi-tinodo-augur-proof-010"
+          APPLICATION_INSIGHTS_ID="$(az resource show \
+            --resource-group "$PROOF_RESOURCE_GROUP" \
+            --name "$APPLICATION_INSIGHTS_NAME" \
+            --resource-type Microsoft.Insights/components \
+            --api-version 2020-02-02 \
+            --query id -o tsv)"
+          RULE_NAME="Failure Anomalies - $APPLICATION_INSIGHTS_NAME"
+          RULE_MATCHES="$(az resource list \
+            --resource-group "$PROOF_RESOURCE_GROUP" \
+            --resource-type Microsoft.AlertsManagement/smartDetectorAlertRules \
+            -o json | jq \
+              --arg name "$RULE_NAME" \
+              '[.[] | select((.name | ascii_downcase) == ($name | ascii_downcase))]')"
+          test "$(jq 'length' <<<"$RULE_MATCHES")" -le 1
+          if [ "$(jq 'length' <<<"$RULE_MATCHES")" -eq 1 ]; then
+            RULE_ID="$(jq -r '.[0].id' <<<"$RULE_MATCHES")"
+            test "$(jq -r '.[0].type' <<<"$RULE_MATCHES" | tr '[:upper:]' '[:lower:]')" \
+              = "microsoft.alertsmanagement/smartdetectoralertrules"
+            RULE_SCOPES="$(az resource show \
+              --ids "$RULE_ID" \
+              --api-version 2021-04-01 \
+              --query properties.scope -o json)"
+            test "$(jq 'length' <<<"$RULE_SCOPES")" = "1"
+            test "$(jq -r '.[0] | ascii_downcase' <<<"$RULE_SCOPES")" \
+              = "${APPLICATION_INSIGHTS_ID,,}"
+            az resource delete \
+              --ids "$RULE_ID" \
+              --api-version 2021-04-01 \
+              --only-show-errors
+            test "$(az resource list \
+              --resource-group "$PROOF_RESOURCE_GROUP" \
+              --resource-type Microsoft.AlertsManagement/smartDetectorAlertRules \
+              -o json | jq \
+                --arg name "$RULE_NAME" \
+                '[.[] | select((.name | ascii_downcase) == ($name | ascii_downcase))] | length')" = "0"
+          fi
       - name: Deploy the approved package
         if: env.OPERATION == 'deploy'
         run: |
           for attempt in $(seq 1 21); do
             if az functionapp deployment source config-zip \
               --resource-group "$PROOF_RESOURCE_GROUP" \
-              --name tinodo-augur-flex-proof-010 \
+              --name tinodo-augur-flex-proof-010-1044bc \
               --src artifacts/flex-proof/augur-flex-proof.zip \
               --only-show-errors; then
               exit 0
@@ -362,7 +405,7 @@ jobs:
         run: |
           az functionapp config appsettings set \
             --resource-group "$PROOF_RESOURCE_GROUP" \
-            --name tinodo-augur-flex-proof-010 \
+            --name tinodo-augur-flex-proof-010-1044bc \
             --settings \
               PROOF_COMMIT="$EXPECTED_COMMIT" \
               PROOF_PACKAGE_SHA256="$EXPECTED_PACKAGE" \
