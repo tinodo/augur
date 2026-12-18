@@ -79,6 +79,9 @@ jobs:
     needs: guard
     if: needs.guard.outputs.authorized == 'true'
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: source
     env:
       EXPECTED_COMMIT: ${{ inputs.commit }}
       EXPECTED_TEMPLATE: ${{ inputs.template_sha256 }}
@@ -91,6 +94,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: main
+          path: source
           fetch-depth: 0
           persist-credentials: false
       - name: Bind the job to the approved commit
@@ -106,7 +110,7 @@ jobs:
         if: env.OPERATION == 'deploy'
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
-          global-json-file: global.json
+          global-json-file: source/global.json
       - name: Restore locked proof dependencies
         if: env.OPERATION == 'deploy'
         run: dotnet restore tests/proof/flex/Augur.FlexProof.Tests/Augur.FlexProof.Tests.csproj --locked-mode
@@ -152,10 +156,10 @@ jobs:
         with:
           name: augur-flex-proof-package-${{ github.run_id }}
           path: |
-            artifacts/flex-proof/augur-flex-proof.zip
-            artifacts/flex-proof/augur-flex-proof.zip.sha256
-            artifacts/flex-proof/flex-proof-template.json
-            artifacts/flex-proof/flex-proof-template.json.sha256
+            source/artifacts/flex-proof/augur-flex-proof.zip
+            source/artifacts/flex-proof/augur-flex-proof.zip.sha256
+            source/artifacts/flex-proof/flex-proof-template.json
+            source/artifacts/flex-proof/flex-proof-template.json.sha256
           if-no-files-found: error
           retention-days: 1
   deploy_boundary:

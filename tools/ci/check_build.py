@@ -74,7 +74,7 @@ EXPECTED_FLEX_PROOF_FILE_SHA256 = {
     "iac/proof/flex/expected-inventory.json": "5bb18eb57626bf5355b2211dc5e937d2f33b9d16744ccfcf8a8a183f3c67eeb2",
     "iac/proof/flex/main.bicep": "5fd2acf14257e14603da5796e88a284222b20e1294118fdfaf0fa62099d7f2c3",
     "iac/proof/flex/parameters.proof.json": "0aba3866027b133cee4b2a56303f35d885961435d47e3bccf89d84de41691ef0",
-    "tests/build/test_flex_proof.py": "81560e9f77fa0fce6026f70bf2e0215dd63340a745e609dfde43164ee726e14b",
+    "tests/build/test_flex_proof.py": "e946d4166bbda5ad05084f267ce2f4dd29d1fd3774d794bd455ab6379298768d",
     "tests/proof/flex/Augur.FlexProof.Tests/Augur.FlexProof.Tests.csproj": "e02205bf64b24062f646e2a67afd6696b8fd8822f2894700a42da72645a89315",
     "tests/proof/flex/Augur.FlexProof.Tests/ProofInvocationTests.cs": "ab2736aee2297b8ee70677af6c582b9788b50903fa1e3bf0eafdf3c708948dcd",
     "tests/proof/flex/Augur.FlexProof.Tests/packages.lock.json": "82f95feeb277d471372005d70ae22a893a3c6870f6391c0cf383ced2a0a48d02",
@@ -124,8 +124,8 @@ EXPECTED_PREVIEW_WORKFLOW_SHA256 = (
     "3359a098192ae5edbf54c5b4b"
 )
 EXPECTED_DEPLOY_WORKFLOW_SHA256 = (
-    "b3608fe0e7e2d934c0273f30563a76ce5f80414"
-    "2d27bf785fbdeef4dd579edfa"
+    "8d0d0b9fbdd0634ddfdeb3a3e74538287ef24814"
+    "1ba6ff562370afdc44c8aa6e"
 )
 EXPECTED_BICEP_SOURCE_SHA256 = (
     "e054383c5407a4b42b95656f2eaa3b8292d9d4a"
