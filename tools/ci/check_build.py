@@ -72,7 +72,7 @@ EXPECTED_PACKAGES = {
 }
 EXPECTED_FLEX_PROOF_FILE_SHA256 = {
     "iac/proof/flex/expected-inventory.json": "8b2cf001999c1591a3e4a8224189480212ed773599099ac981e9fb9b6323a077",
-    "iac/proof/flex/main.bicep": "7b2446e5bb0f01742293a50ed7cd3c4bb1bbac221aa6510b1124590ec3fff0e8",
+    "iac/proof/flex/main.bicep": "d1a08a0737efd4ff81acdc723ed5574ea91f469feadab168dbbd90fc8357f3c5",
     "iac/proof/flex/parameters.proof.json": "1976bd8d11f99b73d4e3bb8dbaf6ac29b29cbea17cee0f4cab35529f42983c12",
     "tests/build/test_flex_proof.py": "4a988b34edecfc30bf71f0d4654f16975373dd14fff197b4e65d82283852599e",
     "tests/proof/flex/Augur.FlexProof.Tests/Augur.FlexProof.Tests.csproj": "e02205bf64b24062f646e2a67afd6696b8fd8822f2894700a42da72645a89315",
@@ -90,7 +90,7 @@ EXPECTED_FLEX_PROOF_FILE_SHA256 = {
     "tools/proof/flex/owner_teardown.ps1": "55890754c9b08c777a2d00601aae84640aa029e7e3617cd5bab7d4e0ae75111e",
     "tools/proof/flex/package.py": "a5b53e5ecda118c3a1174c520063d13d7160150b0fde560e158e11be35cefaaa",
     "tools/proof/flex/packages.lock.json": "e4cda87376a61829a4559544dc7b0cef3c0631b7aa0d240bb0d2a7bc419d8218",
-    "tools/proof/flex/validate.py": "a2c065007a4f38a6d1c5d2ae24f224b386ac6dd5ee8d790652f5bdaca625dfc8",
+    "tools/proof/flex/validate.py": "262aa53bb59f9a2b7cb6cc66c9f381eb960b0c2115346f5886463e860af63020",
 }
 ALLOWED_MODULES = (
     "br/public:avm/res/web/site:0.24.1",

@@ -20,6 +20,7 @@ param monitoringMetricsPublisherRoleId string
 var product = 'augur'
 var queueName = 'flex-proof-invocations'
 var deploymentStorageContainerName = 'app-package-augur-flex-proof'
+var storageQueueServiceUri = 'https://${storageAccountName}.queue.${environment().suffixes.storage}/'
 var blobPrivateEndpointName = 'pep-tinodo-augur-flex-blob-010'
 var queuePrivateEndpointName = 'pep-tinodo-augur-flex-queue-010'
 var tags = {
@@ -160,7 +161,7 @@ module functionApp 'br/public:avm/res/web/site:0.15.1' = {
       deployment: {
         storage: {
           type: 'blobContainer'
-          value: '${storageAccount.properties.primaryEndpoints.blob}${deploymentStorageContainerName}'
+          value: '${storage.outputs.primaryBlobEndpoint}${deploymentStorageContainerName}'
           authentication: {
             type: 'UserAssignedIdentity'
             userAssignedIdentityResourceId: runtimeIdentity.id
@@ -179,10 +180,10 @@ module functionApp 'br/public:avm/res/web/site:0.15.1' = {
     appSettingsKeyValuePairs: {
       AzureWebJobsStorage__credential: 'managedidentity'
       AzureWebJobsStorage__clientId: runtimeIdentity.properties.clientId
-      AzureWebJobsStorage__blobServiceUri: storageAccount.properties.primaryEndpoints.blob
-      AzureWebJobsStorage__queueServiceUri: storageAccount.properties.primaryEndpoints.queue
+      AzureWebJobsStorage__blobServiceUri: storage.outputs.primaryBlobEndpoint
+      AzureWebJobsStorage__queueServiceUri: storageQueueServiceUri
       APPLICATIONINSIGHTS_AUTHENTICATION_STRING: 'ClientId=${runtimeIdentity.properties.clientId};Authorization=AAD'
-      APPLICATIONINSIGHTS_CONNECTION_STRING: applicationInsightsComponent.properties.ConnectionString
+      APPLICATIONINSIGHTS_CONNECTION_STRING: applicationInsights.outputs.connectionString
     }
     httpsOnly: true
     clientAffinityEnabled: false
