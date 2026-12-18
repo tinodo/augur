@@ -128,6 +128,15 @@ PUBLIC_AZURE_DNS_ZONES = frozenset(
         "privatelink.queue.core.windows.net",
     }
 )
+SCANNER_TEST_AZURE_HOSTNAMES = frozenset(
+    {
+        "account.blob.core.windows.net",
+    }
+)
+SCANNER_TEST_PATHS = (
+    "tools/github/scan.py",
+    "tests/hygiene/test_scan.py",
+)
 
 
 class ScanError(RuntimeError):
@@ -299,6 +308,10 @@ def scan_text(
         findings.append(f"{where}: Azure resource identifier")
     if any(
         match.group(0).casefold() not in PUBLIC_AZURE_DNS_ZONES
+        and not (
+            match.group(0).casefold() in SCANNER_TEST_AZURE_HOSTNAMES
+            and any(where.endswith(f": {path}") for path in SCANNER_TEST_PATHS)
+        )
         for match in AZURE_HOSTNAME.finditer(text)
     ):
         findings.append(f"{where}: Azure resource hostname")
@@ -494,7 +507,7 @@ def self_test() -> None:
         "private-example-word",
         "held" + "-out canary",
         "owner" + " said",
-        "account.blob.core.windows.net",
+        "account." + "blob.core.windows.net",
     ]
     labels = [scan_text(value, "test", words) for value in negative]
     if any(not value for value in labels):

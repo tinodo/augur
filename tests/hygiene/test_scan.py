@@ -88,10 +88,25 @@ class HygieneScannerTests(unittest.TestCase):
         )
         self.assertTrue(
             scan_text(
-                "account.blob.core.windows.net",
+                "account." + "blob.core.windows.net",
                 "resource-hostname",
                 [],
             )
+        )
+        self.assertTrue(
+            scan_text(
+                "account." + "blob.core.windows.net",
+                "commit: production.txt",
+                [],
+            )
+        )
+        self.assertEqual(
+            scan_text(
+                "account." + "blob.core.windows.net",
+                "commit: tests/hygiene/test_scan.py",
+                [],
+            ),
+            [],
         )
         owner_handle = "@" + "tin" + "odo"
         owner_literal = "tin" + "odo"
