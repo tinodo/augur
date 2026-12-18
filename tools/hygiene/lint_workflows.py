@@ -228,6 +228,7 @@ def lint_workflow(path: Path, text: str) -> list[str]:
             "Refuse resource collisions before deployment",
             'required="${4:-optional}"',
             'test "$(jq \'length\' <<<"$matches")" -le 1',
+            'test "${actual_type,,}" = "${resource_type,,}"',
             'log-tinodo-monitoring-proof-010',
             'test "$(jq -r \'.[0].tags.role\' <<<"$RUNTIME_IDENTITY")" '
             '= "runtime"',

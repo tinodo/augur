@@ -269,7 +269,8 @@ jobs:
               test "$(jq 'length' <<<"$matches")" = "1"
             fi
             if [ "$(jq 'length' <<<"$matches")" -eq 1 ]; then
-              test "$(jq -r '.[0].type' <<<"$matches")" = "$resource_type"
+              actual_type="$(jq -r '.[0].type' <<<"$matches")"
+              test "${actual_type,,}" = "${resource_type,,}"
               test "$(jq -r '.[0].tags.product' <<<"$matches")" = "$product"
               test "$(jq -r '.[0].tags.purpose' <<<"$matches")" = "flex-proof"
             fi

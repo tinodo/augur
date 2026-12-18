@@ -124,8 +124,8 @@ EXPECTED_PREVIEW_WORKFLOW_SHA256 = (
     "3359a098192ae5edbf54c5b4b"
 )
 EXPECTED_DEPLOY_WORKFLOW_SHA256 = (
-    "4a07419e50de52bdb1c98f8c29f8f6f121b957c"
-    "a5f9b44aaa9bf43a8f379e49b"
+    "59b4f8874ca0e94beb53275fb9c15444b43de154"
+    "edcdf07454afca3ad58c6d59"
 )
 EXPECTED_BICEP_SOURCE_SHA256 = (
     "e054383c5407a4b42b95656f2eaa3b8292d9d4a"
@@ -1301,6 +1301,7 @@ def validate_deploy_workflow(text: str) -> list[str]:
         "Refuse resource collisions before deployment",
         'required="${4:-optional}"',
         'test "$(jq \'length\' <<<"$matches")" -le 1',
+        'test "${actual_type,,}" = "${resource_type,,}"',
         'preflight "log-tinodo-monitoring-proof-010" '
         '"Microsoft.OperationalInsights/workspaces" "herald" required',
         'test "$(jq -r \'.[0].tags.role\' <<<"$RUNTIME_IDENTITY")" = "runtime"',
