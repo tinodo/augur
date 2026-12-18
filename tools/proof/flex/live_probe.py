@@ -24,9 +24,11 @@ PARAMETERS = ROOT / "iac/proof/flex/parameters.proof.json"
 PRODUCT = "augur"
 QUEUE_NAME = "flex-proof-invocations"
 MESSAGE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
-RBAC_RETRY_ATTEMPTS = 3
+PROBE_LOGIN_ATTEMPTS = 12
+PROBE_QUEUE_READY_ATTEMPTS = 30
+PROBE_READY_SECONDS = 10
 RETRY_SECONDS = 30
-PROBE_STATE_ATTEMPTS = 61
+PROBE_STATE_ATTEMPTS = 121
 PROBE_STATE_SECONDS = 10
 OIDC_REFRESH_ATTEMPT_INTERVAL = 24
 OIDC_AUDIENCE_QUERY = "audience=api%3A%2F%2FAzureADTokenExchange"
@@ -301,39 +303,91 @@ def probe_command(
     storage_account: str,
     invocation_id: str,
 ) -> list[str]:
-    inner = " && ".join(
+    login = shlex.join(
+        [
+            "az",
+            "login",
+            "--identity",
+            "--client-id",
+            identity_client_id,
+            "--allow-no-subscriptions",
+            "--only-show-errors",
+            "--output",
+            "none",
+        ]
+    )
+    queue_ready = shlex.join(
+        [
+            "az",
+            "storage",
+            "queue",
+            "exists",
+            "--account-name",
+            storage_account,
+            "--name",
+            QUEUE_NAME,
+            "--auth-mode",
+            "login",
+            "--timeout",
+            "10",
+            "--query",
+            "exists",
+            "--only-show-errors",
+            "--output",
+            "tsv",
+        ]
+    )
+    put = shlex.join(
+        [
+            "az",
+            "storage",
+            "message",
+            "put",
+            "--account-name",
+            storage_account,
+            "--queue-name",
+            QUEUE_NAME,
+            "--auth-mode",
+            "login",
+            "--content",
+            f"{PRODUCT}|{invocation_id}",
+            "--timeout",
+            "10",
+            "--only-show-errors",
+            "--output",
+            "none",
+        ]
+    )
+    inner = "\n".join(
         (
-            shlex.join(
-                [
-                    "az",
-                    "login",
-                    "--identity",
-                    "--client-id",
-                    identity_client_id,
-                    "--allow-no-subscriptions",
-                    "--output",
-                    "none",
-                ]
-            ),
-            shlex.join(
-                [
-                    "az",
-                    "storage",
-                    "message",
-                    "put",
-                    "--account-name",
-                    storage_account,
-                    "--queue-name",
-                    QUEUE_NAME,
-                    "--auth-mode",
-                    "login",
-                    "--content",
-                    f"{PRODUCT}|{invocation_id}",
-                    "--only-show-errors",
-                    "--output",
-                    "none",
-                ]
-            ),
+            "set -eu",
+            "login_attempt=1",
+            f"while ! {login}; do",
+            f'  if [ "$login_attempt" -ge {PROBE_LOGIN_ATTEMPTS} ]; then',
+            '    printf "%s\\n" '
+            '"managed identity login did not become ready" >&2',
+            "    exit 20",
+            "  fi",
+            "  login_attempt=$((login_attempt + 1))",
+            f"  sleep {PROBE_READY_SECONDS}",
+            "done",
+            "queue_attempt=1",
+            "queue_result='not checked'",
+            "while :; do",
+            f'  if queue_result="$({queue_ready} 2>&1)" '
+            '&& [ "$queue_result" = "true" ]; then',
+            "    break",
+            "  fi",
+            f'  if [ "$queue_attempt" -ge '
+            f"{PROBE_QUEUE_READY_ATTEMPTS} ]; then",
+            '    printf "private queue did not become ready: %s\\n" '
+            '"$queue_result" >&2',
+            "    exit 21",
+            "  fi",
+            "  queue_attempt=$((queue_attempt + 1))",
+            f"  sleep {PROBE_READY_SECONDS}",
+            "done",
+            f"exec {put}",
         )
     )
     return ["/bin/sh", "-c", inner]
@@ -510,25 +564,13 @@ def put_message(
     identity: dict[str, Any],
     invocation_id: str,
 ) -> tuple[str, int]:
-    last_error: Exception | None = None
-    for attempt in range(RBAC_RETRY_ATTEMPTS):
-        try:
-            logs = run_probe_once(
-                resource_group=resource_group,
-                values=values,
-                identity=identity,
-                invocation_id=invocation_id,
-            )
-            return logs, attempt + 1
-        except ProbeAcceptedError:
-            raise
-        except ProbeError as error:
-            last_error = error
-            if attempt != RBAC_RETRY_ATTEMPTS - 1:
-                time.sleep(RETRY_SECONDS)
-    raise ProbeError(
-        "synthetic message was not accepted after RBAC propagation"
-    ) from last_error
+    logs = run_probe_once(
+        resource_group=resource_group,
+        values=values,
+        identity=identity,
+        invocation_id=invocation_id,
+    )
+    return logs, 1
 
 
 def unauthorized_status(queue_endpoint: str) -> int:
