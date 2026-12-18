@@ -74,7 +74,7 @@ EXPECTED_FLEX_PROOF_FILE_SHA256 = {
     "iac/proof/flex/expected-inventory.json": "aec8d92f7b9b21cafa0f61f22b13247bb7461acba662bc11805d2c908817986a",
     "iac/proof/flex/main.bicep": "7b2446e5bb0f01742293a50ed7cd3c4bb1bbac221aa6510b1124590ec3fff0e8",
     "iac/proof/flex/parameters.proof.json": "64ee02dbc4bb5b2ef7926c7018536f2cd254fd6c101cea0d569fa5265fc3d32c",
-    "tests/build/test_flex_proof.py": "f043feeda6a45940c31a7cd35530be12190e7d873169b90462fb5a6ed7b8a70f",
+    "tests/build/test_flex_proof.py": "416bec873b520c70b34c43184af18fb4650fd6438423f744b9b4188d00cf4a88",
     "tests/proof/flex/Augur.FlexProof.Tests/Augur.FlexProof.Tests.csproj": "e02205bf64b24062f646e2a67afd6696b8fd8822f2894700a42da72645a89315",
     "tests/proof/flex/Augur.FlexProof.Tests/ProofInvocationTests.cs": "ab2736aee2297b8ee70677af6c582b9788b50903fa1e3bf0eafdf3c708948dcd",
     "tests/proof/flex/Augur.FlexProof.Tests/packages.lock.json": "82f95feeb277d471372005d70ae22a893a3c6870f6391c0cf383ced2a0a48d02",
@@ -85,12 +85,12 @@ EXPECTED_FLEX_PROOF_FILE_SHA256 = {
     "tools/proof/flex/SyntheticInvocationFunction.cs": "896fb7a41983024585343c73d6b7d733ed8661f5fc14225417de293ca5344b0f",
     "tools/proof/flex/cleanup.py": "12f9e4eac6f944574cf9d329ab641bff2ad0f86d0dde5957eeee4ef940e189ca",
     "tools/proof/flex/host.json": "3dac548f4a3724fd99f0f83482bd3464666159b96d5412f10c0f35f2729a1778",
-    "tools/proof/flex/live_probe.py": "8d4f037ac67ccb228db3866a46584a9dd0ed6f94ed6967e9fa36e908b4c7051a",
+    "tools/proof/flex/live_probe.py": "c2900cfeefa5549703997d2bc981ca6076892cd95e400fd6df4479f49046f775",
     "tools/proof/flex/owner_setup.ps1": "0344f0f637ba5e2f99a660d80bbc6bd2237713f466bf35becd915c8c7839f2a8",
     "tools/proof/flex/owner_teardown.ps1": "34d2fc648c2de2e9c83c795ba1868678d1d4cf638009034748e93f7b4d753b30",
     "tools/proof/flex/package.py": "a5b53e5ecda118c3a1174c520063d13d7160150b0fde560e158e11be35cefaaa",
     "tools/proof/flex/packages.lock.json": "e4cda87376a61829a4559544dc7b0cef3c0631b7aa0d240bb0d2a7bc419d8218",
-    "tools/proof/flex/validate.py": "85bd646dcc890eb37412aa3701e626d87f03232fc523e0ffd70b3d3e7b15ad6a",
+    "tools/proof/flex/validate.py": "074511cfbd5cff24738dade943093ef1f57d18d5380994b2dab44796cfa969bb",
 }
 ALLOWED_MODULES = (
     "br/public:avm/res/web/site:0.24.1",
@@ -124,8 +124,8 @@ EXPECTED_PREVIEW_WORKFLOW_SHA256 = (
     "3359a098192ae5edbf54c5b4b"
 )
 EXPECTED_DEPLOY_WORKFLOW_SHA256 = (
-    "bc84c1b0fd0695be0f5b24c5b78d5065a5239d573"
-    "e4e95e522bc66cdcbccbb54"
+    "3fe0815aaa2c1a96de1a5a3edcd997ea9097c62b"
+    "f472957248f02167b16e561b"
 )
 EXPECTED_BICEP_SOURCE_SHA256 = (
     "e054383c5407a4b42b95656f2eaa3b8292d9d4a"
@@ -1305,6 +1305,8 @@ def validate_deploy_workflow(text: str) -> list[str]:
         'preflight "log-tinodo-monitoring-proof-010" '
         '"Microsoft.OperationalInsights/workspaces" "herald" required',
         "vnet-tinodo-monitoring-flex-proof-010",
+        "nsg-tinodo-monitoring-flex-proof-010",
+        "Microsoft.Network/networkSecurityGroups",
         "Microsoft.Network/privateEndpoints",
         "Microsoft.ContainerInstance/containerGroups",
         "snet-private-probe",

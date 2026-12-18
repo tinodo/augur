@@ -288,6 +288,7 @@ jobs:
           preflight "pep-tinodo-augur-flex-queue-010" "Microsoft.Network/privateEndpoints" "augur"
           preflight "aci-tinodo-augur-flex-probe-010" "Microsoft.ContainerInstance/containerGroups" "augur" optional "probe"
           preflight "vnet-tinodo-monitoring-flex-proof-010" "Microsoft.Network/virtualNetworks" "monitoring-autopilot" required "shared-network"
+          preflight "nsg-tinodo-monitoring-flex-proof-010" "Microsoft.Network/networkSecurityGroups" "monitoring-autopilot" required "shared-network"
           preflight "nat-tinodo-monitoring-flex-proof-010" "Microsoft.Network/natGateways" "monitoring-autopilot" required "shared-network"
           preflight "pip-tinodo-monitoring-flex-proof-010" "Microsoft.Network/publicIPAddresses" "monitoring-autopilot" required "shared-network"
           preflight "privatelink.blob.core.windows.net" "Microsoft.Network/privateDnsZones" "monitoring-autopilot" required "shared-dns"
@@ -300,6 +301,8 @@ jobs:
           test "$(jq -r '.subnets[] | select(.name=="snet-flex-app") | .delegations[0].serviceName' <<<"$VNET")" = "Microsoft.App/environments"
           test "$(jq -r '.subnets[] | select(.name=="snet-private-probe") | .delegations[0].serviceName' <<<"$VNET")" = "Microsoft.ContainerInstance/containerGroups"
           test "$(jq -r '.subnets[] | select(.name=="snet-private-probe") | .natGateway.id' <<<"$VNET")" != "null"
+          test "$(jq -r '[.subnets[].networkSecurityGroup.id] | unique | length' <<<"$VNET")" = "1"
+          test "$(jq -r '[.subnets[].networkSecurityGroup.id] | unique[0] | split("/")[-1]' <<<"$VNET")" = "nsg-tinodo-monitoring-flex-proof-010"
           RUNTIME_IDENTITY="$(az identity list \
             --resource-group "$PROOF_RESOURCE_GROUP" \
             -o json | jq \

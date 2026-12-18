@@ -231,6 +231,8 @@ def lint_workflow(path: Path, text: str) -> list[str]:
             'test "${actual_type,,}" = "${resource_type,,}"',
             'log-tinodo-monitoring-proof-010',
             "vnet-tinodo-monitoring-flex-proof-010",
+            "nsg-tinodo-monitoring-flex-proof-010",
+            "Microsoft.Network/networkSecurityGroups",
             "Microsoft.Network/privateEndpoints",
             "Microsoft.ContainerInstance/containerGroups",
             "snet-private-probe",

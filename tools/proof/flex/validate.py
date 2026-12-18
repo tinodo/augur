@@ -297,6 +297,8 @@ def validate_tooling() -> list[str]:
         or '"--client-id"' not in probe_text
         or '"--subnet"' not in probe_text
         or '"--ip-address"' not in probe_text
+        or "NETWORK_SECURITY_GROUP_NAME" not in probe_text
+        or "networkSecurityGroup" not in probe_text
         or "delete_probe_resource" not in probe_text
         or "ProbeAcceptedError" not in probe_text
         or "probeContainerDeleted" not in probe_text

@@ -36,6 +36,7 @@ BLOB_PRIVATE_ENDPOINT_NAME = "pep-tinodo-augur-flex-blob-010"
 QUEUE_PRIVATE_ENDPOINT_NAME = "pep-tinodo-augur-flex-queue-010"
 NAT_PUBLIC_IP_NAME = "pip-tinodo-monitoring-flex-proof-010"
 NAT_GATEWAY_NAME = "nat-tinodo-monitoring-flex-proof-010"
+NETWORK_SECURITY_GROUP_NAME = "nsg-tinodo-monitoring-flex-proof-010"
 
 
 class ProbeError(RuntimeError):
@@ -522,6 +523,25 @@ def verify_network(
         or virtual_network.get("tags", {}).get("role") != "shared-network"
     ):
         raise ProbeError("the shared virtual network is not owned proof")
+    network_security_group = az(
+        [
+            "network",
+            "nsg",
+            "show",
+            "--resource-group",
+            resource_group,
+            "--name",
+            NETWORK_SECURITY_GROUP_NAME,
+        ]
+    )
+    if (
+        network_security_group.get("tags", {}).get("product")
+        != "monitoring-autopilot"
+        or network_security_group.get("tags", {}).get("purpose") != "flex-proof"
+        or network_security_group.get("tags", {}).get("role") != "shared-network"
+        or network_security_group.get("securityRules") != []
+    ):
+        raise ProbeError("the shared network security group is not owned proof")
     subnet_by_name = {
         subnet.get("name"): subnet
         for subnet in virtual_network.get("subnets", [])
@@ -541,6 +561,13 @@ def verify_network(
         subnet = subnet_by_name[name]
         if subnet.get("addressPrefix") != prefix:
             raise ProbeError(f"subnet {name} has an unexpected address space")
+        if not same_resource_id(
+            (subnet.get("networkSecurityGroup") or {}).get("id"),
+            network_security_group["id"],
+        ):
+            raise ProbeError(
+                f"subnet {name} is not bound to the proof network security group"
+            )
         if delegation_service is None:
             if subnet.get("privateEndpointNetworkPolicies") != "Disabled":
                 raise ProbeError(
@@ -630,6 +657,7 @@ def verify_network(
             raise ProbeError(f"private DNS link differs for {zone_name}")
     return {
         "virtualNetworkResourceId": virtual_network["id"],
+        "networkSecurityGroupResourceId": network_security_group["id"],
         "probeSubnetResourceId": (
             f"{virtual_network['id']}/subnets/{values['probeSubnetName']}"
         ),
@@ -710,6 +738,11 @@ def verify_inventory(resource_group: str) -> dict[str, Any]:
             "shared-network",
         ),
         ("Microsoft.Network/natGateways", NAT_GATEWAY_NAME, "shared-network"),
+        (
+            "Microsoft.Network/networkSecurityGroups",
+            NETWORK_SECURITY_GROUP_NAME,
+            "shared-network",
+        ),
         (
             "Microsoft.Network/publicIPAddresses",
             NAT_PUBLIC_IP_NAME,

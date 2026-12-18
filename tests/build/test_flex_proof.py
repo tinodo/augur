@@ -236,6 +236,120 @@ class FlexProofTests(unittest.TestCase):
         run_probe.assert_called_once()
         sleep.assert_not_called()
 
+    def test_live_probe_requires_network_security_group_on_every_subnet(
+        self,
+    ) -> None:
+        probe = load_tool("live_probe.py")
+        values = {
+            "virtualNetworkName": "proof-vnet",
+            "flexSubnetName": "flex-subnet",
+            "privateEndpointSubnetName": "endpoint-subnet",
+            "probeSubnetName": "probe-subnet",
+            "blobPrivateDnsZoneName": "blob-zone",
+            "queuePrivateDnsZoneName": "queue-zone",
+        }
+        group_id = "/subscriptions/example/resourceGroups/proof"
+        virtual_network_id = (
+            f"{group_id}/providers/Microsoft.Network/"
+            "virtualNetworks/proof-vnet"
+        )
+        network_security_group_id = (
+            f"{group_id}/providers/Microsoft.Network/networkSecurityGroups/"
+            f"{probe.NETWORK_SECURITY_GROUP_NAME}"
+        )
+        virtual_network = {
+            "id": virtual_network_id,
+            "tags": {
+                "product": "monitoring-autopilot",
+                "purpose": "flex-proof",
+                "role": "shared-network",
+            },
+            "subnets": [
+                {
+                    "name": "flex-subnet",
+                    "addressPrefix": "10.210.1.0/24",
+                    "networkSecurityGroup": {"id": network_security_group_id},
+                    "delegations": [
+                        {"serviceName": "Microsoft.App/environments"}
+                    ],
+                },
+                {
+                    "name": "endpoint-subnet",
+                    "addressPrefix": "10.210.2.0/24",
+                    "networkSecurityGroup": {"id": network_security_group_id},
+                    "privateEndpointNetworkPolicies": "Disabled",
+                },
+                {
+                    "name": "probe-subnet",
+                    "addressPrefix": "10.210.3.0/24",
+                    "networkSecurityGroup": {"id": network_security_group_id},
+                    "delegations": [
+                        {
+                            "serviceName": (
+                                "Microsoft.ContainerInstance/containerGroups"
+                            )
+                        }
+                    ],
+                    "natGateway": {
+                        "id": (
+                            f"{group_id}/providers/Microsoft.Network/"
+                            f"natGateways/{probe.NAT_GATEWAY_NAME}"
+                        )
+                    },
+                },
+            ],
+        }
+        network_security_group = {
+            "id": network_security_group_id,
+            "tags": {
+                "product": "monitoring-autopilot",
+                "purpose": "flex-proof",
+                "role": "shared-network",
+            },
+            "securityRules": [],
+        }
+        public_ip = {
+            "id": (
+                f"{group_id}/providers/Microsoft.Network/publicIPAddresses/"
+                f"{probe.NAT_PUBLIC_IP_NAME}"
+            ),
+            "sku": {"name": "Standard"},
+            "publicIPAllocationMethod": "Static",
+            "publicIPAddressVersion": "IPv4",
+        }
+        nat_gateway = {
+            "id": (
+                f"{group_id}/providers/Microsoft.Network/"
+                f"natGateways/{probe.NAT_GATEWAY_NAME}"
+            ),
+            "publicIpAddresses": [{"id": public_ip["id"]}],
+        }
+        links = [
+            {
+                "name": "lnk-proof-vnet",
+                "virtualNetwork": {"id": virtual_network_id},
+                "registrationEnabled": False,
+            }
+        ]
+        with mock.patch.object(
+            probe,
+            "az",
+            side_effect=[
+                virtual_network,
+                network_security_group,
+                {"id": group_id},
+                public_ip,
+                nat_gateway,
+                links,
+                links,
+            ],
+        ):
+            evidence = probe.verify_network("rg-proof", values)
+        self.assertEqual(
+            evidence["networkSecurityGroupResourceId"],
+            network_security_group_id,
+        )
+
     def test_cleanup_is_idempotent_when_group_is_absent(self) -> None:
         cleanup = load_tool("cleanup.py")
         with mock.patch.object(cleanup, "group_id", return_value=None):
