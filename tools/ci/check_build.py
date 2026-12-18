@@ -74,7 +74,7 @@ EXPECTED_FLEX_PROOF_FILE_SHA256 = {
     "iac/proof/flex/expected-inventory.json": "5bb18eb57626bf5355b2211dc5e937d2f33b9d16744ccfcf8a8a183f3c67eeb2",
     "iac/proof/flex/main.bicep": "5fd2acf14257e14603da5796e88a284222b20e1294118fdfaf0fa62099d7f2c3",
     "iac/proof/flex/parameters.proof.json": "0aba3866027b133cee4b2a56303f35d885961435d47e3bccf89d84de41691ef0",
-    "tests/build/test_flex_proof.py": "54e9b55ef869d7f0c29fcff5949a5aa12baaf44415bd222cd5e940afcf9faa30",
+    "tests/build/test_flex_proof.py": "81560e9f77fa0fce6026f70bf2e0215dd63340a745e609dfde43164ee726e14b",
     "tests/proof/flex/Augur.FlexProof.Tests/Augur.FlexProof.Tests.csproj": "e02205bf64b24062f646e2a67afd6696b8fd8822f2894700a42da72645a89315",
     "tests/proof/flex/Augur.FlexProof.Tests/ProofInvocationTests.cs": "ab2736aee2297b8ee70677af6c582b9788b50903fa1e3bf0eafdf3c708948dcd",
     "tests/proof/flex/Augur.FlexProof.Tests/packages.lock.json": "82f95feeb277d471372005d70ae22a893a3c6870f6391c0cf383ced2a0a48d02",
@@ -86,8 +86,8 @@ EXPECTED_FLEX_PROOF_FILE_SHA256 = {
     "tools/proof/flex/cleanup.py": "fcef8c61bd7cc36ae5f18a70d359e0b4d6335b81c7db5f52fc260a7d7f1d1acd",
     "tools/proof/flex/host.json": "3dac548f4a3724fd99f0f83482bd3464666159b96d5412f10c0f35f2729a1778",
     "tools/proof/flex/live_probe.py": "17386fdc58108eaf79097a5f9675e414c16d47306a9c4c6037cb697c4f4e282b",
-    "tools/proof/flex/owner_setup.ps1": "bc5bc722b1c1a6c8bc1d9d4d073c4cb31628375f662586a08db7ba104f520f5d",
-    "tools/proof/flex/owner_teardown.ps1": "58dde3b65c96cc1afb56ace015a89ab098c265ac2204a6897ad7784643873fbf",
+    "tools/proof/flex/owner_setup.ps1": "f63003422f4fea68f81a3877ba0f95ba403ce762f899612098e28cc604fe0d50",
+    "tools/proof/flex/owner_teardown.ps1": "004cf56f92882564dec6f581447cb199cdb2795d2dd5d575ddb698aca37dea74",
     "tools/proof/flex/package.py": "a5b53e5ecda118c3a1174c520063d13d7160150b0fde560e158e11be35cefaaa",
     "tools/proof/flex/packages.lock.json": "e4cda87376a61829a4559544dc7b0cef3c0631b7aa0d240bb0d2a7bc419d8218",
     "tools/proof/flex/validate.py": "e420395f7cc4a4a7230c0e5abf3828181a31284fa50f65f25bfb5de77ba2a1ee",
@@ -124,8 +124,8 @@ EXPECTED_PREVIEW_WORKFLOW_SHA256 = (
     "3359a098192ae5edbf54c5b4b"
 )
 EXPECTED_DEPLOY_WORKFLOW_SHA256 = (
-    "6495d3da3cf8795698fce25c6abc641a0f2456e"
-    "e408060cab9421128f05ab4a7"
+    "b3608fe0e7e2d934c0273f30563a76ce5f80414"
+    "2d27bf785fbdeef4dd579edfa"
 )
 EXPECTED_BICEP_SOURCE_SHA256 = (
     "e054383c5407a4b42b95656f2eaa3b8292d9d4a"
