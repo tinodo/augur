@@ -187,6 +187,7 @@ ALLOWED_CHANGE_PREFIXES = (
     "src/ScopeController/",
     "src/Librarian/",
     "src/Registrar/",
+    "iac/runtime/",
     ".github/workflows/",
     "iac/proof/",
     "iac/proof/flex/",
@@ -206,6 +207,7 @@ ALLOWED_CHANGE_PREFIXES = (
     "tests/proof/flex/",
 )
 ALLOWED_CHANGE_FILES = {
+    ".azure/deployment-plan.md",
     ".github/CODEOWNERS",
     ".github/dependabot.yml",
     ".github/PULL_REQUEST_TEMPLATE.md",
