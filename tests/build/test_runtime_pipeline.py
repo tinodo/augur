@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -18,6 +19,7 @@ from tools.ci.runtime_pipeline import (  # noqa: E402
     read_package_manifest,
     resolve_runtime_inventory,
     validate_what_if,
+    verify_live_runtime,
 )
 
 
@@ -130,6 +132,38 @@ class RuntimePipelineTests(unittest.TestCase):
         resources.append(dict(resources[0]))
         with self.assertRaises(RuntimePipelineError):
             resolve_runtime_inventory(resources)
+
+    def test_live_verification_queries_flex_function_state(self) -> None:
+        def azure_value(command: list[str], *, label: str) -> str:
+            if command[:2] == ["functionapp", "show"]:
+                self.assertEqual(label, "verify Function App state")
+                self.assertIn("--query", command)
+                query = command[command.index("--query") + 1]
+                self.assertEqual(query, "properties.state")
+                return "Running"
+            self.assertEqual(
+                command[:4],
+                ["eventgrid", "system-topic", "event-subscription", "show"],
+            )
+            self.assertEqual(label, "verify Event Grid subscription")
+            return "Succeeded"
+
+        with (
+            patch(
+                "tools.ci.runtime_pipeline.azure_value",
+                side_effect=azure_value,
+            ),
+            patch(
+                "tools.ci.runtime_pipeline.azure_json",
+                return_value=[{"name": "worker"}],
+            ),
+        ):
+            group = "runtime"
+            verify_live_runtime(
+                resource_group=group,
+                applications=["herald-FeedController"],
+                system_topic="runtime-topic",
+            )
 
 
 if __name__ == "__main__":
