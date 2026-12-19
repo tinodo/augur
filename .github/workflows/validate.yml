@@ -1,0 +1,184 @@
+name: validate
+
+on:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_run:
+    workflows:
+      - preview
+    types:
+      - requested
+      - completed
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+  statuses: write
+
+jobs:
+  trusted_build:
+    name: trusted build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out trusted policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: policy
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out merged main source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install trusted pinned parser
+        run: python -m pip install --requirement policy/tools/ci/requirements.txt
+      - name: Verify first-policy bootstrap
+        if: hashFiles('source/Augur.slnx') == ''
+        run: python policy/tools/ci/check_build.py --policy-only
+      - name: Set up .NET from trusted global.json
+        if: hashFiles('source/Augur.slnx') != ''
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: policy/global.json
+      - name: Restore locked dependencies
+        if: hashFiles('source/Augur.slnx') != ''
+        working-directory: source
+        run: dotnet restore Augur.slnx --locked-mode
+      - name: Verify format
+        if: hashFiles('source/Augur.slnx') != ''
+        working-directory: source
+        run: dotnet format Augur.slnx --verify-no-changes --no-restore
+      - name: Build Release
+        if: hashFiles('source/Augur.slnx') != ''
+        working-directory: source
+        run: dotnet build Augur.slnx -c Release --no-restore
+      - name: Test build boundary with trusted policy
+        if: hashFiles('source/Augur.slnx') != ''
+        env:
+          AUGUR_WORKSPACE: ${{ github.workspace }}/source
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          dotnet test "$AUGUR_WORKSPACE/Augur.slnx" -c Release --no-build
+          python -B -m unittest discover -q -s "$AUGUR_WORKSPACE/tests/build" -p 'test_*.py'
+      - name: Install pinned Bicep
+        if: hashFiles('source/Augur.slnx') != ''
+        run: az bicep install --version v0.49.2
+      - name: Compile runtime IaC
+        if: hashFiles('source/Augur.slnx') != ''
+        working-directory: source
+        run: |
+          az bicep restore --file iac/runtime/main.bicep --force
+          az bicep build --file iac/runtime/main.bicep --stdout > /dev/null
+          az bicep build --file iac/runtime/event-grid.bicep --stdout > /dev/null
+      - name: Verify trusted scaffold and workflow boundaries
+        env:
+          AUGUR_WORKSPACE: ${{ github.workspace }}/source
+          BASE_SHA: ${{ github.event.before }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          if [ -f "$AUGUR_WORKSPACE/Augur.slnx" ]; then
+            if [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+              python "$GITHUB_WORKSPACE/policy/tools/ci/check_build.py" --head "$SOURCE_SHA"
+            else
+              python "$GITHUB_WORKSPACE/policy/tools/ci/check_build.py" --base "$BASE_SHA" --head "$SOURCE_SHA"
+            fi
+          else
+            python "$GITHUB_WORKSPACE/policy/tools/ci/check_build.py" --policy-only
+          fi
+      - name: Capture reviewed build artifact
+        if: hashFiles('source/Augur.slnx') != ''
+        working-directory: source
+        run: |
+          mkdir -p artifacts
+          git rev-parse HEAD > artifacts/commit.txt
+          sha256sum iac/runtime/main.bicep > artifacts/iac.sha256
+          sha256sum iac/runtime/event-grid.bicep >> artifacts/iac.sha256
+          sha256sum contracts/feed/herald-v2.pin.json > artifacts/contract.sha256
+      - name: Upload build evidence
+        if: hashFiles('source/Augur.slnx') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: augur-build-evidence-${{ github.sha }}
+          path: source/artifacts/
+          if-no-files-found: error
+          retention-days: 14
+  trusted_invalidate:
+    name: trusted invalidate
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out trusted policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: policy
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Invalidate stale PR statuses
+        working-directory: policy
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          STATUS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          POLICY_ROOT: ${{ github.workspace }}/policy
+          POLICY_SHA: ${{ github.sha }}
+          PYTHONPATH: ${{ github.workspace }}/policy
+        run: python -B -P -m tools.ci.check_open_prs --invalidate-only
+  trusted_poll:
+    name: trusted poll
+    if: always() && (github.event_name == 'schedule' || (github.event_name == 'workflow_run' && github.event.workflow_run.path == '.github/workflows/preview.yml') || (github.event_name == 'push' && needs.trusted_build.result == 'success' && needs.trusted_invalidate.result == 'success'))
+    needs:
+      - trusted_build
+      - trusted_invalidate
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out trusted policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: policy
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install trusted pinned parser
+        run: python -m pip install --requirement policy/tools/ci/requirements.txt
+      - name: Validate all open pull requests
+        working-directory: policy
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          STATUS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          POLICY_ROOT: ${{ github.workspace }}/policy
+          POLICY_SHA: ${{ github.sha }}
+          PYTHONPATH: ${{ github.workspace }}/policy
+        run: python -B -P -m tools.ci.check_open_prs
+  checks:
+    name: checks
+    if: always() && (github.event_name != 'workflow_run' || github.event.workflow_run.path == '.github/workflows/preview.yml')
+    needs:
+      - trusted_build
+      - trusted_invalidate
+      - trusted_poll
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all event-specific trusted checks
+        env:
+          BUILD_RESULT: ${{ needs.trusted_build.result }}
+          INVALIDATE_RESULT: ${{ needs.trusted_invalidate.result }}
+          POLL_RESULT: ${{ needs.trusted_poll.result }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          case "$EVENT_NAME" in
+            push) test "$BUILD_RESULT" = "success" && test "$INVALIDATE_RESULT" = "success" && test "$POLL_RESULT" = "success" ;;
+            schedule) test "$POLL_RESULT" = "success" ;;
+            workflow_run) test "$POLL_RESULT" = "success" ;;
+            *) exit 1 ;;
+          esac

@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "kind": "rule_operation",
+  "operation": "cleanup",
+  "id": "operation-cleanup-fixture",
+  "generation": 9,
+  "scopeId": "scope-augur-brain",
+  "target": {
+    "resourceId": "resource:augur-retired",
+    "incarnation": "incarnation-retired"
+  },
+  "ownershipEvidenceHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  "absenceEvidenceHash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "reason": "verified_target_absence",
+  "approvalRef": "approval-cleanup-fixture",
+  "observedAt": "2026-01-02T03:00:00Z",
+  "expiresAt": "2026-01-02T03:05:00Z",
+  "idempotencyKey": "idempotency-cleanup-fixture"
+}

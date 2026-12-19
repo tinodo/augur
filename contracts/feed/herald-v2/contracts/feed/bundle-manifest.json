@@ -1,0 +1,36 @@
+{
+  "bundle": "herald-feed-contract",
+  "bundleSha256": "b0ddb57dde8d3eb0888cdd0b2029e28e2788fa06c201f13643d08d1489a75c24",
+  "files": [
+    {
+      "path": "contracts/feed/resource-changed-v2.schema.json",
+      "sha256": "41bc59b669e7e768a9d62a7fe6c03e95468eea17259c5e51686a62b43f9ec577"
+    },
+    {
+      "path": "contracts/feed/resource-deleted-v2.schema.json",
+      "sha256": "1dc29d38c6f82b46802c0064893725a85f8f70e456458dc1e58243495ff8a6c0"
+    },
+    {
+      "path": "contracts/feed/subscription-connected-v2.schema.json",
+      "sha256": "16cb03d5eb9fbeb140a86a64efe5a5063b36c63b1005f99fbd0fef42c3803568"
+    },
+    {
+      "path": "contracts/feed/verify_bundle.py",
+      "sha256": "9c5029851c97ba75762d56a76474102f5e8727749c97c4ded5f4caed5b9ba42e"
+    },
+    {
+      "path": "docs/contracts/README.md",
+      "sha256": "854c94adb5bad77c2521b91b790e16853f3a9e8e7bd8cd7fd1289333b6967dec"
+    },
+    {
+      "path": "registry/schema/replay-command.schema.json",
+      "sha256": "21b7d981b324aebaaed6464c71403847c3f9ee0ef635bb3f05a71bfcef30da5e"
+    },
+    {
+      "path": "registry/schema/subscriber-registry.schema.json",
+      "sha256": "c3b90ebca1c8368102f33cdf2e15d655a795fa536b2109c018c595bb9b7a1ad4"
+    }
+  ],
+  "majorVersion": 2,
+  "schemaVersion": 1
+}

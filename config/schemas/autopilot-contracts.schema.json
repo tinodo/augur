@@ -1,0 +1,671 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:augur:contract:autopilot-contracts:1",
+  "title": "Augur typed contract envelopes",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/approval"
+    },
+    {
+      "$ref": "#/$defs/card"
+    },
+    {
+      "$ref": "#/$defs/upsert"
+    },
+    {
+      "$ref": "#/$defs/cleanup"
+    },
+    {
+      "$ref": "#/$defs/costHold"
+    },
+    {
+      "$ref": "#/$defs/outcome"
+    },
+    {
+      "$ref": "#/$defs/operatorCommand"
+    },
+    {
+      "$ref": "#/$defs/telemetry"
+    }
+  ],
+  "$defs": {
+    "symbol": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+    },
+    "cardId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 112,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,111}$"
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "utcTime": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "resourceId",
+        "incarnation"
+      ],
+      "properties": {
+        "resourceId": {
+          "$ref": "#/$defs/symbol"
+        },
+        "incarnation": {
+          "$ref": "#/$defs/symbol"
+        }
+      }
+    },
+    "approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "id",
+        "generation",
+        "scopeId",
+        "artifactKind",
+        "artifactHash",
+        "operationHash",
+        "operation",
+        "reviewer",
+        "approvedAt",
+        "expiresAt",
+        "revokedAt"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "kind": {
+          "const": "approval"
+        },
+        "id": {
+          "$ref": "#/$defs/symbol"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "scopeId": {
+          "$ref": "#/$defs/symbol"
+        },
+        "artifactKind": {
+          "enum": [
+            "rule_operation",
+            "plan",
+            "card"
+          ]
+        },
+        "artifactHash": {
+          "$ref": "#/$defs/hash"
+        },
+        "operationHash": {
+          "$ref": "#/$defs/hash"
+        },
+        "operation": {
+          "enum": [
+            "upsert",
+            "cleanup"
+          ]
+        },
+        "reviewer": {
+          "$ref": "#/$defs/symbol"
+        },
+        "approvedAt": {
+          "$ref": "#/$defs/utcTime"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/utcTime"
+        },
+        "revokedAt": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/utcTime"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "card": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "id",
+        "version",
+        "purpose",
+        "scenario",
+        "signalTypes",
+        "dimensions",
+        "evidenceHashes",
+        "limitations",
+        "epoch",
+        "contentHash"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "kind": {
+          "const": "card"
+        },
+        "id": {
+          "$ref": "#/$defs/cardId"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "purpose": {
+          "$ref": "#/$defs/symbol"
+        },
+        "scenario": {
+          "$ref": "#/$defs/symbol"
+        },
+        "signalTypes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 25,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/symbol"
+          }
+        },
+        "dimensions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "values"
+            ],
+            "properties": {
+              "name": {
+                "$ref": "#/$defs/symbol"
+              },
+              "values": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 25,
+                "uniqueItems": true,
+                "items": {
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128,
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+                    },
+                    {
+                      "type": "integer",
+                      "minimum": -9007199254740991,
+                      "maximum": 9007199254740991
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "evidenceHashes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 25,
+          "items": {
+            "$ref": "#/$defs/hash"
+          }
+        },
+        "limitations": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 25,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/symbol"
+          }
+        },
+        "epoch": {
+          "$ref": "#/$defs/symbol"
+        },
+        "contentHash": {
+          "$ref": "#/$defs/hash"
+        }
+      }
+    },
+    "upsert": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "operation",
+        "id",
+        "generation",
+        "scopeId",
+        "target",
+        "modelRef",
+        "cardRef",
+        "routeKey",
+        "expectedRuleHashes",
+        "proposedCostMicrosUsd",
+        "approvalRef",
+        "observedAt",
+        "expiresAt",
+        "idempotencyKey"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "kind": {
+          "const": "rule_operation"
+        },
+        "operation": {
+          "const": "upsert"
+        },
+        "id": {
+          "$ref": "#/$defs/symbol"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "scopeId": {
+          "$ref": "#/$defs/symbol"
+        },
+        "target": {
+          "$ref": "#/$defs/target"
+        },
+        "modelRef": {
+          "type": "string",
+          "pattern": "^model:[A-Za-z0-9][A-Za-z0-9._-]{0,121}$",
+          "maxLength": 128
+        },
+        "cardRef": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,111}:(?:[1-9][0-9]{0,14}|[1-8][0-9]{15}|900[0-6][0-9]{12}|90070[0-9]{11}|90071[0-8][0-9]{10}|900719[0-8][0-9]{9}|9007199[0-1][0-9]{8}|90071992[0-4][0-9]{7}|900719925[0-3][0-9]{6}|9007199254[0-6][0-9]{5}|90071992547[0-3][0-9]{4}|9007199254740[0-8][0-9]{2}|90071992547409[0-8][0-9]|9007199254740990|9007199254740991)$",
+          "maxLength": 129
+        },
+        "routeKey": {
+          "type": "string",
+          "pattern": "^route:[A-Za-z0-9][A-Za-z0-9._-]{0,121}$",
+          "maxLength": 128
+        },
+        "expectedRuleHashes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 25,
+          "items": {
+            "$ref": "#/$defs/hash"
+          }
+        },
+        "proposedCostMicrosUsd": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000
+        },
+        "approvalRef": {
+          "$ref": "#/$defs/symbol"
+        },
+        "observedAt": {
+          "$ref": "#/$defs/utcTime"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/utcTime"
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/symbol"
+        }
+      }
+    },
+    "cleanup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "operation",
+        "id",
+        "generation",
+        "scopeId",
+        "target",
+        "ownershipEvidenceHash",
+        "absenceEvidenceHash",
+        "reason",
+        "approvalRef",
+        "observedAt",
+        "expiresAt",
+        "idempotencyKey"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "kind": {
+          "const": "rule_operation"
+        },
+        "operation": {
+          "const": "cleanup"
+        },
+        "id": {
+          "$ref": "#/$defs/symbol"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "scopeId": {
+          "$ref": "#/$defs/symbol"
+        },
+        "target": {
+          "$ref": "#/$defs/target"
+        },
+        "ownershipEvidenceHash": {
+          "$ref": "#/$defs/hash"
+        },
+        "absenceEvidenceHash": {
+          "$ref": "#/$defs/hash"
+        },
+        "reason": {
+          "enum": [
+            "verified_target_absence",
+            "authorized_teardown",
+            "authorized_rule_retirement"
+          ]
+        },
+        "approvalRef": {
+          "$ref": "#/$defs/symbol"
+        },
+        "observedAt": {
+          "$ref": "#/$defs/utcTime"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/utcTime"
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/symbol"
+        }
+      }
+    },
+    "costHold": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "id",
+        "operationId",
+        "scopeId",
+        "amountMicrosUsd",
+        "month",
+        "status",
+        "createdAt",
+        "expiresAt"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "kind": {
+          "const": "cost_hold"
+        },
+        "id": {
+          "$ref": "#/$defs/symbol"
+        },
+        "operationId": {
+          "$ref": "#/$defs/symbol"
+        },
+        "scopeId": {
+          "$ref": "#/$defs/symbol"
+        },
+        "amountMicrosUsd": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000
+        },
+        "month": {
+          "type": "string",
+          "pattern": "^(?!0000)[0-9]{4}-(0[1-9]|1[0-2])$"
+        },
+        "status": {
+          "enum": [
+            "reserved",
+            "committed",
+            "reconciled",
+            "released"
+          ]
+        },
+        "createdAt": {
+          "$ref": "#/$defs/utcTime"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/utcTime"
+        }
+      }
+    },
+    "outcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "id",
+        "operationId",
+        "scopeId",
+        "primary",
+        "reasonCode",
+        "recordedAt"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "kind": {
+          "const": "outcome"
+        },
+        "id": {
+          "$ref": "#/$defs/symbol"
+        },
+        "operationId": {
+          "$ref": "#/$defs/symbol"
+        },
+        "scopeId": {
+          "$ref": "#/$defs/symbol"
+        },
+        "primary": {
+          "enum": [
+            "observed",
+            "converged",
+            "no_rule_needed",
+            "pending_knowledge",
+            "unsupported",
+            "awaiting_approval",
+            "over_budget",
+            "opted_out",
+            "blocked",
+            "failed_retrying",
+            "needs_human",
+            "cleaned",
+            "settling",
+            "covered_by_others",
+            "left_to_people"
+          ]
+        },
+        "reasonCode": {
+          "$ref": "#/$defs/symbol"
+        },
+        "recordedAt": {
+          "$ref": "#/$defs/utcTime"
+        }
+      }
+    },
+    "operatorCommand": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "id",
+        "command",
+        "scopeId",
+        "approvalRef",
+        "requestedBy",
+        "requestedAt",
+        "idempotencyKey"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "kind": {
+          "const": "operator_command"
+        },
+        "id": {
+          "$ref": "#/$defs/symbol"
+        },
+        "command": {
+          "enum": [
+            "stop_apply",
+            "stop_learning",
+            "suspend_scope",
+            "return_to_people",
+            "retire_approval",
+            "replay"
+          ]
+        },
+        "scopeId": {
+          "$ref": "#/$defs/symbol"
+        },
+        "approvalRef": {
+          "$ref": "#/$defs/symbol"
+        },
+        "requestedBy": {
+          "type": "string",
+          "pattern": "^command:[A-Za-z0-9][A-Za-z0-9._-]{0,119}$"
+        },
+        "requestedAt": {
+          "$ref": "#/$defs/utcTime"
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/symbol"
+        }
+      }
+    },
+    "telemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "id",
+        "assessmentId",
+        "scopeId",
+        "outcome",
+        "inputHashes",
+        "recordedAt",
+        "reasonCode",
+        "measures"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "kind": {
+          "const": "telemetry"
+        },
+        "id": {
+          "$ref": "#/$defs/symbol"
+        },
+        "assessmentId": {
+          "$ref": "#/$defs/symbol"
+        },
+        "scopeId": {
+          "$ref": "#/$defs/symbol"
+        },
+        "outcome": {
+          "enum": [
+            "observed",
+            "converged",
+            "no_rule_needed",
+            "pending_knowledge",
+            "unsupported",
+            "awaiting_approval",
+            "over_budget",
+            "opted_out",
+            "blocked",
+            "failed_retrying",
+            "needs_human",
+            "cleaned",
+            "settling",
+            "covered_by_others",
+            "left_to_people"
+          ]
+        },
+        "inputHashes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 25,
+          "items": {
+            "$ref": "#/$defs/hash"
+          }
+        },
+        "recordedAt": {
+          "$ref": "#/$defs/utcTime"
+        },
+        "reasonCode": {
+          "$ref": "#/$defs/symbol"
+        },
+        "measures": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "admittedResources",
+            "rulesPending",
+            "lastObservedAgeSeconds"
+          ],
+          "properties": {
+            "admittedResources": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000000
+            },
+            "rulesPending": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000000
+            },
+            "lastObservedAgeSeconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000000
+            }
+          }
+        }
+      }
+    }
+  }
+}

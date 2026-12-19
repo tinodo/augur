@@ -1,0 +1,807 @@
+// Integrated Herald and Augur development runtime.
+targetScope = 'resourceGroup'
+
+param location string = resourceGroup().location
+param storageBlobDataOwnerRoleId string
+param storageQueueDataContributorRoleId string
+param storageQueueDataMessageSenderRoleId string
+param storageTableDataContributorRoleId string
+param monitoringMetricsPublisherRoleId string
+
+var suffix = take(uniqueString(subscription().subscriptionId, resourceGroup().id, 'monitoring-autopilot-runtime'), 8)
+var heraldStorageName = 'stherald${suffix}'
+var augurStorageName = 'staugur${suffix}'
+var heraldIdentityName = 'id-herald-runtime-${suffix}'
+var augurIdentityName = 'id-augur-runtime-${suffix}'
+var logAnalyticsName = 'log-monitoring-autopilot-${suffix}'
+var heraldApplicationInsightsName = 'appi-herald-${suffix}'
+var augurApplicationInsightsName = 'appi-augur-${suffix}'
+var virtualNetworkName = 'vnet-monitoring-runtime-${suffix}'
+var networkSecurityGroupName = 'nsg-monitoring-runtime-${suffix}'
+var flexSubnetName = 'snet-flex-runtime'
+var privateEndpointSubnetName = 'snet-private-endpoints'
+var blobPrivateDnsZoneName = 'privatelink.blob.${environment().suffixes.storage}'
+var queuePrivateDnsZoneName = 'privatelink.queue.${environment().suffixes.storage}'
+var tablePrivateDnsZoneName = 'privatelink.table.${environment().suffixes.storage}'
+var dnsLinkName = 'lnk-${virtualNetworkName}'
+var heraldQueueEndpoint = 'https://${heraldStorageName}.queue.${environment().suffixes.storage}/'
+var augurQueueEndpoint = 'https://${augurStorageName}.queue.${environment().suffixes.storage}/'
+var heraldTableEndpoint = 'https://${heraldStorageName}.table.${environment().suffixes.storage}/'
+var augurTableEndpoint = 'https://${augurStorageName}.table.${environment().suffixes.storage}/'
+var deploymentContainers = [
+  'deploy-feed-controller'
+  'deploy-sanitizer'
+  'deploy-archive'
+  'deploy-brain'
+  'deploy-hands'
+  'deploy-scope-controller'
+  'deploy-librarian'
+  'deploy-registrar'
+]
+var runtimeContainers = [
+  'herald-archive'
+  'herald-registry'
+  'herald-state'
+  'augur-drafts'
+  'augur-scopes'
+  'augur-evidence'
+  'augur-approvals'
+]
+var heraldContainers = concat(take(deploymentContainers, 3), take(runtimeContainers, 3))
+var augurContainers = concat(skip(deploymentContainers, 3), skip(runtimeContainers, 3))
+var heraldApps = [
+  {
+    name: 'func-herald-feed-${suffix}'
+    worker: 'FeedController'
+    container: 'deploy-feed-controller'
+    plan: 'asp-herald-feed-${suffix}'
+  }
+  {
+    name: 'func-herald-sanitize-${suffix}'
+    worker: 'Sanitizer'
+    container: 'deploy-sanitizer'
+    plan: 'asp-herald-runtime-${suffix}'
+  }
+  {
+    name: 'func-herald-archive-${suffix}'
+    worker: 'Archive'
+    container: 'deploy-archive'
+    plan: 'asp-herald-archive-${suffix}'
+  }
+]
+var augurApps = [
+  {
+    name: 'func-augur-brain-${suffix}'
+    worker: 'Brain'
+    container: 'deploy-brain'
+    plan: 'asp-augur-brain-${suffix}'
+  }
+  {
+    name: 'func-augur-hands-${suffix}'
+    worker: 'Hands'
+    container: 'deploy-hands'
+    plan: 'asp-augur-runtime-${suffix}'
+  }
+  {
+    name: 'func-augur-scope-${suffix}'
+    worker: 'ScopeController'
+    container: 'deploy-scope-controller'
+    plan: 'asp-augur-scope-${suffix}'
+  }
+  {
+    name: 'func-augur-librarian-${suffix}'
+    worker: 'Librarian'
+    container: 'deploy-librarian'
+    plan: 'asp-augur-librarian-${suffix}'
+  }
+  {
+    name: 'func-augur-registrar-${suffix}'
+    worker: 'Registrar'
+    container: 'deploy-registrar'
+    plan: 'asp-augur-registrar-${suffix}'
+  }
+]
+var commonTags = {
+  product: 'monitoring-autopilot'
+  environment: 'development'
+  purpose: 'runtime'
+}
+
+resource networkSecurityGroup 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
+  name: networkSecurityGroupName
+  location: location
+  properties: {
+    securityRules: []
+  }
+  tags: commonTags
+}
+
+resource virtualNetwork 'Microsoft.Network/virtualNetworks@2024-05-01' = {
+  name: virtualNetworkName
+  location: location
+  properties: {
+    addressSpace: {
+      addressPrefixes: [
+        '10.220.0.0/16'
+      ]
+    }
+    subnets: [
+      {
+        name: flexSubnetName
+        properties: {
+          addressPrefix: '10.220.1.0/24'
+          networkSecurityGroup: {
+            id: networkSecurityGroup.id
+          }
+          delegations: [
+            {
+              name: 'delegation'
+              properties: {
+                serviceName: 'Microsoft.App/environments'
+              }
+            }
+          ]
+        }
+      }
+      {
+        name: privateEndpointSubnetName
+        properties: {
+          addressPrefix: '10.220.2.0/24'
+          networkSecurityGroup: {
+            id: networkSecurityGroup.id
+          }
+          privateEndpointNetworkPolicies: 'Disabled'
+        }
+      }
+    ]
+  }
+  tags: commonTags
+}
+
+resource blobPrivateDnsZone 'Microsoft.Network/privateDnsZones@2024-06-01' = {
+  name: blobPrivateDnsZoneName
+  location: 'global'
+  properties: {}
+  tags: commonTags
+}
+
+resource queuePrivateDnsZone 'Microsoft.Network/privateDnsZones@2024-06-01' = {
+  name: queuePrivateDnsZoneName
+  location: 'global'
+  properties: {}
+  tags: commonTags
+}
+
+resource tablePrivateDnsZone 'Microsoft.Network/privateDnsZones@2024-06-01' = {
+  name: tablePrivateDnsZoneName
+  location: 'global'
+  properties: {}
+  tags: commonTags
+}
+
+resource blobDnsLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01' = {
+  parent: blobPrivateDnsZone
+  name: dnsLinkName
+  location: 'global'
+  properties: {
+    registrationEnabled: false
+    virtualNetwork: {
+      id: virtualNetwork.id
+    }
+  }
+}
+
+resource queueDnsLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01' = {
+  parent: queuePrivateDnsZone
+  name: dnsLinkName
+  location: 'global'
+  properties: {
+    registrationEnabled: false
+    virtualNetwork: {
+      id: virtualNetwork.id
+    }
+  }
+}
+
+resource tableDnsLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01' = {
+  parent: tablePrivateDnsZone
+  name: dnsLinkName
+  location: 'global'
+  properties: {
+    registrationEnabled: false
+    virtualNetwork: {
+      id: virtualNetwork.id
+    }
+  }
+}
+
+resource heraldIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: heraldIdentityName
+  location: location
+  tags: union(commonTags, {
+    product: 'herald'
+  })
+}
+
+resource augurIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: augurIdentityName
+  location: location
+  tags: union(commonTags, {
+    product: 'augur'
+  })
+}
+
+resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
+  name: logAnalyticsName
+  location: location
+  properties: {
+    sku: {
+      name: 'PerGB2018'
+    }
+    retentionInDays: 30
+    workspaceCapping: {
+      dailyQuotaGb: json('0.5')
+    }
+    publicNetworkAccessForIngestion: 'Enabled'
+    publicNetworkAccessForQuery: 'Enabled'
+    features: {
+      disableLocalAuth: true
+    }
+  }
+  tags: commonTags
+}
+
+module heraldApplicationInsights 'br/public:avm/res/insights/component:0.6.0' = {
+  name: 'herald-application-insights'
+  params: {
+    name: heraldApplicationInsightsName
+    location: location
+    workspaceResourceId: logAnalytics.id
+    disableLocalAuth: true
+    enableTelemetry: false
+    tags: union(commonTags, {
+      product: 'herald'
+    })
+  }
+}
+
+module augurApplicationInsights 'br/public:avm/res/insights/component:0.6.0' = {
+  name: 'augur-application-insights'
+  params: {
+    name: augurApplicationInsightsName
+    location: location
+    workspaceResourceId: logAnalytics.id
+    disableLocalAuth: true
+    enableTelemetry: false
+    tags: union(commonTags, {
+      product: 'augur'
+    })
+  }
+}
+
+module heraldStorage 'br/public:avm/res/storage/storage-account:0.8.3' = {
+  name: 'herald-runtime-storage'
+  params: {
+    name: heraldStorageName
+    location: location
+    kind: 'StorageV2'
+    skuName: 'Standard_LRS'
+    allowSharedKeyAccess: false
+    defaultToOAuthAuthentication: true
+    allowBlobPublicAccess: false
+    publicNetworkAccess: 'Disabled'
+    networkAcls: {
+      bypass: 'None'
+      defaultAction: 'Deny'
+    }
+    minimumTlsVersion: 'TLS1_2'
+    requireInfrastructureEncryption: true
+    privateEndpoints: [
+      {
+        name: 'pep-herald-blob-${suffix}'
+        service: 'blob'
+        subnetResourceId: '${virtualNetwork.id}/subnets/${privateEndpointSubnetName}'
+        privateDnsZoneGroupName: 'default'
+        privateDnsZoneResourceIds: [
+          blobPrivateDnsZone.id
+        ]
+      }
+      {
+        name: 'pep-herald-queue-${suffix}'
+        service: 'queue'
+        subnetResourceId: '${virtualNetwork.id}/subnets/${privateEndpointSubnetName}'
+        privateDnsZoneGroupName: 'default'
+        privateDnsZoneResourceIds: [
+          queuePrivateDnsZone.id
+        ]
+      }
+      {
+        name: 'pep-herald-table-${suffix}'
+        service: 'table'
+        subnetResourceId: '${virtualNetwork.id}/subnets/${privateEndpointSubnetName}'
+        privateDnsZoneGroupName: 'default'
+        privateDnsZoneResourceIds: [
+          tablePrivateDnsZone.id
+        ]
+      }
+    ]
+    blobServices: {
+      containers: [
+        for containerName in heraldContainers: {
+          name: containerName
+        }
+      ]
+    }
+    queueServices: {
+      queues: [
+        {
+          name: 'raw-events'
+        }
+        {
+          name: 'herald-ingest'
+        }
+        {
+          name: 'herald-canonical'
+        }
+      ]
+    }
+    enableTelemetry: false
+    tags: union(commonTags, {
+      product: 'herald'
+    })
+  }
+}
+
+module augurStorage 'br/public:avm/res/storage/storage-account:0.8.3' = {
+  name: 'augur-runtime-storage'
+  params: {
+    name: augurStorageName
+    location: location
+    kind: 'StorageV2'
+    skuName: 'Standard_LRS'
+    allowSharedKeyAccess: false
+    defaultToOAuthAuthentication: true
+    allowBlobPublicAccess: false
+    publicNetworkAccess: 'Disabled'
+    networkAcls: {
+      bypass: 'None'
+      defaultAction: 'Deny'
+    }
+    minimumTlsVersion: 'TLS1_2'
+    requireInfrastructureEncryption: true
+    privateEndpoints: [
+      {
+        name: 'pep-augur-blob-${suffix}'
+        service: 'blob'
+        subnetResourceId: '${virtualNetwork.id}/subnets/${privateEndpointSubnetName}'
+        privateDnsZoneGroupName: 'default'
+        privateDnsZoneResourceIds: [
+          blobPrivateDnsZone.id
+        ]
+      }
+      {
+        name: 'pep-augur-queue-${suffix}'
+        service: 'queue'
+        subnetResourceId: '${virtualNetwork.id}/subnets/${privateEndpointSubnetName}'
+        privateDnsZoneGroupName: 'default'
+        privateDnsZoneResourceIds: [
+          queuePrivateDnsZone.id
+        ]
+      }
+      {
+        name: 'pep-augur-table-${suffix}'
+        service: 'table'
+        subnetResourceId: '${virtualNetwork.id}/subnets/${privateEndpointSubnetName}'
+        privateDnsZoneGroupName: 'default'
+        privateDnsZoneResourceIds: [
+          tablePrivateDnsZone.id
+        ]
+      }
+    ]
+    blobServices: {
+      containers: [
+        for containerName in augurContainers: {
+          name: containerName
+        }
+      ]
+    }
+    queueServices: {
+      queues: [
+        {
+          name: 'herald-events'
+        }
+        {
+          name: 'augur-monitoring-candidates'
+        }
+      ]
+    }
+    enableTelemetry: false
+    tags: union(commonTags, {
+      product: 'augur'
+    })
+  }
+}
+
+resource heraldPlans 'Microsoft.Web/serverfarms@2025-03-01' = [
+  for app in heraldApps: {
+    name: app.plan
+    location: location
+    kind: 'functionapp,linux'
+    sku: {
+      name: 'FC1'
+      tier: 'FlexConsumption'
+    }
+    properties: {
+      reserved: true
+    }
+    tags: union(commonTags, {
+      product: 'herald'
+      worker: app.worker
+    })
+  }
+]
+
+resource augurPlans 'Microsoft.Web/serverfarms@2025-03-01' = [
+  for app in augurApps: {
+    name: app.plan
+    location: location
+    kind: 'functionapp,linux'
+    sku: {
+      name: 'FC1'
+      tier: 'FlexConsumption'
+    }
+    properties: {
+      reserved: true
+    }
+    tags: union(commonTags, {
+      product: 'augur'
+      worker: app.worker
+    })
+  }
+]
+
+resource heraldStorageAccount 'Microsoft.Storage/storageAccounts@2023-05-01' existing = {
+  name: heraldStorageName
+}
+
+resource augurStorageAccount 'Microsoft.Storage/storageAccounts@2023-05-01' existing = {
+  name: augurStorageName
+}
+
+resource heraldApplicationInsightsComponent 'Microsoft.Insights/components@2020-02-02' existing = {
+  name: heraldApplicationInsightsName
+}
+
+resource augurApplicationInsightsComponent 'Microsoft.Insights/components@2020-02-02' existing = {
+  name: augurApplicationInsightsName
+}
+
+resource heraldStorageBlobRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(heraldStorageAccount.id, heraldIdentity.id, storageBlobDataOwnerRoleId)
+  scope: heraldStorageAccount
+  dependsOn: [
+    heraldStorage
+  ]
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageBlobDataOwnerRoleId)
+    principalId: heraldIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource heraldStorageQueueRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(heraldStorageAccount.id, heraldIdentity.id, storageQueueDataContributorRoleId)
+  scope: heraldStorageAccount
+  dependsOn: [
+    heraldStorage
+  ]
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageQueueDataContributorRoleId)
+    principalId: heraldIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource heraldStorageTableRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(heraldStorageAccount.id, heraldIdentity.id, storageTableDataContributorRoleId)
+  scope: heraldStorageAccount
+  dependsOn: [
+    heraldStorage
+  ]
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageTableDataContributorRoleId)
+    principalId: heraldIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource augurStorageBlobRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(augurStorageAccount.id, augurIdentity.id, storageBlobDataOwnerRoleId)
+  scope: augurStorageAccount
+  dependsOn: [
+    augurStorage
+  ]
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageBlobDataOwnerRoleId)
+    principalId: augurIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource augurStorageQueueRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(augurStorageAccount.id, augurIdentity.id, storageQueueDataContributorRoleId)
+  scope: augurStorageAccount
+  dependsOn: [
+    augurStorage
+  ]
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageQueueDataContributorRoleId)
+    principalId: augurIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource augurStorageTableRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(augurStorageAccount.id, augurIdentity.id, storageTableDataContributorRoleId)
+  scope: augurStorageAccount
+  dependsOn: [
+    augurStorage
+  ]
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageTableDataContributorRoleId)
+    principalId: augurIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource heraldToAugurQueueRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(augurStorageAccount.id, heraldIdentity.id, storageQueueDataMessageSenderRoleId)
+  scope: augurStorageAccount
+  dependsOn: [
+    augurStorage
+  ]
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageQueueDataMessageSenderRoleId)
+    principalId: heraldIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource heraldApplicationInsightsRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(heraldApplicationInsightsComponent.id, heraldIdentity.id, monitoringMetricsPublisherRoleId)
+  scope: heraldApplicationInsightsComponent
+  dependsOn: [
+    heraldApplicationInsights
+  ]
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', monitoringMetricsPublisherRoleId)
+    principalId: heraldIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource augurApplicationInsightsRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(augurApplicationInsightsComponent.id, augurIdentity.id, monitoringMetricsPublisherRoleId)
+  scope: augurApplicationInsightsComponent
+  dependsOn: [
+    augurApplicationInsights
+  ]
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', monitoringMetricsPublisherRoleId)
+    principalId: augurIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+module heraldFunctions 'br/public:avm/res/web/site:0.15.1' = [
+  for (app, index) in heraldApps: {
+    name: '${app.worker}-runtime-function'
+    dependsOn: [
+      heraldStorageBlobRole
+      heraldStorageQueueRole
+      heraldStorageTableRole
+      heraldToAugurQueueRole
+      heraldApplicationInsightsRole
+    ]
+    params: {
+      name: app.name
+      location: location
+      kind: 'functionapp,linux'
+      serverFarmResourceId: heraldPlans[index].id
+      virtualNetworkSubnetId: '${virtualNetwork.id}/subnets/${flexSubnetName}'
+      managedIdentities: {
+        userAssignedResourceIds: [
+          heraldIdentity.id
+        ]
+      }
+      functionAppConfig: {
+        deployment: {
+          storage: {
+            type: 'blobContainer'
+            value: '${heraldStorage.outputs.primaryBlobEndpoint}${app.container}'
+            authentication: {
+              type: 'UserAssignedIdentity'
+              userAssignedIdentityResourceId: heraldIdentity.id
+            }
+          }
+        }
+        scaleAndConcurrency: {
+          instanceMemoryMB: 512
+          maximumInstanceCount: 10
+        }
+        runtime: {
+          name: 'dotnet-isolated'
+          version: '10.0'
+        }
+      }
+      appSettingsKeyValuePairs: {
+        AzureWebJobsStorage__credential: 'managedidentity'
+        AzureWebJobsStorage__clientId: heraldIdentity.properties.clientId
+        AzureWebJobsStorage__blobServiceUri: heraldStorage.outputs.primaryBlobEndpoint
+        AzureWebJobsStorage__queueServiceUri: heraldQueueEndpoint
+        AzureWebJobsStorage__tableServiceUri: heraldTableEndpoint
+        APPLICATIONINSIGHTS_AUTHENTICATION_STRING: 'ClientId=${heraldIdentity.properties.clientId};Authorization=AAD'
+        APPLICATIONINSIGHTS_CONNECTION_STRING: heraldApplicationInsights.outputs.connectionString
+        Runtime__Product: 'Herald'
+        Runtime__Worker: app.worker
+        Herald__BlobServiceUri: heraldStorage.outputs.primaryBlobEndpoint
+        Herald__ArchiveContainer: 'herald-archive'
+        Herald__RegistryContainer: 'herald-registry'
+        Herald__ManagedIdentityClientId: heraldIdentity.properties.clientId
+        Herald__StorageDnsSuffix: environment().suffixes.storage
+        Herald__MaximumReplayEvents: '1024'
+        AugurStorage__credential: 'managedidentity'
+        AugurStorage__clientId: heraldIdentity.properties.clientId
+        AugurStorage__queueServiceUri: augurQueueEndpoint
+      }
+      httpsOnly: true
+      clientAffinityEnabled: false
+      publicNetworkAccess: 'Enabled'
+      basicPublishingCredentialsPolicies: [
+        {
+          name: 'ftp'
+          allow: false
+        }
+        {
+          name: 'scm'
+          allow: false
+        }
+      ]
+      siteConfig: {
+        alwaysOn: false
+        ipSecurityRestrictionsDefaultAction: app.worker == 'FeedController' ? 'Deny' : 'Allow'
+        ipSecurityRestrictions: app.worker == 'FeedController' ? [
+          {
+            action: 'Allow'
+            ipAddress: 'AzureEventGrid'
+            name: 'Allow Azure Event Grid'
+            priority: 100
+            tag: 'ServiceTag'
+          }
+        ] : []
+        minTlsVersion: '1.2'
+        ftpsState: 'Disabled'
+        http20Enabled: true
+        scmIpSecurityRestrictionsUseMain: false
+      }
+      enableTelemetry: false
+      tags: union(commonTags, {
+        product: 'herald'
+        worker: app.worker
+      })
+    }
+  }
+]
+
+module augurFunctions 'br/public:avm/res/web/site:0.15.1' = [
+  for (app, index) in augurApps: {
+    name: '${app.worker}-runtime-function'
+    dependsOn: [
+      augurStorageBlobRole
+      augurStorageQueueRole
+      augurStorageTableRole
+      augurApplicationInsightsRole
+    ]
+    params: {
+      name: app.name
+      location: location
+      kind: 'functionapp,linux'
+      serverFarmResourceId: augurPlans[index].id
+      virtualNetworkSubnetId: '${virtualNetwork.id}/subnets/${flexSubnetName}'
+      managedIdentities: {
+        userAssignedResourceIds: [
+          augurIdentity.id
+        ]
+      }
+      functionAppConfig: {
+        deployment: {
+          storage: {
+            type: 'blobContainer'
+            value: '${augurStorage.outputs.primaryBlobEndpoint}${app.container}'
+            authentication: {
+              type: 'UserAssignedIdentity'
+              userAssignedIdentityResourceId: augurIdentity.id
+            }
+          }
+        }
+        scaleAndConcurrency: {
+          instanceMemoryMB: 512
+          maximumInstanceCount: 10
+        }
+        runtime: {
+          name: 'dotnet-isolated'
+          version: '10.0'
+        }
+      }
+      appSettingsKeyValuePairs: {
+        AzureWebJobsStorage__credential: 'managedidentity'
+        AzureWebJobsStorage__clientId: augurIdentity.properties.clientId
+        AzureWebJobsStorage__blobServiceUri: augurStorage.outputs.primaryBlobEndpoint
+        AzureWebJobsStorage__queueServiceUri: augurQueueEndpoint
+        AzureWebJobsStorage__tableServiceUri: augurTableEndpoint
+        APPLICATIONINSIGHTS_AUTHENTICATION_STRING: 'ClientId=${augurIdentity.properties.clientId};Authorization=AAD'
+        APPLICATIONINSIGHTS_CONNECTION_STRING: augurApplicationInsights.outputs.connectionString
+        Runtime__Product: 'Augur'
+        Runtime__Worker: app.worker
+        AugurState__BlobServiceUri: augurStorage.outputs.primaryBlobEndpoint
+        AugurIdentity__ClientId: augurIdentity.properties.clientId
+        AugurStorage__credential: 'managedidentity'
+        AugurStorage__clientId: augurIdentity.properties.clientId
+        AugurStorage__queueServiceUri: augurQueueEndpoint
+        HeraldQueue__credential: 'managedidentity'
+        HeraldQueue__clientId: augurIdentity.properties.clientId
+        HeraldQueue__queueServiceUri: augurQueueEndpoint
+        Hands__ExecutionEnabled: 'false'
+      }
+      httpsOnly: true
+      clientAffinityEnabled: false
+      publicNetworkAccess: 'Enabled'
+      basicPublishingCredentialsPolicies: [
+        {
+          name: 'ftp'
+          allow: false
+        }
+        {
+          name: 'scm'
+          allow: false
+        }
+      ]
+      siteConfig: {
+        alwaysOn: false
+        minTlsVersion: '1.2'
+        ftpsState: 'Disabled'
+        http20Enabled: true
+      }
+      enableTelemetry: false
+      tags: union(commonTags, {
+        product: 'augur'
+        worker: app.worker
+      })
+    }
+  }
+]
+
+resource resourceGroupTopic 'Microsoft.EventGrid/systemTopics@2025-02-15' = {
+  name: 'egst-runtime-${suffix}'
+  location: 'global'
+  identity: {
+    type: 'None'
+  }
+  properties: {
+    source: resourceGroup().id
+    topicType: 'Microsoft.Resources.ResourceGroups'
+  }
+  tags: commonTags
+}
+
+output heraldStorageAccountName string = heraldStorageName
+output augurStorageAccountName string = augurStorageName
+output heraldFunctionApps array = [for app in heraldApps: app.name]
+output augurFunctionApps array = [for app in augurApps: app.name]
+output heraldIdentityResourceId string = heraldIdentity.id
+output augurIdentityResourceId string = augurIdentity.id
+output logAnalyticsResourceId string = logAnalytics.id
+output resourceGroupTopicName string = resourceGroupTopic.name
+output virtualNetworkResourceId string = virtualNetwork.id
+output flexSubnetResourceId string = '${virtualNetwork.id}/subnets/${flexSubnetName}'
+output privateEndpointSubnetResourceId string = '${virtualNetwork.id}/subnets/${privateEndpointSubnetName}'

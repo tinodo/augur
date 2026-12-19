@@ -1,0 +1,66 @@
+name: preview
+
+on:
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - edited
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    name: preview
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out PR commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install pinned policy parser
+        run: python -m pip install --requirement tools/ci/requirements.txt
+      - name: Verify first-policy bootstrap
+        if: hashFiles('Augur.slnx') == ''
+        run: python tools/ci/check_build.py --policy-only
+      - name: Set up .NET from global.json
+        if: hashFiles('Augur.slnx') != ''
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: global.json
+      - name: Restore locked dependencies
+        if: hashFiles('Augur.slnx') != ''
+        run: dotnet restore Augur.slnx --locked-mode
+      - name: Verify format
+        if: hashFiles('Augur.slnx') != ''
+        run: dotnet format Augur.slnx --verify-no-changes --no-restore
+      - name: Build Release
+        if: hashFiles('Augur.slnx') != ''
+        run: dotnet build Augur.slnx -c Release --no-restore
+      - name: Test build boundary
+        if: hashFiles('Augur.slnx') != ''
+        run: |
+          dotnet test Augur.slnx -c Release --no-build
+          python -B -m unittest discover -q -s tests/build -p 'test_*.py'
+      - name: Verify contract bundle
+        if: hashFiles('Augur.slnx') != ''
+        run: python -B tools/contract/check_contract.py verify-feed-pin
+      - name: Install pinned Bicep
+        if: hashFiles('Augur.slnx') != ''
+        run: az bicep install --version v0.49.2
+      - name: Compile runtime IaC
+        if: hashFiles('Augur.slnx') != ''
+        run: |
+          az bicep restore --file iac/runtime/main.bicep --force
+          az bicep build --file iac/runtime/main.bicep --stdout > /dev/null
+          az bicep build --file iac/runtime/event-grid.bicep --stdout > /dev/null
+      - name: Verify scaffold and workflow boundaries
+        if: hashFiles('Augur.slnx') != ''
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python tools/ci/check_build.py --base "$BASE_SHA" --head "$GITHUB_SHA"

@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Protected execution ticket reference",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "record_type",
+    "schema_version",
+    "ticket_id",
+    "plan_version",
+    "package_id",
+    "repository",
+    "mode",
+    "action",
+    "azure_changes",
+    "workload_alert_mutations",
+    "environment_class",
+    "source_commit",
+    "source_pins_sha256",
+    "artifact_manifest_sha256",
+    "approval_ids",
+    "scope_reference",
+    "created_at",
+    "expires_at"
+  ],
+  "properties": {
+    "record_type": {
+      "const": "live_ticket"
+    },
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "ticket_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120,
+      "pattern": "^[A-Za-z0-9._-]+$"
+    },
+    "plan_version": {
+      "const": "1.4"
+    },
+    "package_id": {
+      "type": "string",
+      "pattern": "^WP-[0-9]{3}$"
+    },
+    "repository": {
+      "enum": [
+        "feed",
+        "autopilot"
+      ]
+    },
+    "mode": {
+      "enum": [
+        "repository",
+        "read_only",
+        "live"
+      ]
+    },
+    "action": {
+      "enum": [
+        "github_admin",
+        "read_only_azure",
+        "mutate_azure"
+      ]
+    },
+    "azure_changes": {
+      "type": "boolean"
+    },
+    "workload_alert_mutations": {
+      "type": "boolean"
+    },
+    "environment_class": {
+      "const": "development"
+    },
+    "source_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "source_pins_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "artifact_manifest_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "parameter_manifest_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "template_manifest_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "approval_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9._-]+$"
+      }
+    },
+    "scope_reference": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "expires_at": {
+      "type": "string",
+      "format": "date-time"
+    }
+  }
+}

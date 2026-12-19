@@ -1,0 +1,16 @@
+# Private local records and hygiene word lists
+local/
+
+# Build output
+bin/
+obj/
+_site/
+docs/_site/
+__pycache__/
+*.py[cod]
+
+# Editor and test state
+.vs/
+TestResults/
+*.user
+*.suo
