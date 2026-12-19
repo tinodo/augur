@@ -21,6 +21,16 @@
           "Azure.Storage.Common": "12.28.0"
         }
       },
+      "Azure.Storage.Queues": {
+        "type": "Direct",
+        "requested": "[12.21.0, )",
+        "resolved": "12.21.0",
+        "contentHash": "4Ql71evO/iosdzZD8KFKBByVyvCXvVeC979w8JOdT7UdStncBg4BbnZREq3B56ud4paUgKdPv45qEasTYUsH2w==",
+        "dependencies": {
+          "Azure.Storage.Common": "12.22.0",
+          "System.Memory.Data": "6.0.0"
+        }
+      },
       "Microsoft.Azure.Functions.Worker": {
         "type": "Direct",
         "requested": "[2.52.0, )",
@@ -113,15 +123,6 @@
         "dependencies": {
           "Azure.Core": "1.55.0",
           "System.IO.Hashing": "10.0.3"
-        }
-      },
-      "Azure.Storage.Queues": {
-        "type": "Transitive",
-        "resolved": "12.21.0",
-        "contentHash": "4Ql71evO/iosdzZD8KFKBByVyvCXvVeC979w8JOdT7UdStncBg4BbnZREq3B56ud4paUgKdPv45qEasTYUsH2w==",
-        "dependencies": {
-          "Azure.Storage.Common": "12.22.0",
-          "System.Memory.Data": "6.0.0"
         }
       },
       "Google.Protobuf": {

@@ -34,6 +34,13 @@ public sealed class RegistrarService(
             version,
             cancellationToken);
     }
+
+    public Task<IReadOnlyList<StoredReviewDraft>> ListAsync(
+        int maximum,
+        CancellationToken cancellationToken)
+    {
+        return store.ListAsync(maximum, cancellationToken);
+    }
 }
 
 public sealed record RegistrarResult(
