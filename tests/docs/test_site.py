@@ -53,22 +53,27 @@ class AugurDocumentationTests(unittest.TestCase):
     def test_site_is_present_and_not_linked(self) -> None:
         self.assertTrue(SITE.is_file())
         self.assertFalse(SITE.is_symlink())
-        self.assertIn("<title>Augur | Evidence-derived Azure monitoring</title>", self.text)
+        self.assertIn("<title>Augur | Reviewable Azure monitoring automation</title>", self.text)
         self.assertIn('name="description"', self.text)
 
-    def test_product_status_and_deployment_boundary_are_explicit(self) -> None:
+    def test_runtime_capabilities_are_customer_facing(self) -> None:
         normalized = " ".join(self.text.casefold().split())
         for statement in (
-            "public implementation bootstrap",
-            "not a production end-to-end monitoring runtime",
-            "one worker trace and one request",
-            "anonymous access returned 403",
-            "zero alert records",
-            "fully removed",
-            "not currently integrated into an ongoing Azure environment",
-            "test-only",
+            "running development runtime",
+            "monitoring proposals, ready for review",
+            "versioned review draft",
+            "approval-gated execution",
+            "managed identity",
         ):
             self.assertIn(statement.casefold(), normalized)
+        for stale_statement in (
+            "public implementation bootstrap",
+            "what is true today",
+            "not a production end-to-end monitoring runtime",
+            "not currently integrated into an ongoing azure environment",
+            "temporary live proof",
+        ):
+            self.assertNotIn(stale_statement.casefold(), normalized)
 
     def test_contracts_and_components_are_documented(self) -> None:
         for marker in (
