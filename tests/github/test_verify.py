@@ -64,8 +64,20 @@ def passing_snapshot(baseline: dict, slug: str) -> dict:
                 "policies": {
                     "branch_policies": copy.deepcopy(wanted["branches"])
                 },
-                "secrets": {"total_count": 0},
-                "variables": {"total_count": 0},
+                "secrets": {
+                    "total_count": len(wanted["secret_names"]),
+                    "secrets": [
+                        {"name": name}
+                        for name in wanted["secret_names"]
+                    ],
+                },
+                "variables": {
+                    "total_count": len(wanted["variable_names"]),
+                    "variables": [
+                        {"name": name}
+                        for name in wanted["variable_names"]
+                    ],
+                },
                 "custom_rules": {
                     "custom_deployment_protection_rules": []
                 },
@@ -148,6 +160,14 @@ class SettingsVerifierTests(unittest.TestCase):
     def test_actions_and_environment_drift_are_reported(self) -> None:
         snapshot = passing_snapshot(self.baseline, self.slug)
         snapshot["actions"]["permissions"]["sha_pinning_required"] = False
+        snapshot["actions"]["selected"]["patterns_allowed"] = []
+        runtime = next(
+            item
+            for item in snapshot["environments"]
+            if item["detail"]["name"] == "runtime"
+        )
+        runtime["secrets"]["secrets"].pop()
+        runtime["secrets"]["total_count"] -= 1
         release = next(
             item
             for item in snapshot["environments"]
@@ -161,6 +181,8 @@ class SettingsVerifierTests(unittest.TestCase):
             "permissions sha_pinning_required",
             findings["actions"],
         )
+        self.assertIn("selected patterns_allowed", findings["actions"])
+        self.assertIn("runtime secrets", findings["environments"])
         self.assertIn("release branch policy", findings["environments"])
 
 

@@ -25,6 +25,7 @@ from tools.ci.check_build import (  # noqa: E402
     validate_project,
     validate_policy_scope,
     validate_repository_hygiene,
+    validate_runtime_workflow,
     validate_runtime_network_paths,
     validate_solution,
     validate_shared_project_graph,
@@ -88,6 +89,30 @@ class BuildBoundaryTests(unittest.TestCase):
         self.assertIn(
             "documentation workflow references a secret",
             validate_docs_workflow(leaked),
+        )
+
+    def test_runtime_workflow_is_pinned_to_reviewed_policy(self) -> None:
+        runtime = (
+            ROOT / ".github/workflows/runtime.yml"
+        ).read_text(encoding="utf-8")
+        self.assertEqual(validate_runtime_workflow(runtime), [])
+        renamed = runtime.replace(
+            "name: runtime",
+            "name: unreviewed-runtime",
+            1,
+        )
+        self.assertIn(
+            "runtime workflow structure differs from the reviewed policy",
+            validate_runtime_workflow(renamed),
+        )
+        wrong_environment = runtime.replace(
+            "environment: runtime",
+            "environment: unreviewed",
+            1,
+        )
+        self.assertIn(
+            "runtime deployment does not use the protected runtime environment",
+            validate_runtime_workflow(wrong_environment),
         )
 
     def test_repository_hygiene_hook_fails_closed(
@@ -167,6 +192,7 @@ class BuildBoundaryTests(unittest.TestCase):
                     "preview.yml",
                     "validate.yml",
                     "docs.yml",
+                    "runtime.yml",
                 }
             ),
             [],

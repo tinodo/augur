@@ -12,8 +12,10 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from tools.github.scan import (  # noqa: E402
+    RUNTIME_SECRET_NAMES,
     changed_paths,
     forbidden_public_path,
+    is_runtime_workflow_location,
     private_literals,
     repository_owner_literal_variants,
     scan_commit,
@@ -139,6 +141,78 @@ class HygieneScannerTests(unittest.TestCase):
                 "commit: SECURITY.md",
                 [owner_literal],
             )
+        )
+
+    def test_runtime_secret_boundary_is_exact_and_non_leaky(
+        self,
+    ) -> None:
+        runtime_path = ".github/workflows/runtime.yml"
+        cloud_login = "azure/" + "login@" + "0123456789"
+        secret_references = [
+            "${{" + " secrets." + name + " }}"
+            for name in RUNTIME_SECRET_NAMES
+        ]
+        runtime_text = "\n".join([cloud_login, *secret_references])
+        workspace_location = "workspace: " + runtime_path
+        commit_location = "a" * 40 + ": " + runtime_path
+
+        self.assertTrue(
+            is_runtime_workflow_location(workspace_location)
+        )
+        self.assertTrue(
+            is_runtime_workflow_location(commit_location)
+        )
+        self.assertEqual(
+            scan_text(runtime_text, workspace_location, []),
+            [],
+        )
+        self.assertEqual(
+            scan_text(runtime_text, commit_location, []),
+            [],
+        )
+        for other_location in (
+            "workspace: .github/workflows/runtime-copy.yml",
+            "workspace: nested/" + runtime_path,
+            "test: " + runtime_path,
+            "workspace: .github/workflows/preview.yml",
+        ):
+            with self.subTest(other_location=other_location):
+                self.assertFalse(
+                    is_runtime_workflow_location(other_location)
+                )
+                findings = scan_text(
+                    runtime_text,
+                    other_location,
+                    [],
+                )
+                self.assertIn(
+                    other_location + ": public cloud login action",
+                    findings,
+                )
+                self.assertIn(
+                    other_location + ": runtime secret reference",
+                    findings,
+                )
+
+        identifier = (
+            "12345678-"
+            "1234-"
+            "1234-"
+            "1234-"
+            "123456789abc"
+        )
+        self.assertIn(
+            workspace_location + ": GUID-like identifier",
+            scan_text(runtime_text + "\n" + identifier, workspace_location, []),
+        )
+        self.assertIn(
+            workspace_location + ": Azure resource hostname",
+            scan_text(
+                runtime_text + "\naccount."
+                + "blob.core.windows.net",
+                workspace_location,
+                [],
+            ),
         )
 
     def test_private_word_lists_are_local_and_case_insensitive(

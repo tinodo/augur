@@ -8,6 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SITE = ROOT / "docs/site/index.html"
+SECURITY_OVERVIEW = ROOT / "docs/security/overview.md"
 THEME_SCRIPT = """<script>
   (() => {
     const param = new URLSearchParams(window.location.search).get("scoutTheme");
@@ -99,6 +100,8 @@ class AugurDocumentationTests(unittest.TestCase):
             "augur-drafts",
             "execution is disabled",
             "github actions",
+            "protected main runtime deployment",
+            "workload federation",
             "requests",
             "exceptions",
         ):
@@ -156,6 +159,26 @@ class AugurDocumentationTests(unittest.TestCase):
         )
         missing = sorted(set(self.parser.fragment_links) - self.parser.ids)
         self.assertEqual(missing, [])
+
+    def test_runtime_security_boundary_is_documented(self) -> None:
+        overview = " ".join(
+            SECURITY_OVERVIEW.read_text(encoding="utf-8").casefold().split()
+        )
+        for statement in (
+            "sole privileged workflow",
+            "successful validation of the exact `main` commit",
+            "openid connect token",
+            "protected `runtime` environment",
+            "four exact-name environment secrets",
+            "workload-federation credential",
+            "build job runs without those secrets or cloud identity",
+            "rejects unexpected destructive azure changes",
+        ):
+            self.assertIn(statement, overview)
+        self.assertNotIn(
+            "public workflows do not receive secrets or cloud identity",
+            overview,
+        )
 
     def test_public_text_has_no_environment_or_local_identifiers(self) -> None:
         public_text = self.text + (ROOT / "README.md").read_text(encoding="utf-8")

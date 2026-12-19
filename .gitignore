@@ -1,5 +1,6 @@
 # Private local records and hygiene word lists
 local/
+.azure/
 
 # Build output
 bin/

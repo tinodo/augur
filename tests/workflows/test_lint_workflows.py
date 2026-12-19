@@ -15,6 +15,9 @@ from tools.hygiene.lint_workflows import (  # noqa: E402
 
 
 PIN = "a" * 40
+RUNTIME = (ROOT / ".github/workflows/runtime.yml").read_text(
+    encoding="utf-8"
+)
 PREVIEW = f"""name: preview
 on:
   pull_request:
@@ -91,6 +94,46 @@ jobs:
             any("id-token" in item for item in self.lint(identity))
         )
 
+    def test_runtime_privilege_is_limited_to_its_deploy_job(self) -> None:
+        self.assertEqual(self.lint(RUNTIME, "runtime.yml"), [])
+        copied = self.lint(RUNTIME, "copied-runtime.yml")
+        self.assertIn(
+            "cloud login is outside the reviewed runtime workflow",
+            copied,
+        )
+        self.assertTrue(
+            any("id-token" in item for item in copied)
+        )
+
+        build_identity = RUNTIME.replace(
+            "  build:\n",
+            "  build:\n"
+            "    permissions:\n"
+            "      id-token: write\n",
+            1,
+        )
+        self.assertTrue(
+            any(
+                "id-token" in item
+                for item in self.lint(build_identity, "runtime.yml")
+            )
+        )
+        secret = (
+            "${{"
+            + " secrets."
+            + "AZURE_"
+            + "CLIENT_ID"
+            + " }}"
+        )
+        build_secret = RUNTIME.replace(
+            "\n  deploy:",
+            '\n      - run: echo "' + secret + '"\n  deploy:',
+            1,
+        )
+        self.assertIn(
+            "runtime build job references a secret",
+            self.lint(build_secret, "runtime.yml"),
+        )
 
     def test_public_deployment_workflow_and_leaks_fail(
         self,

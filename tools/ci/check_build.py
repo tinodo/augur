@@ -72,14 +72,17 @@ EXPECTED_WORKFLOWS = {
     "preview.yml",
     "validate.yml",
     "docs.yml",
+    "runtime.yml",
 }
 ALLOWED_ACTIONS = {
     "actions/checkout",
     "actions/configure-pages",
+    "actions/download-artifact",
     "actions/deploy-pages",
     "actions/setup-dotnet",
     "actions/upload-artifact",
     "actions/upload-pages-artifact",
+    "azure/login",
 }
 EXPECTED_PYYAML_VERSION = "6.0.3"
 EXPECTED_VALIDATE_WORKFLOW_SHA256 = (
@@ -94,6 +97,20 @@ EXPECTED_DOCS_WORKFLOW_SHA256 = (
     "43286812d17a3921c149c4ebed990e5283a7359"
     "fc6c772b49ab7fd63d0d1ca95"
 )
+EXPECTED_RUNTIME_WORKFLOW_SHA256 = (
+    "c9cc16fd03397e02b7f8dd1ec0e2614b2478b7d"
+    "15b5fcb613c973110fd9e26ef"
+)
+FORBIDDEN_CLOUD_LOGIN = re.compile(r"(?i)azure/" + r"login@")
+RUNTIME_LOGIN_ACTION = (
+    "azure/" + "login@" + "a641126d1b8aa4d1fa005f4f92df94a3a4c4c906"
+)
+RUNTIME_SECRET_NAMES = {
+    "AZURE_" + "CLIENT_ID",
+    "AZURE_" + "TENANT_ID",
+    "AZURE_" + "SUBSCRIPTION_ID",
+    "AZURE_" + "RESOURCE_GROUP",
+}
 FORBIDDEN_TEXT = (
     re.compile(
         r"(?i)(?:accountkey|sharedaccesssignature|"
@@ -106,7 +123,7 @@ FORBIDDEN_TEXT = (
         r"(?![0-9a-f])"
     ),
     re.compile(r"/subscriptions/[0-9a-f]{8,}", re.IGNORECASE),
-    re.compile(r"(?i)azure/" + r"login@"),
+    FORBIDDEN_CLOUD_LOGIN,
 )
 FORBIDDEN_PUBLIC_PATHS = (
     ".azure",
@@ -154,6 +171,7 @@ PROTECTED_POLICY_PATHS = {
     ".github/workflows/preview.yml",
     ".github/workflows/validate.yml",
     ".github/workflows/docs.yml",
+    ".github/workflows/runtime.yml",
     "tools/ci/check_build.py",
     "tools/ci/check_preview.py",
     "tools/ci/test_check_open_prs.py",
@@ -165,20 +183,52 @@ PROTECTED_POLICY_PREFIXES = (
 )
 
 
+def github_secret_reference(name: str) -> str:
+    return "${{" + " secrets." + name + " }}"
+
+
 def public_text_problems(path: Path, text: str) -> list[str]:
     return [
         f"{path}: prohibited pattern {pattern.pattern}"
         for pattern in FORBIDDEN_TEXT
         if pattern.search(text) is not None
+        and not (
+            path.name == "runtime.yml"
+            and pattern is FORBIDDEN_CLOUD_LOGIN
+        )
     ]
 
 
 def validate_public_surface() -> list[str]:
-    problems: list[str] = []
-    for relative in FORBIDDEN_PUBLIC_PATHS:
-        if (ROOT / relative).exists():
-            problems.append(f"{relative}: forbidden public repository path")
-    return problems
+    completed = subprocess.run(
+        [
+            "git",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        return ["public repository surface cannot be inspected"]
+    workspace_paths = {
+        path
+        for path in completed.stdout.split("\0")
+        if path
+    }
+    return [
+        f"{relative}: forbidden public repository path"
+        for relative in FORBIDDEN_PUBLIC_PATHS
+        if any(
+            path == relative or path.startswith(relative + "/")
+            for path in workspace_paths
+        )
+    ]
 
 
 def validate_project(path: Path) -> list[str]:
@@ -1088,6 +1138,182 @@ def validate_docs_workflow(text: str) -> list[str]:
     return problems
 
 
+def validate_runtime_workflow(text: str) -> list[str]:
+    document, problems = load_workflow(text)
+    if document is None:
+        return problems
+    if canonical_sha256(document) != EXPECTED_RUNTIME_WORKFLOW_SHA256:
+        problems.append(
+            "runtime workflow structure differs from the reviewed policy"
+        )
+    if workflow_triggers(document) != {
+        "workflow_run",
+        "workflow_dispatch",
+    }:
+        problems.append(
+            "runtime workflow triggers are not exactly validated workflow "
+            "completion and manual dispatch"
+        )
+    triggers = document.get("on")
+    if (
+        not isinstance(triggers, dict)
+        or triggers.get("workflow_run")
+        != {
+            "workflows": ["validate"],
+            "types": ["completed"],
+        }
+        or triggers.get("workflow_dispatch") != ""
+    ):
+        problems.append("runtime workflow trigger scope differs")
+    if document.get("permissions") != {"contents": "read"}:
+        problems.append(
+            "runtime workflow top-level permissions differ from contents: read"
+        )
+    if document.get("concurrency") != {
+        "group": "runtime-deployment",
+        "cancel-in-progress": "false",
+    }:
+        problems.append("runtime workflow deployment is not serialized")
+    jobs = workflow_jobs(document)
+    if set(jobs) != {"build", "deploy"}:
+        problems.append(
+            "runtime workflow jobs are not exactly build and deploy"
+        )
+    expected_build_condition = (
+        "(github.event_name == 'workflow_dispatch' && "
+        "github.ref == 'refs/heads/main') || "
+        "(github.event_name == 'workflow_run' && "
+        "github.event.workflow_run.event == 'push' && "
+        "github.event.workflow_run.head_branch == 'main' && "
+        "github.event.workflow_run.head_sha == github.sha && "
+        "github.event.workflow_run.conclusion == 'success')"
+    )
+    build = jobs.get("build", {})
+    deploy = jobs.get("deploy", {})
+    if build.get("if") != expected_build_condition:
+        problems.append(
+            "runtime build is not bound to a successful exact-main validation run"
+        )
+    if "permissions" in build or "environment" in build:
+        problems.append(
+            "runtime package build crosses the privileged deployment boundary"
+        )
+    if deploy.get("needs") != "build":
+        problems.append("runtime deployment is not gated by package build")
+    if deploy.get("environment") != "runtime":
+        problems.append(
+            "runtime deployment does not use the protected runtime environment"
+        )
+    if deploy.get("permissions") != {
+        "contents": "read",
+        "id-token": "write",
+    }:
+        problems.append(
+            "runtime deployment permissions differ from OIDC-only read access"
+        )
+    expected_secrets = {
+        github_secret_reference(name) for name in RUNTIME_SECRET_NAMES
+    }
+    if set(workflow_secret_refs(document)) != expected_secrets:
+        problems.append(
+            "runtime workflow secret references differ from the reviewed set"
+        )
+    checkouts = [
+        step
+        for _, step in workflow_steps(document)
+        if isinstance(step.get("uses"), str)
+        and step["uses"].startswith("actions/checkout@")
+    ]
+    if len(checkouts) != 2 or any(
+        step.get("with", {}).get("ref") != "${{ github.sha }}"
+        or step.get("with", {}).get("path") != "augur"
+        or step.get("with", {}).get("persist-credentials") != "false"
+        for step in checkouts
+    ):
+        problems.append(
+            "runtime workflow is not bound to exact Augur main checkouts"
+        )
+    login_steps = [
+        step
+        for _, step in workflow_steps(document)
+        if step.get("uses") == RUNTIME_LOGIN_ACTION
+    ]
+    if (
+        len(login_steps) != 1
+        or login_steps[0].get("with")
+        != {
+            "client-id": github_secret_reference(
+                "AZURE_" + "CLIENT_ID"
+            ),
+            "tenant-id": github_secret_reference(
+                "AZURE_" + "TENANT_ID"
+            ),
+            "subscription-id": github_secret_reference(
+                "AZURE_" + "SUBSCRIPTION_ID"
+            ),
+            "enable-AzPSSession": "false",
+        }
+    ):
+        problems.append(
+            "runtime workflow Azure login differs from the reviewed OIDC binding"
+        )
+    artifact_steps = [
+        (
+            step.get("uses"),
+            step.get("with"),
+        )
+        for _, step in workflow_steps(document)
+        if isinstance(step.get("uses"), str)
+        and (
+            step["uses"].startswith("actions/upload-artifact@")
+            or step["uses"].startswith("actions/download-artifact@")
+        )
+    ]
+    expected_artifact_name = "runtime-packages-${{ github.sha }}"
+    if artifact_steps != [
+        (
+            "actions/upload-artifact@"
+            "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+            {
+                "name": expected_artifact_name,
+                "path": "runtime-packages",
+                "if-no-files-found": "error",
+                "retention-days": "1",
+            },
+        ),
+        (
+            "actions/download-artifact@"
+            "9000827ccba6bdab643e8b6fd33ac0654aef8333",
+            {
+                "name": expected_artifact_name,
+                "path": "runtime-packages",
+            },
+        ),
+    ]:
+        problems.append(
+            "runtime package artifact boundary differs from the reviewed transfer"
+        )
+    scripts = workflow_run_scripts(document)
+    if (
+        sum("runtime_pipeline.py package" in script for script in scripts)
+        != 1
+        or sum("runtime_pipeline.py deploy" in script for script in scripts)
+        != 1
+        or any(
+            "az deployment" in script.casefold()
+            or "az functionapp" in script.casefold()
+            for script in scripts
+        )
+    ):
+        problems.append(
+            "runtime workflow executes an unreviewed deployment command"
+        )
+    problems.extend(
+        validate_action_steps("<runtime workflow>", document)
+    )
+    return problems
+
+
 def workflow_triggers(
     document: dict[str, Any],
 ) -> set[str]:
@@ -1110,6 +1336,7 @@ def validate_workflows() -> list[str]:
         ("preview.yml", validate_preview_workflow),
         ("validate.yml", validate_trusted_workflow),
         ("docs.yml", validate_docs_workflow),
+        ("runtime.yml", validate_runtime_workflow),
     )
     for filename, validator in specifications:
         path = ROOT / ".github/workflows" / filename
@@ -1428,6 +1655,7 @@ def validate_no_herald_network_dependency() -> list[str]:
         for path in (ROOT / ".github/workflows").iterdir()
         if path.is_file()
         and path.suffix.casefold() in {".yml", ".yaml"}
+        and path.name != "runtime.yml"
     ]
     for project in PROJECTS:
         candidates.extend(

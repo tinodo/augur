@@ -99,6 +99,13 @@
       "verified_allowed": false,
       "patterns_allowed": []
     },
+    "selected_action_pins": [
+      {
+        "owner": "azure",
+        "name": "login",
+        "commit": "a641126d1b8aa4d1fa005f4f92df94a3a4c4c906"
+      }
+    ],
     "workflow": {
       "default_workflow_permissions": "read",
       "can_approve_pull_request_reviews": false
@@ -117,6 +124,8 @@
       "name": "github-pages",
       "reviewers": false,
       "prevent_self_review": false,
+      "secret_names": [],
+      "variable_names": [],
       "branches": [
         {
           "name": "main",
@@ -129,6 +138,8 @@
       "reviewers": true,
       "prevent_self_review": false,
       "can_admins_bypass": false,
+      "secret_names": [],
+      "variable_names": [],
       "branches": [
         {
           "name": "main",
@@ -137,6 +148,25 @@
         {
           "name": "v*",
           "type": "tag"
+        }
+      ]
+    },
+    {
+      "name": "runtime",
+      "reviewers": false,
+      "prevent_self_review": false,
+      "can_admins_bypass": false,
+      "secret_names": [
+        "AZURE_CLIENT_ID",
+        "AZURE_RESOURCE_GROUP",
+        "AZURE_SUBSCRIPTION_ID",
+        "AZURE_TENANT_ID"
+      ],
+      "variable_names": [],
+      "branches": [
+        {
+          "name": "main",
+          "type": "branch"
         }
       ]
     }

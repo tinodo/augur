@@ -48,6 +48,45 @@ REPOSITORY_UPDATE_FIELDS = {
 }
 
 
+def selected_action_patterns(actions: dict[str, Any]) -> list[str]:
+    selected = actions.get("selected")
+    pins = actions.get("selected_action_pins")
+    if (
+        not isinstance(selected, dict)
+        or selected.get("patterns_allowed") != []
+        or not isinstance(pins, list)
+        or not pins
+    ):
+        raise BootstrapError("The selected-action baseline is incomplete.")
+    patterns: list[str] = []
+    for pin in pins:
+        if (
+            not isinstance(pin, dict)
+            or set(pin) != {"owner", "name", "commit"}
+            or not isinstance(pin["owner"], str)
+            or not isinstance(pin["name"], str)
+            or not isinstance(pin["commit"], str)
+            or re.fullmatch(
+                r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?",
+                pin["owner"],
+            )
+            is None
+            or re.fullmatch(
+                r"[A-Za-z0-9_.-]+",
+                pin["name"],
+            )
+            is None
+            or re.fullmatch(r"[0-9a-f]{40}", pin["commit"]) is None
+        ):
+            raise BootstrapError("The selected-action pin is invalid.")
+        patterns.append(
+            pin["owner"] + "/" + pin["name"] + "@" + pin["commit"]
+        )
+    if len(patterns) != len(set(patterns)):
+        raise BootstrapError("The selected-action baseline is duplicated.")
+    return sorted(patterns)
+
+
 class BootstrapError(RuntimeError):
     pass
 
@@ -172,6 +211,10 @@ def load_baseline_bytes(raw: bytes) -> dict[str, Any]:
 def validate_baseline(value: dict[str, Any]) -> dict[str, Any]:
     if value.get("schema_version") != 1:
         raise BootstrapError("Unsupported baseline schema.")
+    actions = value.get("actions")
+    if not isinstance(actions, dict):
+        raise BootstrapError("The settings baseline has no Actions policy.")
+    actions["selected"]["patterns_allowed"] = selected_action_patterns(actions)
     return value
 
 
@@ -973,14 +1016,27 @@ def verify_environments(
                     )
         elif reviewer_rules:
             problems.append(f"environment {wanted['name']}: unexpected reviewer rule")
-        if api(
-            f"repos/{slug}/environments/{wanted['name']}/secrets"
-        ).get("total_count") != 0:
-            problems.append(f"environment {wanted['name']}: secrets exist")
-        if api(
-            f"repos/{slug}/environments/{wanted['name']}/variables"
-        ).get("total_count") != 0:
-            problems.append(f"environment {wanted['name']}: variables exist")
+        for collection, expected_key, label in (
+            ("secrets", "secret_names", "secrets"),
+            ("variables", "variable_names", "variables"),
+        ):
+            try:
+                actual_names = collection_names(
+                    api(
+                        f"repos/{slug}/environments/"
+                        f"{wanted['name']}/{collection}"
+                    ),
+                    collection,
+                )
+            except BootstrapError as error:
+                problems.append(
+                    f"environment {wanted['name']} {label} inventory: {error}"
+                )
+                continue
+            if actual_names != set(wanted[expected_key]):
+                problems.append(
+                    f"environment {wanted['name']}: {label} differ"
+                )
         try:
             custom_rules = custom_deployment_rules(slug, wanted["name"])
             if custom_rules:
@@ -1102,7 +1158,7 @@ def verify_core_controls(
 def environment_payload(
     wanted: dict[str, Any], user: dict[str, Any]
 ) -> dict[str, Any]:
-    return {
+    payload = {
         "wait_timer": 0,
         "prevent_self_review": wanted["prevent_self_review"],
         "reviewers": (
@@ -1115,6 +1171,9 @@ def environment_payload(
             "custom_branch_policies": True,
         },
     }
+    if "can_admins_bypass" in wanted:
+        payload["can_admins_bypass"] = wanted["can_admins_bypass"]
+    return payload
 
 
 def environment_inventory(slug: str) -> dict[str, str]:
@@ -1159,6 +1218,24 @@ def custom_deployment_rules(slug: str, environment: str) -> list[dict[str, Any]]
             f"GitHub returned an invalid custom-rule inventory for {environment}."
         )
     return rules
+
+
+def collection_names(payload: Any, key: str) -> set[str]:
+    if not isinstance(payload, dict):
+        raise BootstrapError(f"GitHub returned an invalid {key} inventory.")
+    rows = payload.get(key)
+    count = payload.get("total_count")
+    if type(count) is not int or not isinstance(rows, list):
+        raise BootstrapError(f"GitHub returned an incomplete {key} inventory.")
+    names = [row.get("name") for row in rows if isinstance(row, dict)]
+    if (
+        len(names) != len(rows)
+        or count != len(names)
+        or any(not isinstance(name, str) or not name for name in names)
+        or len(set(names)) != len(names)
+    ):
+        raise BootstrapError(f"GitHub returned an invalid {key} inventory.")
+    return set(names)
 
 
 def deployment_policy_inventory(
@@ -1313,18 +1390,22 @@ def plan_partial_recovery(
             for item in wanted["branches"]
             if (item["name"], item["type"]) not in actual
         ]
-        if api(
-            f"repos/{slug}/environments/{wanted['name']}/secrets"
-        ).get("total_count") != 0:
-            raise BootstrapError(
-                f"Existing environment {wanted['name']} has secrets."
+        for collection, expected_key in (
+            ("secrets", "secret_names"),
+            ("variables", "variable_names"),
+        ):
+            actual_names = collection_names(
+                api(
+                    f"repos/{slug}/environments/"
+                    f"{wanted['name']}/{collection}"
+                ),
+                collection,
             )
-        if api(
-            f"repos/{slug}/environments/{wanted['name']}/variables"
-        ).get("total_count") != 0:
-            raise BootstrapError(
-                f"Existing environment {wanted['name']} has variables."
-            )
+            if actual_names != set(wanted[expected_key]):
+                raise BootstrapError(
+                    f"Existing environment {wanted['name']} has unexpected "
+                    f"{collection}."
+                )
         if custom_deployment_rules(slug, wanted["name"]):
             raise BootstrapError(
                 f"Existing environment {wanted['name']} has custom protection rules."
@@ -1772,7 +1853,7 @@ def self_test() -> None:
     if actions["fork_approval"]["approval_policy"] != "all_external_contributors":
         raise BootstrapError("All external workflow runs must be approved.")
     environments = {item["name"]: item for item in baseline["environments"]}
-    if set(environments) != {"github-pages", "release"}:
+    if set(environments) != {"github-pages", "release", "runtime"}:
         raise BootstrapError("Unexpected environment baseline.")
     if (
         not environments["release"]["reviewers"]
@@ -1781,6 +1862,28 @@ def self_test() -> None:
         raise BootstrapError(
             "release must require the owner and read back no administrator bypass."
         )
+    runtime = environments["runtime"]
+    expected_runtime_secrets = {
+        "AZURE_" + "CLIENT_ID",
+        "AZURE_" + "RESOURCE_GROUP",
+        "AZURE_" + "SUBSCRIPTION_ID",
+        "AZURE_" + "TENANT_ID",
+    }
+    if (
+        runtime["reviewers"]
+        or runtime.get("can_admins_bypass") is not False
+        or runtime["branches"] != [{"name": "main", "type": "branch"}]
+        or set(runtime["secret_names"]) != expected_runtime_secrets
+        or runtime["variable_names"]
+    ):
+        raise BootstrapError("The runtime environment boundary differs.")
+    expected_login = (
+        "azure/"
+        + "login@"
+        + "a641126d1b8aa4d1fa005f4f92df94a3a4c4c906"
+    )
+    if actions["selected"].get("patterns_allowed") != [expected_login]:
+        raise BootstrapError("The selected Actions baseline differs.")
     if baseline["pages"]["build_type"] != "workflow" or "source" in baseline["pages"]:
         raise BootstrapError("Pages must use workflow mode without a branch source.")
     sample_wanted = rules["main"]
