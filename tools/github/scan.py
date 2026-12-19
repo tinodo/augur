@@ -61,6 +61,21 @@ AZURE_IDENTITY_ASSIGNMENT = re.compile(
     r"(?:\"[^\"]+\"|'[^']+'|\$\{\{\s*secrets\.)"
 )
 PUBLIC_CLOUD_LOGIN = "azure/" + "login@"
+PUBLIC_CLOUD_LOGIN_PATTERN = re.compile(PUBLIC_CLOUD_LOGIN, re.IGNORECASE)
+RUNTIME_WORKFLOW_PATH = ".github/workflows/runtime.yml"
+RUNTIME_SECRET_NAMES = (
+    "AZURE_" + "CLIENT_ID",
+    "AZURE_" + "TENANT_ID",
+    "AZURE_" + "SUBSCRIPTION_ID",
+    "AZURE_" + "RESOURCE_GROUP",
+)
+RUNTIME_SECRET_REFERENCE = re.compile(
+    r"(?i)\bsecrets(?:\.\s*|\[\s*['\"])"
+    + "(?:"
+    + "|".join(re.escape(name) for name in RUNTIME_SECRET_NAMES)
+    + ")"
+    + r"(?:['\"]\s*\])?"
+)
 FORBIDDEN_PRIVATE_ROOT = "pro" + "of"
 TRAILER = re.compile(
     r"^([A-Za-z][A-Za-z-]*):\s+.+<([^<>]+)>\s*$"
@@ -148,12 +163,6 @@ SCANNER_TEST_PATHS = (
     "tests/hygiene/test_scan.py",
     "tests/conformance/test_check_conformance.py",
 )
-SCANNER_SOURCE_PATHS = (
-    "tools/github/scan.py",
-    "tests/hygiene/test_scan.py",
-)
-
-
 class ScanError(RuntimeError):
     pass
 
@@ -325,6 +334,15 @@ def no_reply_addresses(root: Path = ROOT) -> set[str]:
     }
 
 
+def is_runtime_workflow_location(where: str) -> bool:
+    prefix, separator, path = where.rpartition(": ")
+    if not separator or path != RUNTIME_WORKFLOW_PATH:
+        return False
+    return prefix == "workspace" or bool(
+        re.fullmatch(r"[0-9a-f]{40}", prefix)
+    )
+
+
 def scan_text(
     text: str,
     where: str,
@@ -362,12 +380,12 @@ def scan_text(
     for label, pattern in PRIVATE_CONTENT_PATTERNS:
         if pattern.search(text):
             findings.append(f"{where}: {label}")
-    source_definition = any(
-        where.endswith(": " + path) for path in SCANNER_SOURCE_PATHS
-    )
-    if not source_definition:
-        if PUBLIC_CLOUD_LOGIN in text:
+    runtime_workflow = is_runtime_workflow_location(where)
+    if not runtime_workflow:
+        if PUBLIC_CLOUD_LOGIN_PATTERN.search(text):
             findings.append(f"{where}: public cloud login action")
+        if RUNTIME_SECRET_REFERENCE.search(text):
+            findings.append(f"{where}: runtime secret reference")
         if AZURE_IDENTITY_ASSIGNMENT.search(text):
             findings.append(f"{where}: literal cloud identity assignment")
     folded = text.casefold()
@@ -636,6 +654,23 @@ def self_test() -> None:
     labels = [scan_text(value, "test", words) for value in negative]
     if any(not value for value in labels):
         raise ScanError("A seeded private-data test was not detected.")
+    runtime_location = "workspace: " + RUNTIME_WORKFLOW_PATH
+    runtime_content = (
+        PUBLIC_CLOUD_LOGIN
+        + "0123456789\n"
+        + "${{"
+        + " secrets."
+        + RUNTIME_SECRET_NAMES[0]
+        + " }}"
+    )
+    if scan_text(runtime_content, runtime_location, words):
+        raise ScanError("The reviewed runtime workflow exception failed.")
+    if not scan_text(
+        runtime_content,
+        "workspace: .github/workflows/runtime-copy.yml",
+        words,
+    ):
+        raise ScanError("A runtime policy exception escaped its exact path.")
     sample_owner = "sample" + "owner"
     sample_owner_literals = repository_owner_literal_variants(sample_owner)
     if not scan_text(

@@ -1,0 +1,104 @@
+name: runtime
+
+on:
+  workflow_run:
+    workflows:
+      - validate
+    types:
+      - completed
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-deployment
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build runtime packages
+    if: >-
+      (github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_sha == github.sha &&
+      github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out Augur
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: augur
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Read pinned Herald source
+        id: herald
+        run: |
+          python -B augur/tools/ci/runtime_pipeline.py herald-sha \
+            --augur-root augur \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Check out pinned Herald
+        env:
+          HERALD_SHA: ${{ steps.herald.outputs.herald_sha }}
+        run: |
+          git init -q herald
+          git -C herald remote add origin https://github.com/tinodo/herald.git
+          git -C herald fetch -q --depth 1 origin "$HERALD_SHA"
+          git -C herald checkout -q --detach FETCH_HEAD
+          test "$(git -C herald rev-parse HEAD)" = "$HERALD_SHA"
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: augur/global.json
+      - name: Package runtime workers
+        run: |
+          python -B augur/tools/ci/runtime_pipeline.py package \
+            --herald-root herald \
+            --augur-root augur \
+            --output runtime-packages
+      - name: Upload runtime packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: runtime-packages-${{ github.sha }}
+          path: runtime-packages
+          if-no-files-found: error
+          retention-days: 1
+  deploy:
+    name: deploy runtime
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: runtime
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out reviewed deployment policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: augur
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Download reviewed runtime packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: runtime-packages-${{ github.sha }}
+          path: runtime-packages
+      - name: Sign in to Azure with workload federation
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          enable-AzPSSession: false
+      - name: Deploy and verify runtime
+        env:
+          AZURE_RESOURCE_GROUP: ${{ secrets.AZURE_RESOURCE_GROUP }}
+        run: |
+          python -B augur/tools/ci/runtime_pipeline.py deploy \
+            --augur-root augur \
+            --packages runtime-packages

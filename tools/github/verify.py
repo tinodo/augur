@@ -22,6 +22,41 @@ class VerificationError(RuntimeError):
     pass
 
 
+def selected_action_patterns(actions: dict[str, Any]) -> list[str]:
+    selected = actions.get("selected")
+    pins = actions.get("selected_action_pins")
+    if (
+        not isinstance(selected, dict)
+        or selected.get("patterns_allowed") != []
+        or not isinstance(pins, list)
+        or not pins
+    ):
+        raise VerificationError("The selected-action baseline is incomplete.")
+    patterns: list[str] = []
+    for pin in pins:
+        if (
+            not isinstance(pin, dict)
+            or set(pin) != {"owner", "name", "commit"}
+            or not isinstance(pin["owner"], str)
+            or not isinstance(pin["name"], str)
+            or not isinstance(pin["commit"], str)
+            or re.fullmatch(
+                r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?",
+                pin["owner"],
+            )
+            is None
+            or re.fullmatch(r"[A-Za-z0-9_.-]+", pin["name"]) is None
+            or re.fullmatch(r"[0-9a-f]{40}", pin["commit"]) is None
+        ):
+            raise VerificationError("The selected-action pin is invalid.")
+        patterns.append(
+            pin["owner"] + "/" + pin["name"] + "@" + pin["commit"]
+        )
+    if len(patterns) != len(set(patterns)):
+        raise VerificationError("The selected-action baseline is duplicated.")
+    return sorted(patterns)
+
+
 class ReadOnlyGitHub:
     def run(self, arguments: list[str]) -> subprocess.CompletedProcess[str]:
         completed = subprocess.run(
@@ -100,6 +135,10 @@ def load_baseline(path: Path = BASELINE) -> dict[str, Any]:
         raise VerificationError("The settings baseline is unavailable.") from error
     if value.get("schema_version") != 1:
         raise VerificationError("The settings baseline schema is unsupported.")
+    actions = value.get("actions")
+    if not isinstance(actions, dict):
+        raise VerificationError("The settings baseline has no Actions policy.")
+    actions["selected"]["patterns_allowed"] = selected_action_patterns(actions)
     return value
 
 
@@ -400,11 +439,15 @@ def verify_snapshot(
             findings["environments"].append(
                 f"{wanted['name']} unexpected reviewer"
             )
-        if actual.get("secrets", {}).get("total_count") != 0:
+        if collection_names(actual.get("secrets"), "secrets") != set(
+            wanted["secret_names"]
+        ):
             findings["environments"].append(
                 f"{wanted['name']} secrets"
             )
-        if actual.get("variables", {}).get("total_count") != 0:
+        if collection_names(actual.get("variables"), "variables") != set(
+            wanted["variable_names"]
+        ):
             findings["environments"].append(
                 f"{wanted['name']} variables"
             )
@@ -443,7 +486,44 @@ def self_test() -> None:
         raise VerificationError(
             "The baseline does not bind the checks context to GitHub Actions."
         )
+    environments = {
+        item["name"]: item for item in baseline["environments"]
+    }
+    if set(environments) != {"github-pages", "release", "runtime"}:
+        raise VerificationError("The environment baseline is incomplete.")
+    runtime = environments["runtime"]
+    if (
+        runtime["reviewers"]
+        or runtime.get("can_admins_bypass") is not False
+        or runtime["variable_names"]
+        or set(runtime["secret_names"])
+        != {
+            "AZURE_" + "CLIENT_ID",
+            "AZURE_" + "RESOURCE_GROUP",
+            "AZURE_" + "SUBSCRIPTION_ID",
+            "AZURE_" + "TENANT_ID",
+        }
+    ):
+        raise VerificationError("The runtime environment baseline differs.")
     print("Read-only settings verifier self-test: pass.")
+
+
+def collection_names(payload: Any, key: str) -> set[str] | None:
+    if not isinstance(payload, dict):
+        return None
+    rows = payload.get(key)
+    count = payload.get("total_count")
+    if type(count) is not int or not isinstance(rows, list):
+        return None
+    names = [row.get("name") for row in rows if isinstance(row, dict)]
+    if (
+        len(names) != len(rows)
+        or count != len(names)
+        or any(not isinstance(name, str) or not name for name in names)
+        or len(set(names)) != len(names)
+    ):
+        return None
+    return set(names)
 
 
 def main() -> int:

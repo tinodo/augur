@@ -12,6 +12,7 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve()
 ROOT = SCRIPT.parents[2]
 PIN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
+CLOUD_LOGIN = "azure/" + "login@"
 EVENT_LINE = re.compile(r"^  ([A-Za-z][A-Za-z0-9_-]*):\s*(.*)$")
 JOB_LINE = re.compile(r"^  ([A-Za-z][A-Za-z0-9_-]*):\s*$")
 USES_LINE = re.compile(
@@ -26,7 +27,7 @@ OUTPUT_COMMAND = re.compile(
     r"subscription_id|tenant_id|client_id|github_token)"
 )
 ARTIFACT_LEAK = re.compile(
-    r"(?is)(?:upload-artifact|path:).{0,240}"
+    r"(?im)^\s*path:\s*[^\n#]*"
     r"(?:secrets(?:\.|\[)|azure_(?:client|tenant|subscription)_id|"
     r"subscription_id|tenant_id|client_id)"
 )
@@ -105,6 +106,12 @@ def allowed_id_token_job(path: Path, job_id: str, block: str) -> bool:
             "environment: github-pages" in block
             and ("deploy" in lowered or "pages" in lowered)
         )
+    if path.name == "runtime.yml":
+        return (
+            job_id == "deploy"
+            and "environment: runtime" in block
+            and CLOUD_LOGIN in block
+        )
     if "attest" in lowered and "azure/login" not in block:
         return True
     return False
@@ -122,6 +129,23 @@ def lint_workflow(path: Path, text: str) -> list[str]:
             problems.append(
                 f"{path.name} trigger is not exactly workflow_dispatch"
             )
+    if path.name == "runtime.yml":
+        if events != {"workflow_run", "workflow_dispatch"}:
+            problems.append(
+                "runtime workflow trigger is not exactly validated completion "
+                "plus manual dispatch"
+            )
+        jobs = job_blocks(text)
+        if set(jobs) != {"build", "deploy"}:
+            problems.append("runtime workflow jobs are not exactly build and deploy")
+        if "secrets." in jobs.get("build", ""):
+            problems.append("runtime build job references a secret")
+        if CLOUD_LOGIN not in jobs.get("deploy", ""):
+            problems.append("runtime deploy job is missing Azure OIDC login")
+        if "environment: runtime" not in jobs.get("deploy", ""):
+            problems.append("runtime deploy job is missing its environment")
+    if CLOUD_LOGIN in text and path.name != "runtime.yml":
+        problems.append("cloud login is outside the reviewed runtime workflow")
     for match in USES_LINE.finditer(text):
         action = match.group(1)
         if action.startswith("./"):

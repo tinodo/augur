@@ -50,8 +50,9 @@ then uses Azure Monitor and Log Analytics for health and diagnostics.
    `augur-approvals` Blob containers to see the persisted review records.
    Drafts can be awaiting approval without any Azure Monitor resource being
    changed.
-6. Open **GitHub Actions** in `tinodo/augur` to check the `validate` run and
-   the `docs` build and Pages deployment for the current `main` commit.
+6. Open **GitHub Actions** in `tinodo/augur` to check the `validate` run, the
+   OIDC-only `runtime` deployment that follows a successful exact-`main`
+   validation, and the `docs` build and Pages deployment for the same commit.
 
 Hands defaults to disabled. Until it is explicitly enabled and receives exact
 scope, approval, operation, and content bindings, a controlled denial is the
