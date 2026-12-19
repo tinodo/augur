@@ -5,9 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta
       name="description"
-      content="Augur derives workload monitoring specifications from evidence instead of a static resource-type alert-rule list."
+      content="Augur turns canonical Herald events into reviewable Azure monitoring drafts and approval-gated operations."
     />
-    <title>Augur | Evidence-derived Azure monitoring</title>
+    <title>Augur | Reviewable Azure monitoring automation</title>
     <script>
   (() => {
     const param = new URLSearchParams(window.location.search).get("scoutTheme");
@@ -396,13 +396,13 @@ html[data-theme="dark"] {
         margin-bottom: 0;
       }
 
-      .proof-list,
+      .feature-list,
       .boundary-list {
         margin: 0;
         padding-left: 1.25rem;
       }
 
-      .proof-list li,
+      .feature-list li,
       .boundary-list li {
         margin-bottom: 0.65rem;
       }
@@ -500,7 +500,7 @@ html[data-theme="dark"] {
           <span>Augur</span>
         </a>
         <nav class="nav-links" aria-label="Documentation sections">
-          <a href="#status">Status</a>
+          <a href="#workflow">How it works</a>
           <a href="#components">Components</a>
           <a href="#contracts">Inputs</a>
           <a href="#security">Security</a>
@@ -515,109 +515,107 @@ html[data-theme="dark"] {
     <main id="main">
       <section class="shell hero" id="overview">
         <div>
-          <p class="eyebrow">Evidence-derived Azure monitoring</p>
-          <h1>Evidence in. Monitoring decisions out.</h1>
+          <p class="eyebrow">Reviewable Azure monitoring automation</p>
+          <h1>Monitoring proposals, ready for review.</h1>
           <p class="lede">
-            Augur derives bounded workload monitoring specifications from
-            evidence. It is not a static resource-type-to-alert catalog, and an
-            operator does not supply a preset rule list.
+            Augur consumes canonical resource changes from Herald, creates
+            versioned monitoring drafts, resolves the supporting scope and
+            evidence, and exposes an approval-gated execution path.
           </p>
           <div class="actions">
             <a class="button primary" href="https://github.com/tinodo/augur"
               >View the repository</a
             >
-            <a class="button" href="#contracts">Inspect the inputs</a>
+            <a class="button" href="#workflow">See the workflow</a>
           </div>
         </div>
         <aside class="hero-card" aria-label="Current Augur status">
-          <div class="status"><span class="status-dot"></span>Public bootstrap</div>
+          <div class="status">
+            <span class="status-dot"></span>Running development runtime
+          </div>
           <ul class="status-list">
             <li>
-              <strong>Contracts</strong>
-              <span>Pinned Herald v2 feed and versioned rule operations</span>
+              <strong>Input</strong>
+              <span>Pinned Herald v2 resource-change events</span>
             </li>
             <li>
-              <strong>Code</strong>
-              <span>Five isolated .NET worker hosts and offline verifiers</span>
+              <strong>Review</strong>
+              <span>Versioned monitoring drafts and authenticated reads</span>
             </li>
             <li>
-              <strong>Environment</strong>
-              <span>No ongoing integrated Azure deployment</span>
+              <strong>Execution</strong>
+              <span>Exact approval, scope and hash binding</span>
             </li>
           </ul>
         </aside>
       </section>
 
-      <section class="section" id="status">
+      <section class="section" id="workflow">
         <div class="shell">
           <div class="section-head">
-            <p class="section-kicker">What is true today</p>
-            <h2>A public implementation bootstrap, not a production claim.</h2>
+            <p class="section-kicker">How it works</p>
+            <h2>From resource change to a reviewable decision.</h2>
             <p>
-              The repository is no longer design-only. It contains reviewed
-              worker hosts, a pinned upstream contract, policy and execution
-              verifiers, rule-operation fixtures and a reproducible temporary
-              Azure proof harness. It does not yet provide a production
-              end-to-end monitoring runtime.
+              Augur keeps event intake, candidate registration, review records
+              and execution in separate workers so each decision remains
+              inspectable.
             </p>
           </div>
           <div class="grid">
             <article class="card">
               <span class="card-number">1</span>
-              <h3>Evidence boundaries implemented</h3>
+              <h3>Ingest and classify</h3>
               <p>
-                Public policy checks reject static resource-kind mappings,
-                preset thresholds, unknown SKU paths, private-network drift
-                and credential-bearing configurations.
+                Brain validates the Herald v2 envelope and emits a bounded
+                monitoring candidate for successful resource changes.
               </p>
             </article>
             <article class="card">
               <span class="card-number">2</span>
-              <h3>Worker boundaries present</h3>
+              <h3>Register the draft</h3>
               <p>
-                Brain, Hands, ScopeController, Librarian and Registrar are
-                distinct .NET Function worker hosts with locked dependencies
-                and explicit identity markers.
+                Registrar validates the candidate and stores a versioned
+                review draft. ScopeController and Librarian provide exact,
+                bounded records for scope and supporting evidence.
               </p>
             </article>
             <article class="card">
               <span class="card-number">3</span>
-              <h3>Runtime scope still bounded</h3>
+              <h3>Review and execute</h3>
               <p>
-                The code is not a production end-to-end monitoring runtime.
-                Permanent workload integration, live model evaluation and
-                service-level claims are not present.
+                Operators retrieve the draft, decide whether it should proceed,
+                and can enable Hands for an exact, approved operation. Invalid
+                or incomplete authority is rejected.
               </p>
             </article>
           </div>
         </div>
       </section>
 
-      <section class="section" id="evidence">
+      <section class="section" id="runtime">
         <div class="shell">
           <div class="section-head">
-            <p class="section-kicker">Temporary live proof</p>
-            <h2>What the Flex proof established.</h2>
+            <p class="section-kicker">Runtime controls</p>
+            <h2>Drafts are available; actions remain controlled.</h2>
           </div>
           <div class="split">
             <div class="notice success">
-              <h3>Observed and verified</h3>
-              <ul class="proof-list">
-                <li>One worker trace and one request were correlated.</li>
-                <li>Anonymous access returned 403.</li>
-                <li>The probe recorded zero alert records.</li>
-                <li>The exact temporary resource inventory was checked and fully removed.</li>
+              <h3>Review workflow</h3>
+              <ul class="feature-list">
+                <li>Canonical Herald events enter Brain through a queue.</li>
+                <li>Invalid candidates are rejected before registration.</li>
+                <li>Registrar persists versioned review drafts.</li>
+                <li>Draft, scope and evidence reads use Function authorization.</li>
               </ul>
             </div>
-            <div class="notice warning">
-              <h3>Not evidence of integration</h3>
-              <p>
-                Augur is not currently integrated into an ongoing Azure
-                environment. The proof created a private probe path for one
-                bounded test; its private network and private DNS resources
-                were test-only. It did not establish a standing production
-                network pattern.
-              </p>
+            <div class="notice">
+              <h3>Approval-gated execution</h3>
+              <ul class="feature-list">
+                <li>Hands fails closed while execution is disabled.</li>
+                <li>Exact scope and approval records are required.</li>
+                <li>Operation, package, evidence and artifact hashes are bound.</li>
+                <li>Only admitted upsert or cleanup operations can run.</li>
+              </ul>
             </div>
           </div>
         </div>
@@ -627,11 +625,10 @@ html[data-theme="dark"] {
         <div class="shell">
           <div class="section-head">
             <p class="section-kicker">Responsibility map</p>
-            <h2>Five independent worker boundaries.</h2>
+            <h2>Five workers, from event to approved operation.</h2>
             <p>
-              These names describe the reviewed ownership model. The present
-              repository contains launchable worker hosts and policy
-              foundations; complete cross-worker behavior is not claimed.
+              Each worker owns a single review or execution stage. Storage
+              records and queues are the explicit handoffs between them.
             </p>
           </div>
           <div class="table-wrap">
@@ -640,34 +637,34 @@ html[data-theme="dark"] {
                 <tr>
                   <th>Worker</th>
                   <th>Owned responsibility</th>
-                  <th>Public guardrail</th>
+                  <th>Primary interface</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
                   <td><strong>Brain</strong></td>
-                  <td>Derive reviewable monitoring candidates from factual evidence</td>
-                  <td>No static kind-to-alert mapping or preset threshold policy</td>
+                  <td>Validate Herald events and create monitoring candidates</td>
+                  <td><code>herald-events</code> to <code>augur-monitoring-candidates</code></td>
                 </tr>
                 <tr>
                   <td><strong>Hands</strong></td>
-                  <td>Execute only an admitted, exact and approved operation</td>
-                  <td>Signed execution binding, exact scope, commit and artifact digests</td>
+                  <td>Run an exact operation after explicit admission and approval</td>
+                  <td>Function-authenticated <code>POST /operations</code></td>
                 </tr>
                 <tr>
                   <td><strong>ScopeController</strong></td>
-                  <td>Hold the admitted target and operation boundary</td>
-                  <td>Unknown package, gate, owner item, mode or scope fails closed</td>
+                  <td>Store and serve the admitted scope boundary</td>
+                  <td>Function-authenticated <code>GET /scope/{scopeId}</code></td>
                 </tr>
                 <tr>
                   <td><strong>Librarian</strong></td>
-                  <td>Supply bounded factual knowledge for derivation</td>
-                  <td>Unknown knowledge properties and canned alert cards are rejected</td>
+                  <td>Store and serve bounded supporting evidence</td>
+                  <td>Function-authenticated <code>GET /evidence/{evidenceId}</code></td>
                 </tr>
                 <tr>
                   <td><strong>Registrar</strong></td>
-                  <td>Track reviewable candidate cards and lifecycle state</td>
-                  <td>Exact versioned rule-operation contract and fixture validation</td>
+                  <td>Persist and retrieve versioned review drafts</td>
+                  <td>Candidate queue and <code>GET /draft/{id}/{version}</code></td>
                 </tr>
               </tbody>
             </table>
@@ -678,35 +675,34 @@ html[data-theme="dark"] {
       <section class="section" id="contracts">
         <div class="shell">
           <div class="section-head">
-            <p class="section-kicker">Bounded inputs</p>
-            <h2>Portable contracts, factual knowledge, signed authority.</h2>
+            <p class="section-kicker">Contracts and review records</p>
+            <h2>A versioned input. A traceable decision. An exact operation.</h2>
             <p>
-              Augur consumes a fixed Herald v2 bundle and verifies that
-              execution records authorize only the operation they describe.
-              Private evidence and operating records stay outside the public
-              repositories.
+              Every stage uses an explicit document. Events identify the
+              change, drafts describe the proposed decision, and execution
+              records bind the approved action to its scope and content.
             </p>
           </div>
           <div class="grid">
             <article class="card">
               <h3><code>feed.resource.changed.v2</code></h3>
               <p>
-                Canonical successful write or action evidence for one bounded
-                Azure resource.
+                A canonical successful write or action for one bounded Azure
+                resource.
               </p>
             </article>
             <article class="card">
               <h3><code>feed.resource.deleted.v2</code></h3>
               <p>
-                Canonical successful delete evidence. Consumers do not infer a
-                current-state rewrite from the event.
+                A canonical successful delete. The event records the operation;
+                it does not imply that consumers already rebuilt current state.
               </p>
             </article>
             <article class="card">
               <h3><code>feed.subscription.connected.v2</code></h3>
               <p>
-                Control evidence that a verified subscription connection is
-                active; it is not workload inventory.
+                A control event confirming that a verified subscription
+                connection is active.
               </p>
             </article>
           </div>
@@ -722,10 +718,9 @@ html[data-theme="dark"] {
             <article class="card">
               <h3>Execution records</h3>
               <p>
-                The offline verifier checks exact package dependencies, source
-                pins, artifact ancestry, signatures, approval scopes, expiry
-                and clean-checkout materialization before it reports a ticket
-                runnable.
+                An operation carries its package, operation scope, approval,
+                expiry, and artifact hashes. Hands compares every binding
+                before it can call Azure Monitor.
               </p>
             </article>
           </div>
@@ -746,34 +741,33 @@ html[data-theme="dark"] {
         <div class="shell">
           <div class="section-head">
             <p class="section-kicker">Trust boundaries</p>
-            <h2>No hidden target, static alert list or implicit deployment.</h2>
+            <h2>Execution stays inside an approved boundary.</h2>
           </div>
           <div class="split">
             <article class="card">
-              <h3>Augur owns</h3>
+              <h3>Drafting path</h3>
               <ul class="boundary-list">
-                <li>evidence-derived monitoring candidates;</li>
-                <li>bounded scope and operation validation;</li>
-                <li>versioned rule-operation contracts;</li>
-                <li>offline conformance and signed-execution verification.</li>
+                <li>validates canonical Herald events;</li>
+                <li>creates bounded monitoring candidates;</li>
+                <li>persists versioned review drafts;</li>
+                <li>serves scope and evidence reads with Function keys.</li>
               </ul>
             </article>
             <article class="card">
-              <h3>Augur does not imply</h3>
+              <h3>Execution path</h3>
               <ul class="boundary-list">
-                <li>a connected workload or monitored subscription;</li>
-                <li>an accepted production network architecture;</li>
-                <li>a trained or evaluated live model;</li>
-                <li>a claim that any Azure environment is permanently integrated.</li>
+                <li>requires explicit enablement;</li>
+                <li>requires current scope and owner approval records;</li>
+                <li>compares operation, card, metric plan and artifact hashes;</li>
+                <li>uses managed identity for the Azure Monitor operation.</li>
               </ul>
             </article>
           </div>
           <div class="notice" style="margin-top: 1rem">
-            <strong>Repository control.</strong> Pull-request validation cannot
-            receive deployment authority. Trusted workflows pin actions to
-            immutable commits, restricted permissions and reviewed scripts.
-            Public documentation excludes environment identifiers, real
-            resource names, secrets and private evidence.
+            <strong>Execution defaults to disabled.</strong> Enabling Hands
+            changes behavior only after exact scope, approval and operation
+            bindings are available; otherwise the endpoint returns a
+            controlled denial.
           </div>
         </div>
       </section>
@@ -788,6 +782,7 @@ html[data-theme="dark"] {
 cd augur
 dotnet restore Augur.slnx --locked-mode
 dotnet build Augur.slnx -c Release --no-restore
+dotnet test Augur.slnx -c Release --no-build
 python -B tools/contract/check_contract.py verify-feed-pin
 python -B tools/hygiene/check.py --verify-only</code></pre>
         </div>
@@ -796,7 +791,7 @@ python -B tools/hygiene/check.py --verify-only</code></pre>
 
     <footer class="footer">
       <div class="shell footer-inner">
-        <span>Augur · Evidence-derived Azure monitoring</span>
+        <span>Augur · Reviewable Azure monitoring automation</span>
         <span
           ><a href="https://github.com/tinodo/augur/blob/main/SECURITY.md"
             >Security policy</a
