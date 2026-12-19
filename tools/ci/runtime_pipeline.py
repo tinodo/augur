@@ -426,7 +426,7 @@ def verify_live_runtime(
                     "--name",
                     application,
                     "--query",
-                    "state",
+                    "properties.state",
                     "--output",
                     "tsv",
                 ],
