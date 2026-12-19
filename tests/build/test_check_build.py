@@ -44,6 +44,7 @@ class BuildBoundaryTests(unittest.TestCase):
         self,
     ) -> None:
         allowed = (
+            ".gitignore",
             ".github/CODEOWNERS",
             ".github/dependabot.yml",
             ".github/ISSUE_TEMPLATE/bug_report.md",

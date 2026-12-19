@@ -155,6 +155,7 @@ ALLOWED_CHANGE_PREFIXES = (
     "tests/build/",
 )
 ALLOWED_CHANGE_FILES = {
+    ".gitignore",
     ".github/CODEOWNERS",
     ".github/dependabot.yml",
     ".github/PULL_REQUEST_TEMPLATE.md",
