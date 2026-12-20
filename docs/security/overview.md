@@ -40,19 +40,27 @@ It stays closed until an owner turns it on and lists the people who may use it:
   list is empty or authentication is off.
 - The app registration holds no secret. The console's managed identity is its
   only credential.
-- The managed identity can read the review draft container, the Herald archive
-  container and four named queues (depth and failed messages), and it can send
-  to the `herald-events` queue. It has no role on scopes, evidence, approvals,
-  the Hands settings or any Azure Monitor resource. Apart from full access to
-  its own deployment-and-state Storage account, each role assignment is scoped
-  to one container or queue, never to an Augur or Herald Storage account.
-- The only state-changing call sends one synthetic, clearly labelled event. It
-  requires a same-origin request, a custom header and an explicit confirmation
-  header, and it is limited to one event every 30 seconds.
+- The managed identity can read the review draft container and the properties
+  (message counts) of four named queues, and it can send to the `herald-events`
+  queue, which is Augur's own inbound queue, only while the simulated delivery
+  is switched on. The queue read role is a custom role that grants nothing but
+  reading queue properties: it cannot peek, receive, add or delete messages.
+  It has no role on scopes, evidence, approvals, the Hands settings, any Azure
+  Monitor resource or any other product's Storage, archive or telemetry: the
+  console shows nothing that belongs to the event feed. Apart from full access
+  to its own deployment-and-state Storage account, each role assignment is
+  scoped to one container or queue, never to a Storage account. A deployment
+  only ever adds roles, so the enable script removes any other role the
+  identity holds in the resource group on every run.
+- The only state-changing call places one synthetic, clearly labelled delivery
+  in the inbound queue. It exists only when the deployment turns it on for a
+  development environment, it requires a same-origin request, a custom header
+  and an explicit confirmation header, and it is limited to one delivery every
+  30 seconds.
 - Pages are served with a strict content security policy, and the console
   never reads or shows secrets or keys.
-- The Azure Monitor workbook reads telemetry with the viewer's own permissions
-  and grants nothing to any worker.
+- The Azure Monitor workbook reads Augur's own Application Insights with the
+  viewer's own permissions and grants nothing to any worker.
 
 Before a push, run:
 

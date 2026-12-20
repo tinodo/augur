@@ -16,7 +16,6 @@
     known: new Set(),
     loaded: false,
     snapshot: null,
-    subjects: new Map(),
   };
 
   const dateTime = new Intl.DateTimeFormat(undefined, {
@@ -85,46 +84,25 @@
     return `${Math.round(hours / 24)} days ago`;
   }
 
-  function describeResource(id) {
-    const marker = '/providers/';
-    const at = id.lastIndexOf(marker);
-    if (at < 0) return { name: id, type: '' };
-    const parts = id.slice(at + marker.length).split('/');
-    const types = parts.slice(1).filter((_, index) => index % 2 === 0);
-    return { name: parts[parts.length - 1], type: [parts[0], ...types].join('/') };
-  }
-
   function operationLabel(operation) {
     if (operation === 'upsert') return 'Add or update monitoring';
     if (operation === 'cleanup') return 'Remove monitoring';
     return operation;
   }
 
-  function changeLabel(event) {
-    if (event.type === 'feed.resource.deleted.v2' || event.operation === 'delete') return 'Deleted';
-    if (event.operation === 'action') return 'Action performed';
-    return 'Created or updated';
+  function sourceLabel(kind) {
+    if (kind === 'feed.resource.changed.v2') return 'From a resource change';
+    if (kind === 'feed.resource.deleted.v2') return 'From a resource deletion';
+    return '';
   }
 
   function shortTarget(target) {
     return target.startsWith('resource:') ? `resource:${target.slice(9, 17)}...` : target;
   }
 
-  // Azure writes a record for every deployment it runs; they say nothing
-  // about the workloads being watched, so they can be hidden.
-  function isNoise(subject) {
-    return typeof subject === 'string' && /\/providers\/Microsoft\.Resources\/deployments\//i.test(subject);
-  }
-
-  function hideNoise() {
-    return $('hide-noise').checked;
-  }
-
-  function draftResource(draft) {
-    const subject = state.subjects.get(draft.target);
-    if (subject) return describeResource(subject);
-    if (draft.synthetic) return { name: 'Test resource', type: 'synthetic test event' };
-    return { name: shortTarget(draft.target), type: 'hashed resource id' };
+  function draftTarget(draft) {
+    if (draft.synthetic) return { name: 'Test resource', detail: 'simulated delivery' };
+    return { name: shortTarget(draft.target), detail: sourceLabel(draft.sourceKind) || 'hashed resource id' };
   }
 
   function setLive(ok, text) {
@@ -179,7 +157,7 @@
         $('kpi-latest-note').textContent = formatTime(newest.observedAt);
       } else {
         $('kpi-latest').textContent = 'None yet';
-        $('kpi-latest-note').textContent = 'Drafts appear when resources change.';
+        $('kpi-latest-note').textContent = 'Drafts appear when events arrive.';
       }
     } else {
       $('kpi-drafts').textContent = '?';
@@ -187,6 +165,10 @@
       $('kpi-latest').textContent = '?';
       $('kpi-latest-note').textContent = '';
     }
+
+    $('safe-note').textContent = snapshot.simulationEnabled
+      ? 'It only reads Augur\u2019s own state and can place one simulated delivery in its inbound queue.'
+      : 'It only reads Augur\u2019s own state.';
   }
 
   function renderQueues(snapshot) {
@@ -219,57 +201,6 @@
     }
   }
 
-  function renderFeed(snapshot) {
-    const body = $('feed-body');
-    clear(body);
-    const feed = snapshot.feed;
-    if (!feed.ok) {
-      $('feed-meta').textContent = '';
-      const row = make('tr');
-      const cell = make('td', 'empty', 'Herald\u2019s archive could not be read right now.');
-      cell.colSpan = 4;
-      row.append(cell);
-      body.append(row);
-      return;
-    }
-    const hide = hideNoise();
-    const items = hide ? feed.items.filter((event) => !isNoise(event.subject)) : feed.items;
-    const hidden = feed.items.length - items.length;
-    $('feed-meta').textContent = `Newest ${feed.items.length}`
-      + (hidden > 0 ? `, ${hidden} deployment records hidden` : '')
-      + (feed.truncated ? ' (very large archive; the newest events may be missing)' : '');
-    if (items.length === 0) {
-      const row = make('tr');
-      const cell = make('td', 'empty', feed.items.length === 0
-        ? 'Herald has not captured any changes in the last two days.'
-        : 'Only Azure deployment records in the newest events. Untick the box above to see them.');
-      cell.colSpan = 4;
-      row.append(cell);
-      body.append(row);
-      return;
-    }
-    const drafted = new Set(snapshot.drafts.ok ? snapshot.drafts.items.map((item) => item.target) : []);
-    for (const event of items) {
-      const row = make('tr');
-      const when = make('td');
-      when.append(make('span', '', ago(event.observedAt)));
-      when.append(make('span', 'sub', formatTime(event.observedAt)));
-      row.append(when);
-      row.append(make('td', '', changeLabel(event)));
-      const resource = describeResource(event.subject);
-      const target = make('td');
-      target.append(make('span', 'mono', resource.name));
-      if (resource.type) target.append(make('span', 'sub', resource.type));
-      row.append(target);
-      const augur = make('td');
-      augur.append(drafted.has(event.targetId)
-        ? make('span', 'chip ok', 'Draft')
-        : make('span', 'chip expired', 'No recent draft'));
-      row.append(augur);
-      body.append(row);
-    }
-  }
-
   function renderDrafts(snapshot) {
     const body = $('drafts-body');
     clear(body);
@@ -283,25 +214,19 @@
       body.append(row);
       return;
     }
-    const hide = hideNoise();
-    const items = hide
-      ? drafts.items.filter((draft) => draft.synthetic || !isNoise(state.subjects.get(draft.target)))
-      : drafts.items;
-    const hidden = drafts.items.length - items.length;
     $('drafts-meta').textContent = `Newest ${drafts.items.length}`
-      + (hidden > 0 ? `, ${hidden} for deployment records hidden` : '')
       + (drafts.truncated ? ' (very large history; the newest drafts may be missing)' : '');
-    if (items.length === 0) {
+    if (drafts.items.length === 0) {
       const row = make('tr');
-      const cell = make('td', 'empty', drafts.items.length === 0
-        ? 'No drafts yet. Send a test event to see the flow end to end.'
-        : 'Only drafts for Azure deployment records in the newest list. Untick the box above to see them.');
+      const cell = make('td', 'empty', snapshot.simulationEnabled
+        ? 'No drafts yet. Simulate a delivery to see the flow end to end.'
+        : 'No drafts yet. They appear when the feed delivers events.');
       cell.colSpan = 4;
       row.append(cell);
       body.append(row);
       return;
     }
-    for (const draft of items) {
+    for (const draft of drafts.items) {
       const key = `${draft.id}:${draft.version}`;
       const row = make('tr');
       row.dataset.draft = key;
@@ -316,11 +241,11 @@
 
       row.append(make('td', '', operationLabel(draft.operation)));
 
-      const resource = draftResource(draft);
-      const target = make('td');
-      target.append(make('span', 'mono', resource.name));
-      if (resource.type) target.append(make('span', 'sub', resource.type));
-      row.append(target);
+      const target = draftTarget(draft);
+      const where = make('td');
+      where.append(make('span', 'mono', target.name));
+      if (target.detail) where.append(make('span', 'sub', target.detail));
+      row.append(where);
 
       const status = make('td');
       status.append(make('span', draft.expired ? 'chip expired' : 'chip open', draft.expired ? 'Expired' : 'Open for review'));
@@ -358,10 +283,9 @@
 
   function render(snapshot) {
     state.snapshot = snapshot;
-    state.subjects = new Map(snapshot.feed.ok ? snapshot.feed.items.map((item) => [item.targetId, item.subject]) : []);
+    $('simulate-panel').hidden = !snapshot.simulationEnabled;
     renderCards(snapshot);
     renderQueues(snapshot);
-    renderFeed(snapshot);
     renderDrafts(snapshot);
     renderLinks(snapshot);
     $('who').textContent = snapshot.signedInAs ? `Signed in as ${snapshot.signedInAs}` : '';
@@ -409,7 +333,7 @@
     const card = draft.card || {};
     fact(list, 'Proposal', operationLabel(operation.operation));
     const targetId = operation.target && operation.target.resourceId;
-    fact(list, 'Resource', state.subjects.get(targetId) || (synthetic ? 'Test resource (synthetic test event)' : targetId));
+    fact(list, 'Target', synthetic ? 'Test resource (simulated delivery)' : targetId);
     fact(list, 'Observed', operation.observedAt && formatTime(operation.observedAt));
     fact(list, 'Review window ends', operation.expiresAt && formatTime(operation.expiresAt));
     fact(list, 'State', draft.status);
@@ -466,7 +390,7 @@
 
   async function sendTest() {
     $('smoke').disabled = true;
-    setResult('Sending the test event...', '');
+    setResult('Placing the simulated delivery...', '');
     try {
       const response = await api('/api/smoke', {
         method: 'POST',
@@ -482,15 +406,15 @@
         submittedAt: Date.parse(accepted.submittedAt),
         until: Date.now() + POLL_LIMIT_MS,
       };
-      setResult(`Test event ${accepted.eventId} was sent. Waiting for its draft...`, '');
+      setResult(`Simulated delivery ${accepted.eventId} was placed. Waiting for its draft...`, '');
       state.pollTimer = setInterval(refresh, POLL_MS);
       refresh();
     } catch (error) {
       if (error instanceof ApiError && error.kind === 'http' && error.response && error.response.status === 429) {
         const wait = error.response.headers.get('Retry-After');
-        setResult(`A test event was sent very recently. Try again in ${wait || 'a few'} seconds.`, 'bad');
+        setResult(`A simulated delivery was placed very recently. Try again in ${wait || 'a few'} seconds.`, 'bad');
       } else {
-        setResult(error instanceof ApiError ? error.message : 'The test event could not be sent.', 'bad');
+        setResult(error instanceof ApiError ? error.message : 'The simulated delivery could not be placed.', 'bad');
       }
     } finally {
       $('smoke').disabled = !$('smoke-confirm').checked;
@@ -503,12 +427,6 @@
       $('smoke').disabled = !$('smoke-confirm').checked;
     });
     $('smoke').addEventListener('click', sendTest);
-    $('hide-noise').addEventListener('change', () => {
-      if (state.snapshot) {
-        renderFeed(state.snapshot);
-        renderDrafts(state.snapshot);
-      }
-    });
     $('draft-close').addEventListener('click', () => $('draft-dialog').close());
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden && $('auto').checked) refresh();

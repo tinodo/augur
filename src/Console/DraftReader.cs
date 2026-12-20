@@ -17,7 +17,8 @@ public sealed record DraftSummary(
     string ExpiresAt,
     DateTimeOffset LastModified,
     string ContentHash,
-    bool Synthetic);
+    bool Synthetic,
+    string SourceKind);
 
 public sealed record DraftListing(
     IReadOnlyList<DraftSummary> Items,
@@ -110,13 +111,50 @@ public static class DraftSummaryParser
                 string.Equals(
                     resource,
                     SmokeEventFactory.SyntheticTargetId,
-                    StringComparison.Ordinal));
+                    StringComparison.Ordinal),
+                ReadSourceKind(root));
             return true;
         }
         catch (JsonException)
         {
             return false;
         }
+    }
+
+    // The draft card records which kind of feed event the proposal came
+    // from; it is the only description of the cause that a draft keeps.
+    private static string ReadSourceKind(JsonElement root)
+    {
+        if (!root.TryGetProperty("card", out JsonElement card)
+            || card.ValueKind != JsonValueKind.Object
+            || !card.TryGetProperty("dimensions", out JsonElement dimensions)
+            || dimensions.ValueKind != JsonValueKind.Array)
+        {
+            return string.Empty;
+        }
+
+        foreach (JsonElement dimension in dimensions.EnumerateArray())
+        {
+            if (dimension.ValueKind != JsonValueKind.Object
+                || !TryText(dimension, "name", out string name)
+                || name != "source_kind"
+                || !dimension.TryGetProperty("values", out JsonElement values)
+                || values.ValueKind != JsonValueKind.Array)
+            {
+                continue;
+            }
+
+            foreach (JsonElement value in values.EnumerateArray())
+            {
+                if (value.ValueKind == JsonValueKind.String
+                    && value.GetString() is { Length: > 0 and <= 128 } kind)
+                {
+                    return kind;
+                }
+            }
+        }
+
+        return string.Empty;
     }
 
     private static bool TryText(

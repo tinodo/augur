@@ -1,12 +1,20 @@
-"""Turn on the hosted operator console for an existing runtime.
+"""Turn on one product's hosted operator console for an existing runtime.
+
+Each product (Augur, Herald) has its own console, workbook, managed identity
+and Microsoft Entra app registration; this script sets up exactly one of them
+and touches nothing that belongs to the other.
 
 Run it with your own Azure CLI sign-in. You need Owner on the runtime resource
 group and the right to create app registrations in your tenant. It is safe to
 run again, prints no secrets and stores nothing in the repository: the console
 signs in to Microsoft Entra ID through its own managed identity, so no client
-secret exists.
+secret exists. You are always allowed to sign in; the people given with --allow
+are added to you, and on every run anyone else who had access loses it. Every
+run also removes any role the console's identity holds in the resource group
+that the template does not declare, because a deployment only ever adds roles.
 
-    python iac/runtime/enable_console.py --resource-group <group>
+    python iac/runtime/enable_console.py --product herald --resource-group <group>
+    python iac/runtime/enable_console.py --product augur --resource-group <group>
 
 The runtime pipeline publishes the console code, so run the runtime workflow
 once after this script has created the app.
@@ -21,30 +29,57 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Sequence
 
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_APP_NAME = "augur-operations-console"
+PRODUCTS = {
+    "augur": {"app_name": "augur-operations-console"},
+    "herald": {"app_name": "herald-operations-console"},
+}
+NETWORK_PREFIX = "vnet-monitoring-runtime-"
+# The template reports the roles it declares in these outputs; together they
+# are everything the console's identity may hold.
+ROLE_OUTPUTS = (
+    "singleRoleIds",
+    "containerReaderRoleIds",
+    "queueReaderRoleIds",
+    "poisonQueueReaderRoleIds",
+    "queueSenderRoleIds",
+)
 CREDENTIAL_NAME = "console-managed-identity"
 TOKEN_EXCHANGE_AUDIENCE = "api://AzureADTokenExchange"
 DEFAULT_ACCESS_ROLE = "-".join(("0" * 8, "0" * 4, "0" * 4, "0" * 4, "0" * 12))
 ROLE_PARAMETERS = {
     "storageBlobDataOwnerRoleId": "Storage Blob Data Owner",
     "storageBlobDataReaderRoleId": "Storage Blob Data Reader",
-    "storageQueueDataReaderRoleId": "Storage Queue Data Reader",
     "storageQueueDataMessageSenderRoleId": "Storage Queue Data Message Sender",
     "monitoringMetricsPublisherRoleId": "Monitoring Metrics Publisher",
 }
 GUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+ASSIGNMENT_ID = re.compile(r"[A-Za-z0-9_-]{16,128}")
 HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
-CONSOLE_APP_PREFIX = "func-augur-console-"
-CONSOLE_IDENTITY_PREFIX = "id-augur-console-"
+SUFFIX = re.compile(r"[a-z0-9]{8}")
+# Operator input is checked against these before it reaches a command line:
+# when the Azure CLI is a batch file, cmd.exe re-parses every argument, so
+# anything outside these alphabets (& | < > ^ % " ! ( ) and the like) is refused.
+RESOURCE_GROUP = re.compile(r"[A-Za-z0-9._-]{1,90}")
+APP_NAME = re.compile(r"[A-Za-z0-9._-]{1,120}")
+PERSON = re.compile(rf"{GUID.pattern}|[A-Za-z0-9._+#-]{{1,128}}@[A-Za-z0-9.-]{{1,253}}")
+ROLE_ASSIGNMENT_ID = re.compile(
+    rf"/subscriptions/{GUID.pattern}/resourceGroups/[A-Za-z0-9._-]{{1,90}}"
+    rf"(?:/providers/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+)?"
+    rf"/providers/Microsoft\.Authorization/roleAssignments/{GUID.pattern}",
+    re.IGNORECASE,
+)
 
 
 class EnableError(RuntimeError):
-    pass
+    def __init__(self, message: str, detail: str = "") -> None:
+        super().__init__(message)
+        self.detail = detail
 
 
 def checked_guid(value: Any, label: str) -> str:
@@ -54,6 +89,15 @@ def checked_guid(value: Any, label: str) -> str:
     if not isinstance(value, str) or not GUID.fullmatch(value):
         raise EnableError(f"{label} is not a valid identifier.")
     return value.lower()
+
+
+def argument(pattern: re.Pattern[str], label: str):
+    def check(value: str) -> str:
+        if not pattern.fullmatch(value):
+            raise argparse.ArgumentTypeError(f"{label} '{value}' contains characters that are not allowed.")
+        return value
+
+    return check
 
 
 def az(*arguments: str) -> str:
@@ -69,7 +113,7 @@ def az(*arguments: str) -> str:
     if completed.returncode != 0:
         lines = completed.stderr.strip().splitlines()
         reason = lines[-1] if lines else "no details were returned"
-        raise EnableError(f"az {' '.join(arguments[:2])} failed: {reason}")
+        raise EnableError(f"az {' '.join(arguments[:2])} failed: {reason}", completed.stderr)
     return completed.stdout.strip()
 
 
@@ -130,15 +174,13 @@ def signed_in_user() -> str:
 
 
 def resolve_people(people: Sequence[str]) -> list[str]:
-    if not people:
-        people = [signed_in_user()]
+    # Every entry must resolve to a user in this tenant: a group or an app
+    # would otherwise be handed sign-in by an identifier that merely looks right.
     resolved: list[str] = []
     for person in people:
-        identifier = (
-            person
-            if GUID.fullmatch(person)
-            else az("ad", "user", "show", "--id", person, "--query", "id", "--output", "tsv")
-        )
+        if not PERSON.fullmatch(person):
+            raise EnableError(f"'{person}' is not a user name or user object ID.")
+        identifier = az("ad", "user", "show", "--id", person, "--query", "id", "--output", "tsv")
         if not GUID.fullmatch(identifier):
             raise EnableError(f"'{person}' is not a user in this tenant.")
         if identifier.lower() not in resolved:
@@ -165,11 +207,43 @@ def deploy(
     ]
     if parameters:
         arguments += ["--parameters", *(f"{key}={value}" for key, value in parameters.items())]
-    outputs = az_json(*arguments, "--query", "properties.outputs") or {}
-    return {key: value.get("value") for key, value in outputs.items()}
+    for attempt in range(3):
+        try:
+            outputs = az_json(*arguments, "--query", "properties.outputs") or {}
+            return {key: value.get("value") for key, value in outputs.items()}
+        except EnableError as error:
+            # A role definition created moments ago can take a short while to
+            # reach every Azure region; the second attempt finds it.
+            if "RoleDefinitionDoesNotExist" not in error.detail or attempt == 2:
+                raise
+            print("Azure is still replicating a new role definition; trying again in 30 seconds...")
+            time.sleep(30)
+    raise AssertionError("unreachable")
 
 
-def find_console(resource_group: str) -> dict[str, str] | None:
+def runtime_suffix(resource_group: str) -> str:
+    # Every runtime resource carries the same suffix, so the console's exact
+    # names follow from the runtime's own network instead of being guessed.
+    names = az_json(
+        "network",
+        "vnet",
+        "list",
+        "--resource-group",
+        resource_group,
+        "--query",
+        f"[?starts_with(name, '{NETWORK_PREFIX}')].name",
+    ) or []
+    if len(names) != 1:
+        raise EnableError("The runtime network was not found exactly once in this resource group.")
+    suffix = names[0][len(NETWORK_PREFIX):]
+    if not SUFFIX.fullmatch(suffix):
+        raise EnableError("The runtime network has an unexpected name.")
+    return suffix
+
+
+def find_console(resource_group: str, product: str, suffix: str) -> dict[str, str] | None:
+    app_name = f"func-{product}-console-{suffix}"
+    identity_name = f"id-{product}-console-{suffix}"
     sites = az_json(
         "resource",
         "list",
@@ -178,31 +252,49 @@ def find_console(resource_group: str) -> dict[str, str] | None:
         "--resource-type",
         "Microsoft.Web/sites",
     )
-    names = [
-        site["name"]
-        for site in sites or []
-        if site["name"].startswith(CONSOLE_APP_PREFIX)
-        and (site.get("tags") or {}).get("product") == "augur"
-        and (site.get("tags") or {}).get("worker") == "Console"
-    ]
-    if not names:
+    found = [site for site in sites or [] if site["name"] == app_name]
+    if not found:
         return None
-    if len(names) > 1:
-        raise EnableError("More than one console app exists in the resource group.")
-    site = az_json("functionapp", "show", "--resource-group", resource_group, "--name", names[0])
+    tags = found[0].get("tags") or {}
+    if tags.get("product") != product or tags.get("worker") != "Console":
+        raise EnableError(f"The app '{app_name}' is not tagged as the {product} console.")
+    site = az_json("functionapp", "show", "--resource-group", resource_group, "--name", app_name)
     identities = (site.get("identity") or {}).get("userAssignedIdentities") or {}
     if len(identities) != 1:
         raise EnableError("The console app must have exactly one managed identity.")
     (identity_id, identity), = identities.items()
-    if not identity_id.rsplit("/", 1)[-1].startswith(CONSOLE_IDENTITY_PREFIX):
+    if identity_id.rsplit("/", 1)[-1] != identity_name:
         raise EnableError("The console app uses an identity that is not its own.")
     host = (site.get("properties") or site)["defaultHostName"]
-    if not HOST.fullmatch(host) or not host.startswith(names[0].lower()):
+    if not HOST.fullmatch(host) or not host.startswith(app_name):
         raise EnableError("The console app has an unexpected address.")
     return {
         "consoleHostName": host,
         "consoleIdentityPrincipalId": checked_guid(identity["principalId"], "The console identity"),
     }
+
+
+def reconcile_role_assignments(resource_group: str, principal_id: str, declared: Sequence[str]) -> None:
+    # A deployment only ever adds roles, so a role that was granted earlier and
+    # is no longer declared (an older template, a switched-off feature) would
+    # stay for good. The console's identity holds exactly what the template
+    # declares; anything else inside this resource group is removed, anything
+    # outside it is only reported.
+    group_id = az("group", "show", "--name", resource_group, "--query", "id", "--output", "tsv").lower()
+    wanted = {item.lower() for item in declared}
+    held = az_json("role", "assignment", "list", "--assignee", checked_guid(principal_id, "The console identity"), "--all")
+    for assignment in held or []:
+        identifier = str(assignment.get("id", ""))
+        if identifier.lower() in wanted:
+            continue
+        scope = str(assignment.get("scope", "")).lower()
+        if scope != group_id and not scope.startswith(group_id + "/"):
+            print("The console's managed identity holds a role outside the resource group; review it in the Azure portal.")
+            continue
+        if not ROLE_ASSIGNMENT_ID.fullmatch(identifier):
+            raise EnableError("A role assignment has an unexpected identifier.")
+        az("role", "assignment", "delete", "--ids", identifier)
+        print(f"Removed a role the console no longer needs: {assignment.get('roleDefinitionName', 'unknown role')}.")
 
 
 def verify_registration(app: dict[str, Any], redirect_uri: str, trusted_owners: set[str]) -> None:
@@ -211,8 +303,12 @@ def verify_registration(app: dict[str, Any], redirect_uri: str, trusted_owners: 
     problems = []
     if app.get("passwordCredentials") or app.get("keyCredentials"):
         problems.append("it has credentials")
+    if app.get("identifierUris"):
+        problems.append("it exposes an API address")
     if any(uri != redirect_uri for uri in (app.get("web") or {}).get("redirectUris") or []):
         problems.append("it has other redirect addresses")
+    if (app.get("spa") or {}).get("redirectUris") or (app.get("publicClient") or {}).get("redirectUris"):
+        problems.append("it has redirect addresses for other kinds of client")
     owners = az_json("ad", "app", "owner", "list", "--id", checked_guid(app["id"], "The app registration")) or []
     if any(str(owner.get("id", "")).lower() not in trusted_owners for owner in owners):
         problems.append("it has other owners")
@@ -325,10 +421,16 @@ def ensure_federated_credential(
 
 
 def ensure_assignments(principal: str, people: Sequence[str]) -> None:
-    assigned = {
-        item.get("principalId", "").lower()
-        for item in (graph("GET", f"/servicePrincipals/{principal}/appRoleAssignedTo") or {}).get("value", [])
-    }
+    page = graph("GET", f"/servicePrincipals/{principal}/appRoleAssignedTo?$top=999") or {}
+    if page.get("@odata.nextLink"):
+        raise EnableError(
+            "The enterprise application has more access assignments than this script manages. "
+            "Review it in Microsoft Entra ID."
+        )
+    existing = page.get("value", [])
+    # Only the default-access assignments are this script's to manage.
+    managed = [item for item in existing if str(item.get("appRoleId", "")).lower() == DEFAULT_ACCESS_ROLE]
+    assigned = {str(item.get("principalId", "")).lower() for item in managed}
     for person in people:
         if person not in assigned:
             graph(
@@ -341,37 +443,66 @@ def ensure_assignments(principal: str, people: Sequence[str]) -> None:
                 },
             )
             print("Allowed one more person to sign in.")
+    # The list is complete: a user who is no longer on it loses access. Only
+    # user assignments are removed; anything else is reported, never touched.
+    for item in existing:
+        if item not in managed:
+            print("Left an assignment for a different app role in place; review it in Microsoft Entra ID.")
+            continue
+        if str(item.get("principalId", "")).lower() in people:
+            continue
+        if item.get("principalType") != "User":
+            print("Left an assignment to something other than a user in place; review it in Microsoft Entra ID.")
+            continue
+        identifier = str(item.get("id", ""))
+        if not ASSIGNMENT_ID.fullmatch(identifier):
+            raise EnableError("An access assignment has an unexpected identifier.")
+        graph("DELETE", f"/servicePrincipals/{principal}/appRoleAssignedTo/{identifier}")
+        print("Removed one person who is no longer on the list.")
 
 
 def enable(arguments: argparse.Namespace) -> str:
+    product = arguments.product
+    profile = PRODUCTS[product]
+    app_name = arguments.app_name or profile["app_name"]
     tenant_id = checked_guid(az("account", "show", "--query", "tenantId", "--output", "tsv"), "The tenant")
     signed_in = signed_in_user()
-    people = resolve_people(arguments.allow or [signed_in])
-    roles = resolve_role_parameters()
+    # The person running the script is always allowed, so a run can never lock
+    # its own operator out; --allow adds others.
+    people = resolve_people([signed_in, *arguments.allow])
+    roles = {
+        **resolve_role_parameters(),
+        "product": product,
+        "simulationEnabled": "true" if arguments.enable_simulation else "false",
+    }
 
-    console = find_console(arguments.resource_group)
+    suffix = runtime_suffix(arguments.resource_group)
+    console = find_console(arguments.resource_group, product, suffix)
     if console is None:
-        print("Creating the console app and its identity (a few minutes)...")
-        deploy(arguments.resource_group, "console.bicep", "console-runtime", roles)
-        console = find_console(arguments.resource_group)
+        print(f"Creating the {product} console app and its identity (a few minutes)...")
+        deploy(arguments.resource_group, "console.bicep", f"console-{product}", roles)
+        console = find_console(arguments.resource_group, product, suffix)
         if console is None:
             raise EnableError("The console app was not created.")
 
     host = console["consoleHostName"]
+    # Only the person running the script may already own an adopted
+    # registration: an owner can add credentials to it, and a listed viewer
+    # must never be able to sign in as the console.
     application = ensure_application(
-        arguments.app_name,
+        app_name,
         f"https://{host}/.auth/login/aad/callback",
-        {signed_in, *people},
+        {signed_in},
     )
     principal = ensure_service_principal(application["clientId"])
     ensure_federated_credential(application["objectId"], tenant_id, console["consoleIdentityPrincipalId"])
     ensure_assignments(principal, people)
 
     print("Turning on sign-in for the console...")
-    deploy(
+    outputs = deploy(
         arguments.resource_group,
         "console.bicep",
-        "console-runtime",
+        f"console-{product}",
         {
             **roles,
             "allowedObjectIds": ",".join(people),
@@ -379,24 +510,50 @@ def enable(arguments: argparse.Namespace) -> str:
             "entraClientId": application["clientId"],
         },
     )
+    # Never trim against a partial list: an output that is missing would make
+    # a valid role look stale.
+    reported = [outputs.get(name) for name in ROLE_OUTPUTS]
+    if not all(isinstance(item, list) for item in reported) or not reported[0]:
+        raise EnableError("The deployment did not report the roles the console is meant to hold.")
+    declared = [identifier for item in reported for identifier in item]
+    reconcile_role_assignments(arguments.resource_group, console["consoleIdentityPrincipalId"], declared)
     print("Publishing the Azure Monitor workbook...")
-    deploy(arguments.resource_group, "workbook.bicep", "workbook-runtime", {})
+    deploy(arguments.resource_group, "workbook.bicep", f"workbook-{product}", {"product": product})
     return host
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--resource-group", required=True)
+    parser.add_argument("--product", required=True, choices=sorted(PRODUCTS))
+    parser.add_argument(
+        "--resource-group",
+        required=True,
+        type=argument(RESOURCE_GROUP, "The resource group name"),
+    )
     parser.add_argument(
         "--allow",
         action="append",
         default=[],
         metavar="USER",
-        help="User principal name or object ID allowed to sign in; repeat for more people. "
-        "The list is complete: without it only the signed-in user is allowed.",
+        type=argument(PERSON, "The user"),
+        help="User principal name or object ID allowed to sign in in addition to you; repeat for "
+        "more people. The list is complete: anyone else who had access loses it.",
     )
-    parser.add_argument("--app-name", default=DEFAULT_APP_NAME)
+    parser.add_argument(
+        "--app-name",
+        default=None,
+        type=argument(APP_NAME, "The app name"),
+        help="Display name of the Entra app registration (default: the product's own).",
+    )
+    parser.add_argument(
+        "--enable-simulation",
+        action="store_true",
+        help="Augur only: let the console place one simulated delivery in its inbound queue. "
+        "Leave it off outside development; turning it off again removes the grant.",
+    )
     arguments = parser.parse_args(argv)
+    if arguments.enable_simulation and arguments.product != "augur":
+        parser.error("--enable-simulation only applies to the Augur console; Herald's console is read-only.")
     try:
         host = enable(arguments)
     except EnableError as error:

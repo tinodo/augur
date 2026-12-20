@@ -21,44 +21,52 @@ and private data endpoints.
 - Bind execution to exact scope, approval, package, operation, and artifact
   hashes.
 - Keep Azure Monitor changes disabled until execution is explicitly enabled.
-- Show the running system in a sign-in-protected operator console and an Azure
-  Monitor workbook. Both are read-only.
+- Show Augur's own running state in a sign-in-protected operator console and
+  an Azure Monitor workbook. Both show only what belongs to Augur.
 
 ## Observe the running system
 
-Two read-only views ship with the runtime. Neither can change Azure Monitor,
-scopes or approvals.
+Two views ship with the runtime. Neither can change Azure Monitor, scopes or
+approvals, and neither shows anything that belongs to the event feed: the feed
+has its own console and workbook.
 
 **Operator console.** One web page, hosted as its own Function app with its
 own managed identity. Only the people you list can sign in, through Microsoft
 Entra ID. It refreshes every 30 seconds and shows:
 
-- queue depth for the Herald and candidate queues, and messages that failed;
-- the latest Herald events and whether Augur turned each into a draft;
-- the newest review drafts (up to 50), with full detail one click away;
-- a **Send test event** button. It sends one clearly labelled synthetic event
-  through the whole pipeline so you can watch a draft appear. It changes
-  nothing in Azure and is limited to one event every 30 seconds.
+- the depth of Augur's inbound and candidate queues, and messages that failed;
+- the newest review drafts (up to 50), with full detail one click away. Augur
+  keeps a resource only as a hash, so a draft's target shows as a short hash;
+- optionally, a **Simulate a delivery** button. It is off unless the
+  deployment turns it on for a development environment. It places one clearly
+  labelled synthetic delivery in Augur's inbound queue, as the feed would, so
+  you can watch a test draft appear. It enters at Augur's own queue and does
+  not pass through the feed, so it exercises Augur, not the feed. It changes
+  nothing in Azure and is limited to one delivery every 30 seconds.
 
-**Azure Monitor workbook.** *Herald and Augur operations*, in the deployment
-resource group (also under **Monitor → Workbooks**). It shows a funnel from
-Azure change to review draft with runs and failures for each stage,
-throughput over time, failed runs, exceptions, messages moved to failed
-queues, Event Grid delivery metrics and the Function App inventory. The
-console links to it.
+**Azure Monitor workbook.** *Augur operations*, in the deployment resource
+group (also under **Monitor → Workbooks**). It shows a funnel from feed event
+to review draft with runs and failures for each stage, throughput over time,
+failed runs, exceptions, messages moved to failed queues and the Function App
+inventory. It reads only Augur's own Application Insights. The console links
+to it.
 
 Turn both on once with your own Azure CLI sign-in. The script is safe to run
 again and stores nothing in the repository:
 
 ```text
-python iac/runtime/enable_console.py --resource-group <group>
+python iac/runtime/enable_console.py --product augur --resource-group <group>
 ```
 
 It creates the console app and a secretless Microsoft Entra app registration,
-allows only you (add `--allow <user>` for others), and publishes the
-workbook. The `runtime` workflow expects the console app, so run the script
-before the first deployment that includes it. Then run the workflow once so
-the pipeline publishes the console code with the other workers.
+always allows you (add `--allow <user>` for others; the list is complete, so
+anyone else who had access loses it), removes any role the console's identity
+holds that the template no longer declares, and publishes the workbook. Add
+`--enable-simulation` to turn on the simulated delivery in a development
+environment; running again without it takes the grant away. The `runtime`
+workflow expects the console app, so run the script before the first
+deployment that includes it. Then run the workflow once so the pipeline
+publishes the console code with the other workers.
 
 To go deeper, use the standard Azure views:
 

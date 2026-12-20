@@ -8,9 +8,9 @@ namespace Augur.OperatorConsole;
 public sealed record SnapshotEnvelope(
     DateTimeOffset GeneratedAt,
     string? SignedInAs,
+    bool SimulationEnabled,
     QueueSection Queues,
     DraftSection Drafts,
-    FeedSection Feed,
     ConsoleLinks Links);
 
 public sealed class ConsoleStaticFunction
@@ -76,9 +76,9 @@ public sealed class ConsoleApiFunctions(ConsoleService service)
             new SnapshotEnvelope(
                 snapshot.GeneratedAt,
                 SignedInName(request),
+                snapshot.SimulationEnabled,
                 snapshot.Queues,
                 snapshot.Drafts,
-                snapshot.Feed,
                 snapshot.Links),
             cancellationToken);
     }
@@ -117,6 +117,13 @@ public sealed class ConsoleApiFunctions(ConsoleService service)
         HttpRequestData request,
         CancellationToken cancellationToken)
     {
+        if (!service.SimulationEnabled)
+        {
+            return ConsoleResponses.Status(
+                request,
+                HttpStatusCode.NotFound);
+        }
+
         request.Headers.TryGetValues(
             "x-ops-confirmation",
             out IEnumerable<string>? confirmation);
@@ -137,7 +144,7 @@ public sealed class ConsoleApiFunctions(ConsoleService service)
             HttpResponseData limited = await ConsoleResponses.MessageAsync(
                 request,
                 HttpStatusCode.TooManyRequests,
-                "A test event was sent very recently.",
+                "A simulated delivery was sent very recently.",
                 cancellationToken);
             limited.Headers.Add(
                 "Retry-After",

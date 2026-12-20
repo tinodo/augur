@@ -164,6 +164,7 @@ ALLOWED_CHANGE_FILES = {
     ".github/dependabot.yml",
     ".github/PULL_REQUEST_TEMPLATE.md",
     "CONTRIBUTING.md",
+    "contracts/feed/herald-v2.pin.json",
     "global.json",
     "Directory.Build.props",
     "Directory.Packages.props",
@@ -1428,7 +1429,7 @@ def validate_contract_pin_value(value: Any) -> list[str]:
         "bundleRoot": "contracts/feed/herald-v2",
         "manifest": "contracts/feed/bundle-manifest.json",
         "bundleSha256": EXPECTED_CONTRACT_SHA256,
-        "sourceCommit": "308975b52616d483552494a5f82efee59e64179f",
+        "sourceCommit": "51363d4c82458d9fab074c5d804e8cc7a31b82e1",
     }
     return (
         []

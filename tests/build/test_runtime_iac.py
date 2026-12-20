@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import unittest
 from pathlib import Path
 
@@ -99,6 +100,23 @@ class RuntimeInfrastructureTests(unittest.TestCase):
             "Herald__ManagedIdentityClientId",
         ):
             self.assertIn(setting, TEMPLATE)
+
+    def test_herald_delivers_into_exactly_one_augur_queue(self) -> None:
+        block = re.search(
+            r"resource heraldToAugurQueueRole .*?\n\}\n",
+            TEMPLATE,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(block)
+        assert block is not None
+        self.assertIn("scope: augurInboundQueue", block.group(0))
+        self.assertIn(
+            "guid(augurInboundQueue.id, heraldIdentity.id, "
+            "storageQueueDataMessageSenderRoleId)",
+            block.group(0),
+        )
+        self.assertNotIn("scope: augurStorageAccount", block.group(0))
+        self.assertIn("name: 'herald-events'", TEMPLATE)
 
     def test_runtime_contains_exact_worker_inventory(self) -> None:
         for worker in (

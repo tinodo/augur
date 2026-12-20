@@ -95,7 +95,8 @@ class AugurDocumentationTests(unittest.TestCase):
         for statement in (
             "operator console",
             "azure monitor workbook",
-            "application insights and log analytics",
+            "augur application insights resource",
+            "has its own console and workbook",
             "herald-events",
             "augur-monitoring-candidates",
             "augur-drafts",

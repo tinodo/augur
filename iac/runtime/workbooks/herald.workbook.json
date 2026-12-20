@@ -4,7 +4,7 @@
     {
       "type": 1,
       "content": {
-        "json": "# Herald and Augur operations\nA live view of the deployed runtime: Herald captures Azure resource changes, Augur turns them into review drafts. Everything below is read from Azure Monitor, so it shows what really happened, not what the design intends.\n\n**How to read it:** the funnel shows every stage an event passes through. If a stage shows runs but the next one shows none, that is where events stop. *Failed* should be 0. Anything under *Messages moved to failed queues* needs a look."
+        "json": "# Herald operations\nA live view of the deployed event feed: Azure resource changes come in, are cleaned, archived and delivered to consumers. Everything below is read from Herald's own Application Insights, so it shows what really happened, not what the design intends.\n\n**How to read it:** the funnel shows every stage an event passes through. *Failed* at the first stage means Azure sent changes that Herald refused on purpose; *Why events are rejected* says why. Anything under *Messages moved to failed queues* needs a look."
       },
       "name": "intro"
     },
@@ -37,7 +37,7 @@
         ],
         "style": "pills",
         "queryType": 0,
-        "resourceType": "microsoft.operationalinsights/workspaces"
+        "resourceType": "microsoft.insights/components"
       },
       "name": "parameters"
     },
@@ -45,7 +45,7 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "let events = toscalar(AppRequests | where AppRoleName startswith 'func-herald-feed' and OperationName == 'ResourceGroupEventGrid' | summarize sum(ItemCount));\nlet drafts = toscalar(AppRequests | where AppRoleName startswith 'func-augur-registrar' and OperationName == 'registrar-monitoring-candidate' and Success == true | summarize sum(ItemCount));\nlet failures = toscalar(AppRequests | where Success == false | summarize sum(ItemCount));\nlet parked = toscalar(AppTraces | where Message has 'Moving message to queue' | summarize count());\nprint Metric = 'Azure changes received by Herald', Value = tolong(coalesce(events, 0))\n| union (print Metric = 'Review drafts written by Augur', Value = tolong(coalesce(drafts, 0)))\n| union (print Metric = 'Failed function runs', Value = tolong(coalesce(failures, 0)))\n| union (print Metric = 'Messages moved to failed queues', Value = tolong(coalesce(parked, 0)))",
+        "query": "let received = toscalar(requests | where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' | summarize sum(itemCount));\nlet rejected = toscalar(requests | where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' and success == false | summarize sum(itemCount));\nlet archived = toscalar(requests | where cloud_RoleName startswith 'func-herald-archive' and operation_Name == 'ArchiveCanonicalEvent' and success == true | summarize sum(itemCount));\nlet parked = toscalar(traces | where message has 'Moving message to queue' | summarize count());\nprint Metric = 'Azure changes received', Value = tolong(coalesce(received, 0))\n| union (print Metric = 'Rejected by Herald', Value = tolong(coalesce(rejected, 0)))\n| union (print Metric = 'Archived and delivered', Value = tolong(coalesce(archived, 0)))\n| union (print Metric = 'Messages moved to failed queues', Value = tolong(coalesce(parked, 0)))",
         "size": 4,
         "title": "At a glance",
         "timeContext": {
@@ -53,9 +53,9 @@
         },
         "timeContextFromParameter": "TimeRange",
         "queryType": 0,
-        "resourceType": "microsoft.operationalinsights/workspaces",
+        "resourceType": "microsoft.insights/components",
         "crossComponentResources": [
-          "__WORKSPACE_ID__"
+          "__COMPONENT_ID__"
         ],
         "visualization": "tiles",
         "tileSettings": {
@@ -87,7 +87,7 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "let stages = datatable(Order:int, Stage:string, Role:string, Operation:string) [\n  1, 'Azure change received (Herald)', 'func-herald-feed', 'ResourceGroupEventGrid',\n  2, 'Event sanitized (Herald)', 'func-herald-sanitize', 'SanitizeCanonicalEvent',\n  3, 'Event archived and forwarded (Herald)', 'func-herald-archive', 'ArchiveCanonicalEvent',\n  4, 'Proposal candidate created (Augur Brain)', 'func-augur-brain', 'brain-herald-v2',\n  5, 'Review draft written (Augur Registrar)', 'func-augur-registrar', 'registrar-monitoring-candidate'\n];\nlet seen = AppRequests\n| summarize Runs = sum(ItemCount), Failed = sumif(ItemCount, Success == false), P95 = percentile(DurationMs, 95), LastRun = max(TimeGenerated) by AppRoleName, OperationName;\nstages\n| join kind=leftouter seen on $left.Operation == $right.OperationName\n| where isempty(AppRoleName) or AppRoleName startswith Role\n| project Order, Stage, Runs = coalesce(Runs, 0), Failed = coalesce(Failed, 0), ['Slowest typical (ms)'] = round(P95), ['Last run'] = LastRun\n| order by Order asc",
+        "query": "let stages = datatable(Order:int, Stage:string, Role:string, Operation:string) [\n  1, 'Azure change received (intake)', 'func-herald-feed', 'ResourceGroupEventGrid',\n  2, 'Event sanitized', 'func-herald-sanitize', 'SanitizeCanonicalEvent',\n  3, 'Event archived and delivered', 'func-herald-archive', 'ArchiveCanonicalEvent'\n];\nlet seen = requests\n| summarize Runs = sum(itemCount), Failed = sumif(itemCount, success == false), P95 = percentile(duration, 95), LastRun = max(timestamp) by cloud_RoleName, operation_Name;\nstages\n| join kind=leftouter seen on $left.Operation == $right.operation_Name\n| where isempty(cloud_RoleName) or cloud_RoleName startswith Role\n| project Order, Stage, Runs = coalesce(Runs, 0), Failed = coalesce(Failed, 0), ['Slowest typical (ms)'] = round(P95), ['Last run'] = LastRun\n| order by Order asc",
         "size": 4,
         "title": "Event pipeline: every stage an event passes through",
         "timeContext": {
@@ -95,9 +95,9 @@
         },
         "timeContextFromParameter": "TimeRange",
         "queryType": 0,
-        "resourceType": "microsoft.operationalinsights/workspaces",
+        "resourceType": "microsoft.insights/components",
         "crossComponentResources": [
-          "__WORKSPACE_ID__"
+          "__COMPONENT_ID__"
         ],
         "visualization": "table",
         "gridSettings": {
@@ -140,7 +140,7 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "AppRequests\n| where OperationName in ('ResourceGroupEventGrid', 'SanitizeCanonicalEvent', 'ArchiveCanonicalEvent', 'brain-herald-v2', 'registrar-monitoring-candidate')\n| summarize Runs = sum(ItemCount) by bin(TimeGenerated, {TimeRange:grain}), Stage = OperationName\n| order by TimeGenerated asc",
+        "query": "requests\n| where operation_Name in ('ResourceGroupEventGrid', 'SanitizeCanonicalEvent', 'ArchiveCanonicalEvent')\n| summarize Runs = sum(itemCount) by bin(timestamp, {TimeRange:grain}), Stage = operation_Name\n| order by timestamp asc",
         "size": 0,
         "title": "Throughput over time",
         "timeContext": {
@@ -148,9 +148,9 @@
         },
         "timeContextFromParameter": "TimeRange",
         "queryType": 0,
-        "resourceType": "microsoft.operationalinsights/workspaces",
+        "resourceType": "microsoft.insights/components",
         "crossComponentResources": [
-          "__WORKSPACE_ID__"
+          "__COMPONENT_ID__"
         ],
         "visualization": "timechart"
       },
@@ -160,45 +160,45 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "AppTraces\n| where AppRoleName startswith 'func-augur-registrar' and Message startswith 'Review draft'\n| extend Draft = extract('(draft:[0-9a-f]+)', 1, Message), Version = toint(extract('version ([0-9]+)', 1, Message))\n| summarize Written = min(TimeGenerated) by Draft, Version\n| order by Written desc\n| take 50",
+        "query": "exceptions\n| where type endswith 'EventGridInputException'\n| summarize Count = sum(itemCount), Last = max(timestamp) by Reason = substring(outerMessage, 0, 160)\n| order by Count desc",
         "size": 4,
-        "title": "Review drafts Augur wrote",
+        "title": "Why events are rejected",
         "timeContext": {
           "durationMs": 0
         },
         "timeContextFromParameter": "TimeRange",
         "queryType": 0,
-        "resourceType": "microsoft.operationalinsights/workspaces",
+        "resourceType": "microsoft.insights/components",
         "crossComponentResources": [
-          "__WORKSPACE_ID__"
+          "__COMPONENT_ID__"
         ],
         "visualization": "table",
-        "noDataMessage": "No review draft was written in this time range.",
+        "noDataMessage": "Herald rejected nothing in this time range.",
         "noDataMessageStyle": 3,
         "gridSettings": {
-          "rowLimit": 50
+          "rowLimit": 20
         }
       },
-      "name": "drafts"
+      "name": "rejections"
     },
     {
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "AppTraces\n| where Message has 'Moving message to queue' or Message startswith 'Rejected'\n| project Time = TimeGenerated, Worker = AppRoleName, Event = substring(Message, 0, 220)\n| order by Time desc\n| take 50",
+        "query": "traces\n| where message has 'Moving message to queue' or message startswith 'Rejected'\n| project Time = timestamp, Worker = cloud_RoleName, Event = substring(message, 0, 220)\n| order by Time desc\n| take 50",
         "size": 4,
-        "title": "Rejected events and messages moved to failed queues",
+        "title": "Messages moved to failed queues",
         "timeContext": {
           "durationMs": 0
         },
         "timeContextFromParameter": "TimeRange",
         "queryType": 0,
-        "resourceType": "microsoft.operationalinsights/workspaces",
+        "resourceType": "microsoft.insights/components",
         "crossComponentResources": [
-          "__WORKSPACE_ID__"
+          "__COMPONENT_ID__"
         ],
         "visualization": "table",
-        "noDataMessage": "Nothing was rejected or moved to a failed queue in this time range.",
+        "noDataMessage": "Nothing was moved to a failed queue in this time range.",
         "noDataMessageStyle": 3,
         "gridSettings": {
           "rowLimit": 50
@@ -210,7 +210,7 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "AppRequests\n| where Success == false\n| summarize Failed = sum(ItemCount), Last = max(TimeGenerated) by Worker = AppRoleName, ['Function'] = OperationName, Result = ResultCode\n| order by Failed desc",
+        "query": "requests\n| where success == false\n| summarize Failed = sum(itemCount), Last = max(timestamp) by Worker = cloud_RoleName, ['Function'] = operation_Name, Result = resultCode\n| order by Failed desc",
         "size": 4,
         "title": "Failed function runs",
         "timeContext": {
@@ -218,9 +218,9 @@
         },
         "timeContextFromParameter": "TimeRange",
         "queryType": 0,
-        "resourceType": "microsoft.operationalinsights/workspaces",
+        "resourceType": "microsoft.insights/components",
         "crossComponentResources": [
-          "__WORKSPACE_ID__"
+          "__COMPONENT_ID__"
         ],
         "visualization": "table",
         "noDataMessage": "No function run failed in this time range.",
@@ -235,17 +235,17 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "AppExceptions\n| summarize Count = sum(ItemCount), Last = max(TimeGenerated) by Worker = AppRoleName, ['Exception'] = ExceptionType, Reason = substring(OuterMessage, 0, 200)\n| order by Count desc\n| take 20",
+        "query": "exceptions\n| summarize Count = sum(itemCount), Last = max(timestamp) by Worker = cloud_RoleName, ['Exception'] = type, Reason = substring(outerMessage, 0, 200)\n| order by Count desc\n| take 20",
         "size": 4,
-        "title": "Why things failed (exceptions)",
+        "title": "Exceptions",
         "timeContext": {
           "durationMs": 0
         },
         "timeContextFromParameter": "TimeRange",
         "queryType": 0,
-        "resourceType": "microsoft.operationalinsights/workspaces",
+        "resourceType": "microsoft.insights/components",
         "crossComponentResources": [
-          "__WORKSPACE_ID__"
+          "__COMPONENT_ID__"
         ],
         "visualization": "table",
         "noDataMessage": "No exceptions in this time range.",
@@ -309,9 +309,9 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "resources\n| where type =~ 'microsoft.web/sites'\n| where tostring(tags.product) in ('herald', 'augur')\n| project Product = tostring(tags.product), Worker = tostring(tags.worker), ['App'] = name, State = tostring(properties.state), Location = location\n| order by Product asc, Worker asc",
+        "query": "resources\n| where type =~ 'microsoft.web/sites'\n| where resourceGroup =~ '__RESOURCE_GROUP__'\n| where tostring(tags.product) == 'herald'\n| project Worker = tostring(tags.worker), ['App'] = name, State = tostring(properties.state), Location = location\n| order by Worker asc",
         "size": 4,
-        "title": "Function apps: is every worker running?",
+        "title": "Function apps: is every Herald app running?",
         "queryType": 1,
         "resourceType": "microsoft.resourcegraph/resources",
         "visualization": "table",
@@ -346,13 +346,13 @@
     {
       "type": 1,
       "content": {
-        "json": "**Notes.** Counts come from Application Insights request telemetry, which is never sampled. Live queue depths and review drafts are in the operator console, because queue depth is not available as a live Azure Monitor metric (storage reports it once a day).\n\n**Rejected Azure events.** Herald only accepts changes to plain resources. Changes to nested items such as role assignments, locks or diagnostic settings are rejected (*EventGridInputException*), and Azure then retries each delivery up to 10 times within an hour. Those retries are the failed *Azure change received* runs; the events never reach Augur by design."
+        "json": "**Notes.** Counts come from Application Insights request telemetry, which is never sampled. Live queue depths, the newest archived events and the consumer registry are in the Herald operator console, because queue depth is not available as a live Azure Monitor metric (storage reports it once a day).\n\n**Rejected Azure events.** Herald only accepts changes to plain resources. Changes to nested items such as role assignments, locks or diagnostic settings are rejected (*EventGridInputException*), and Azure then retries each delivery up to 10 times within an hour. Those retries are the failed *Azure change received* runs; the events are not archived by design."
       },
       "name": "notes"
     }
   ],
   "fallbackResourceIds": [
-    "__WORKSPACE_ID__"
+    "__COMPONENT_ID__"
   ],
   "$schema": "https://github.com/Microsoft/Application-Insights-Workbooks/blob/master/schema/workbook.json"
 }

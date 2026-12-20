@@ -8,15 +8,16 @@ public static class ConsoleContainers
 {
     public const string Drafts = "augur-drafts";
     public const string State = "console-state";
-    public const string HeraldArchive = "herald-archive";
 }
 
+// The inbound queue is named by the feed contract but lives in Augur's own
+// storage; the console reads nothing that belongs to the feed's producer.
 public static class ConsoleQueues
 {
-    public const string HeraldEvents = "herald-events";
+    public const string Inbound = "herald-events";
     public const string MonitoringCandidates =
         "augur-monitoring-candidates";
-    public const string HeraldEventsFailed = "herald-events-poison";
+    public const string InboundFailed = "herald-events-poison";
     public const string MonitoringCandidatesFailed =
         "augur-monitoring-candidates-poison";
 }
