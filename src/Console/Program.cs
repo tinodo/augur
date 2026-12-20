@@ -98,6 +98,15 @@ static void AddAutopilot(
             new BlobRouteStore(
                 state.GetBlobContainerClient(RouteContainers.Routes),
                 TimeProvider.System));
+        services.AddSingleton<IDeliveryReader>(
+            new BlobDeliveryReader(
+                state.GetBlobContainerClient(
+                    NotificationContainers.Notifications)));
+        services.AddSingleton<INotifierRequests>(
+            new QueueNotifierRequests(
+                StorageClients.QueueService(
+                    configuration["Console:AugurQueueServiceUri"],
+                    credential)));
         services.AddSingleton<IProposalReader>(
             new BlobProposalReader(
                 StorageClients.Container(
@@ -133,4 +142,5 @@ static void AddAutopilot(
     }
 
     services.AddSingleton<AutopilotService>();
+    services.AddSingleton<DeliveryService>();
 }

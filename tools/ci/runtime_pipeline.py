@@ -32,6 +32,7 @@ AUGUR_WORKERS = (
     ("ScopeController", Path("src/ScopeController/ScopeController.csproj")),
     ("Librarian", Path("src/Librarian/Librarian.csproj")),
     ("Registrar", Path("src/Registrar/Registrar.csproj")),
+    ("Notifier", Path("src/Notifier/Notifier.csproj")),
     ("Console", Path("src/Console/Console.csproj")),
 )
 ROLE_PARAMETERS = {

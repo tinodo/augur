@@ -10,6 +10,7 @@
   const RETRY = 'retry-monitoring';
   const ASSESS = 'assess-now';
   const SAVE_ROUTES = 'save-routes';
+  const TEST_DESTINATION = 'test-destination';
   const PORTAL = 'https://portal.azure.com/';
 
   const $ = (id) => document.getElementById(id);
@@ -25,6 +26,7 @@
     dialog: null,
     fastUntil: 0,
     fastTimer: null,
+    notifier: null,
   };
 
   const dateTime = new Intl.DateTimeFormat(undefined, {
@@ -943,6 +945,119 @@
     node.className = kind ? `result ${kind}` : 'result';
   }
 
+  // Who the Notifier is, for the flow that lets only it start the flow. The
+  // Notifier reports it itself, so it is right by construction.
+  function notifierIdentity(data) {
+    if (data && data.notifierPrincipalId) return data.notifierPrincipalId;
+    const notifier = state.notifier;
+    if (notifier && notifier.principalId) {
+      return notifier.name ? `${notifier.name} (object id ${notifier.principalId})` : notifier.principalId;
+    }
+    return '';
+  }
+
+  function destinationLine(route, place, backup) {
+    const line = make('span', 'sub');
+    const label = place.kind === 'teams' ? 'A Teams channel or chat' : place.address;
+    line.append(document.createTextNode(backup ? `${label} (backup)` : label));
+    const test = make('button', 'secondary tiny', 'Test');
+    test.type = 'button';
+    test.title = 'Send a test message to this destination';
+    test.addEventListener('click', () => testDestination(route, place, test));
+    line.append(test);
+    return line;
+  }
+
+  async function testDestination(route, place, button) {
+    button.disabled = true;
+    try {
+      const response = await post('/api/destination-test', TEST_DESTINATION, {
+        route: route.key,
+        destination: place.id,
+      });
+      const body = await response.json();
+      showRoutesStatus(body.message, 'good');
+      setTimeout(loadDeliveries, 20000);
+      setTimeout(loadDeliveries, 70000);
+    } catch (error) {
+      showRoutesStatus(await errorMessage(error, 'The test could not be requested just now.'), 'bad');
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  const KIND_LABELS = {
+    digest: 'Waiting for approval',
+    escalation: 'Overdue, told the backup',
+    expiry: 'Expired without a decision',
+    outcome: 'Approved changes carried out',
+    unowned: 'No team owns it',
+    failure: 'A message could not be delivered',
+    test: 'Test message',
+  };
+
+  const STATUS_LABELS = {
+    accepted: ['Accepted', 'ok'],
+    failed: ['Failed', 'bad'],
+    unknown: ['Not known', 'waiting'],
+    refused: ['Not sent', 'bad'],
+    skipped: ['Held back', 'waiting'],
+    sending: ['Sending', 'waiting'],
+  };
+
+  function renderDeliveries(data) {
+    state.notifier = data.notifier || null;
+    const notes = [];
+    if (!data.ready) {
+      notes.push('Messages are not set up for this Augur.');
+    } else if (!data.notifier) {
+      notes.push('The Notifier has not reported yet, so nothing has been sent. It runs every five minutes once its code is published.');
+    } else {
+      notes.push(`The Notifier last ran ${ago(data.notifier.lastSweepAt)}.`);
+    }
+    notes.push('Accepted means the channel took the message. It is not proof that anyone read it.');
+    $('deliveries-status').textContent = notes.join(' ');
+    const body = $('deliveries-body');
+    clear(body);
+    const items = data.deliveries || [];
+    if (items.length === 0) emptyRow(body, 5, 'Nothing has been sent yet.');
+    for (const item of items) {
+      const row = make('tr');
+      const when = make('td');
+      when.append(make('strong', '', ago(item.at)));
+      when.append(make('span', 'sub', formatTime(item.at)));
+      row.append(when);
+      const team = make('td');
+      team.append(make('strong', '', item.routeName || item.route));
+      team.append(make('span', 'sub', item.route));
+      row.append(team);
+      const channel = item.channel === 'teams' ? 'Teams' : item.channel === 'email' ? 'Email' : 'Unknown';
+      row.append(make('td', '', `${channel} (${item.destination})`));
+      const what = make('td', '', KIND_LABELS[item.kind] || item.kind);
+      if (item.kind !== 'test' && item.count > 0) {
+        what.append(make('span', 'sub', `${item.count} ${item.count === 1 ? 'item' : 'items'}`));
+      }
+      row.append(what);
+      const [label, tone] = STATUS_LABELS[item.status] || [item.status, 'waiting'];
+      const result = make('td');
+      result.append(make('span', `chip ${tone}`, label));
+      result.append(make('span', 'sub', item.detail));
+      row.append(result);
+      body.append(row);
+    }
+    if (state.routes) renderRoutes(state.routes);
+  }
+
+  async function loadDeliveries() {
+    if (!state.autopilot || !state.autopilot.operator) return;
+    try {
+      const response = await api('/api/deliveries');
+      renderDeliveries(await response.json());
+    } catch (error) {
+      $('deliveries-status').textContent = await errorMessage(error, 'The messages could not be read just now.');
+    }
+  }
+
   function renderRoutes(data) {
     state.routes = data;
     $('routes').hidden = false;
@@ -953,7 +1068,7 @@
       : 'Email is not switched on for this Augur, so no mail is sent.');
     notes.push((rules.teamsHosts || []).length > 0
       ? 'Teams cards go to Workflows webhooks on the approved hosts. In each flow, set who can trigger it to a specific user and enter this identity: ' +
-        (data.notifierPrincipalId || 'not set up yet') + '.'
+        (notifierIdentity(data) || 'not known yet, the Notifier reports it once it has run') + '.'
       : 'Teams is not switched on for this Augur. An operator adds the host of a Workflows webhook first.');
     if (!data.signInReady) notes.push('Approving is switched off until the Azure sign-in is set up.');
     $('routes-status').textContent = notes.join(' ');
@@ -973,10 +1088,13 @@
       const places = [...(route.destinations || []), ...(route.backupDestinations || [])];
       if (places.length === 0) told.append(make('span', 'sub', 'Nobody is told yet. The proposals only show here.'));
       for (const place of route.destinations || []) {
-        told.append(make('span', 'sub', place.kind === 'teams' ? 'A Teams channel or chat' : place.address));
+        told.append(destinationLine(route, place, false));
+      }
+      for (const place of route.backupDestinations || []) {
+        told.append(destinationLine(route, place, true));
       }
       if ((route.backupDestinations || []).length > 0) {
-        told.append(make('span', 'sub', `${route.backupDestinations.length} more after ${Math.round(route.escalationMinutes / 60)} h`));
+        told.append(make('span', 'sub', `The backup is told after ${Math.round(route.escalationMinutes / 60)} h without an answer.`));
       }
       row.append(told);
       const go = make('td', 'go');
@@ -1018,6 +1136,7 @@
     try {
       const response = await api('/api/routes');
       renderRoutes(await response.json());
+      loadDeliveries();
     } catch (error) {
       $('routes').hidden = false;
       showRoutesStatus(await errorMessage(error, 'The teams could not be read just now.'), 'bad');
@@ -1056,9 +1175,9 @@
     $('route-destinations').value = route ? destinationsToText(route.destinations) : '';
     $('route-backups').value = route ? destinationsToText(route.backupDestinations) : '';
     $('route-digest').value = route ? route.digestMinutes : 1440;
-    $('route-escalate').value = route ? route.escalationMinutes : 2880;
+    $('route-escalate').value = route ? route.escalationMinutes : 480;
     $('route-remove').hidden = !route;
-    const principal = state.routes && state.routes.notifierPrincipalId;
+    const principal = notifierIdentity(state.routes);
     $('route-hint').textContent = principal
       ? `For a Teams address: in the flow, set who can trigger it to a specific user and enter ${principal}. Copy the address without the sig part.`
       : '';

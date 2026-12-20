@@ -150,7 +150,7 @@ public sealed class RouteRecordTests
             [],
             policy,
             1440,
-            2880);
+            720);
     }
 
     private static RouteDocument Document(
@@ -372,7 +372,7 @@ public sealed class ApprovalNominationTests
             [],
             policy,
             1440,
-            2880);
+            720);
         return new RouteDocument(
             1,
             DateTimeOffset.UnixEpoch,
@@ -653,6 +653,37 @@ public sealed class DelegatedSignInTests
             Client,
             "console.example.net",
             "https://management.azure.com");
+
+    [Fact]
+    public async Task ThePersonsSignInNameIsOnlyAHintAndOnlyWhenItIsAnAddress()
+    {
+        var store = new MemorySignInStore();
+        DelegatedSignIn signIn = Harness.SignIn(store, out _);
+        string address = "someone" + "@" + "example.net";
+
+        SignInStart named = await signIn.StartAsync(
+            new SignInRequest(
+                new Approver(ProposalFixture.OwnerId, address),
+                [new SignInItem("proposal-" + new string('1', 32), "hash")],
+                []),
+            default);
+        SignInStart plain = await signIn.StartAsync(
+            Harness.Request(ProposalFixture.OwnerId),
+            default);
+        SignInStart odd = await signIn.StartAsync(
+            new SignInRequest(
+                new Approver(ProposalFixture.OwnerId, "a b&c=d" + "@" + "example.net"),
+                [new SignInItem("proposal-" + new string('1', 32), "hash")],
+                []),
+            default);
+
+        Assert.Equal(
+            address,
+            System.Web.HttpUtility.ParseQueryString(
+                new Uri(named.AuthorizeUrl).Query)["login_hint"]);
+        Assert.DoesNotContain("login_hint", plain.AuthorizeUrl);
+        Assert.DoesNotContain("login_hint", odd.AuthorizeUrl);
+    }
 
     [Fact]
     public async Task TheAuthorizeAddressCarriesPkceStateAndTheFixedRedirect()
@@ -1091,7 +1122,7 @@ public sealed class ApprovalFlowTests
                 [],
                 ApprovalPolicies.WriteAccess,
                 1440,
-                2880)],
+                720)],
             [new Declaration(
                 RuntimeFixtures.ResourceGroupId,
                 "payments",
@@ -1119,7 +1150,7 @@ public sealed class ApprovalFlowTests
                     [],
                     ApprovalPolicies.WriteAccess,
                     1440,
-                    2880),
+                    720),
             ],
             Declarations =
             [

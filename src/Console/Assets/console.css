@@ -255,6 +255,7 @@ td.go { text-align: right; white-space: nowrap; }
 .decisions .text { display: grid; gap: 0.1rem; min-width: 0; }
 .decisions .when { color: var(--muted); font-size: 0.76rem; }
 .chip.waiting { background: var(--warn-bg); color: var(--warn); }
+button.tiny { padding: 0.05rem 0.5rem; font-size: 0.72rem; margin-left: 0.4rem; }
 .approval-items { list-style: none; margin: 0.8rem 0 0; padding: 0; display: grid; gap: 0.5rem; }
 .approval-items li { display: block; padding: 0.55rem 0.7rem; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
 .raw { margin-top: 0.8rem; }

@@ -127,6 +127,34 @@ the operator console. The boundaries that make that true:
   are checked against the domains and exact hosts the deployment names, and a
   Teams address that carries a signature is refused because a signature would
   make the address itself a credential.
+- **Messages to the people who decide.** The Notifier is an app of its own
+  with its own managed identity, and it shares none with another worker: the
+  identity the other workers use for their host storage and telemetry can write
+  their code and send to their queues, and the Notifier is the one worker that
+  holds a right outside Azure. Its code and its host's own state are kept in
+  containers of its own, each writable only by that identity, and its only role
+  on Application Insights is to publish telemetry. It holds no Azure Resource
+  Manager role and no right to write an approval, a scope or an alert rule. It
+  can read what was proposed, decided and done and the routes, and write one
+  container of its own record of what it sent. A message is generic: a count
+  and a link to the console, never a resource name or a decision, and it is
+  never sent with an approve action, because the decision needs the approver's
+  own sign-in. Email goes through Microsoft Graph from one mailbox: the identity
+  holds no mail permission in Microsoft Entra, only the Exchange role
+  `Application Mail.Send` limited to that mailbox, and the Notifier mails only
+  the domains the deployment names, one recipient to a message, while an
+  Exchange mail-flow rule rejects mail from the mailbox to every other domain.
+  The setup tool puts that rule in force before it grants the right to send,
+  refuses to adopt a mailbox that is not the shared one, and names its Exchange
+  objects per deployment. A Teams destination is a Workflows webhook: the
+  Notifier sends its own token only to an exact host the deployment names, on
+  the documented path, without a signature in the address, over a connection
+  that follows no redirect and refuses a name that resolves to a private
+  address, and only to an address that has passed a test in which the flow
+  rejected a request with no token; changing the address means testing again.
+  Each message is reserved in storage before it is sent, so two runs never send
+  the same one and an uncertain send is never repeated; a destination gets at
+  most 48 messages a day, of all kinds and tests together.
 - **The executor's reach.** Hands signs in as its own managed identity. Its
   only write right is a custom role that can read, write and delete metric
   alert rules in one dedicated resource group, and it also holds Reader on the
