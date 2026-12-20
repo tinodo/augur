@@ -231,18 +231,31 @@ class ConsoleInfrastructureTests(unittest.TestCase):
         )
         self.assertIsNotNone(block)
         assert block is not None
-        data_actions = re.search(
-            r"dataActions: \[(?P<items>.*?)\]",
-            block.group(0),
-            re.DOTALL,
-        )
-        assert data_actions is not None
+        permissions = {
+            key: re.findall(
+                r"'([^']+)'",
+                re.search(
+                    rf"\b{key}: \[(?P<items>.*?)\]",
+                    block.group(0),
+                    re.DOTALL,
+                ).group("items"),
+            )
+            for key in ("actions", "notActions", "dataActions", "notDataActions")
+        }
+        # Reading queue properties is a control-plane action; every message
+        # data action (peek, receive, add, delete) must stay out.
         self.assertEqual(
-            re.findall(r"'([^']+)'", data_actions.group("items")),
-            ["Microsoft.Storage/storageAccounts/queueServices/queues/read"],
+            permissions,
+            {
+                "actions": [
+                    "Microsoft.Storage/storageAccounts/queueServices/queues/read"
+                ],
+                "notActions": [],
+                "dataActions": [],
+                "notDataActions": [],
+            },
         )
-        self.assertIn("actions: []", block.group(0))
-        self.assertIn("notDataActions: []", block.group(0))
+        self.assertNotIn("messages", block.group(0).split("permissions:")[1])
         self.assertIn("type: 'CustomRole'", block.group(0))
         self.assertRegex(
             block.group(0),

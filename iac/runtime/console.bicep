@@ -218,8 +218,10 @@ resource consoleStorageAccount 'Microsoft.Storage/storageAccounts@2023-05-01' ex
 // bodies, and a message in a failed queue can predate sanitization. The
 // console only shows counts, so it gets a role that reads queue properties
 // (which include the approximate message count) and nothing else: no peeking,
-// receiving, adding or deleting. Both products' consoles share this one
-// definition, so deploying either console writes the same content.
+// receiving, adding or deleting. Reading queue properties is authorized by the
+// control-plane action below; the message data actions are deliberately
+// absent. Both products' consoles share this one definition, so deploying
+// either console writes the same content.
 var queueMetadataReaderRoleName = guid(resourceGroup().id, 'console-queue-metadata-reader')
 
 resource queueMetadataReaderRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = {
@@ -230,11 +232,11 @@ resource queueMetadataReaderRole 'Microsoft.Authorization/roleDefinitions@2022-0
     type: 'CustomRole'
     permissions: [
       {
-        actions: []
-        notActions: []
-        dataActions: [
+        actions: [
           'Microsoft.Storage/storageAccounts/queueServices/queues/read'
         ]
+        notActions: []
+        dataActions: []
         notDataActions: []
       }
     ]
