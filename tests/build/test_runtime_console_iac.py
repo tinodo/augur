@@ -437,10 +437,13 @@ class ConsoleInfrastructureTests(unittest.TestCase):
         self.assertIn("requireAuthentication: true", CONSOLE)
         self.assertIn("unauthenticatedClientAction: 'RedirectToLoginPage'", CONSOLE)
         self.assertIn("identities: split(allowedObjectIds, ',')", CONSOLE)
-        self.assertIn(
-            "groups: empty(allowedGroupObjectIds) ? [] : split(allowedGroupObjectIds, ',')",
+        self.assertIn("groups: split(allowedGroupObjectIds, ',')", CONSOLE)
+        self.assertIn("allowedPrincipals: allowedPrincipals", CONSOLE)
+        self.assertRegex(
             CONSOLE,
+            r"var allowedPrincipals = empty\(allowedGroupObjectIds\)\n\s+\? \{\n\s+identities:",
         )
+        self.assertNotIn("groups: []", CONSOLE)
         self.assertIn("requireHttps: true", CONSOLE)
         self.assertIn("httpsOnly: true", CONSOLE)
         self.assertRegex(
