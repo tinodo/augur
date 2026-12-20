@@ -662,15 +662,15 @@ internal static class ProposalFixture
             RulesGroup,
             [RuntimeFixtures.ResourceGroupId],
             allowance,
-           approvers ?? [OwnerId],
-           admitted is null
-               ? null
-               : new DestinationRules(
-                   [],
-                   [],
-                   new HashSet<string>(
-                       admitted,
-                       StringComparer.OrdinalIgnoreCase)));
+            approvers ?? [OwnerId],
+            admitted is null
+                ? null
+                : new DestinationRules(
+                    [],
+                    [],
+                    new HashSet<string>(
+                        admitted,
+                        StringComparer.OrdinalIgnoreCase)));
     }
 
     public static string OtherResourceId(string name)
