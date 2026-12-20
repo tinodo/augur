@@ -1008,11 +1008,20 @@ internal sealed class AutopilotWorld
         return Service(new MutableClock(now));
     }
 
-    public AutopilotService Service(TimeProvider clock)
+    public AutopilotService Service(
+        TimeProvider clock,
+        IRouteStore? routes = null,
+        IApprovalSignIn? signIn = null,
+        EntitlementChecker? entitlement = null,
+        DestinationRules? destinations = null)
     {
-        AutopilotOptions options = configured
-            ? ProposalFixture.Options(allowance, approvers)
-            : new AutopilotOptions(string.Empty, [], allowance);
+        AutopilotOptions options =
+            new(string.Empty, [], allowance);
+        if (configured)
+        {
+            options = ProposalFixture.Options(allowance, approvers);
+            options = options with { Destinations = destinations };
+        }
         return new AutopilotService(
             this,
             this,
@@ -1023,7 +1032,10 @@ internal sealed class AutopilotWorld
             options,
             new PortalLinks(null, null, null),
             clock,
-            NullLogger<AutopilotService>.Instance);
+            NullLogger<AutopilotService>.Instance,
+            routes,
+            signIn,
+            entitlement);
     }
 
     public Hands.ApprovedOperationRunner Runner(

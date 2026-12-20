@@ -25,7 +25,8 @@ public sealed record ProposalItem(
     string Evidence,
     DateTimeOffset CreatedAt,
     DateTimeOffset ExpiresAt,
-    string Model);
+    string Model,
+    string ResourceId);
 
 public sealed record RuleItem(
     string Resource,
@@ -84,6 +85,40 @@ public sealed record DecisionResult(
 
 public sealed record ApprovalItem(string Id, string? Hash);
 
+public sealed record RouteSaveResult(
+    string Status,
+    string Message,
+    RouteDocument? Document);
+
+// What the console tells a person about one proposal: which team declared
+// the resource and whether this person may approve it.
+public sealed record ProposalRouting(
+    string Id,
+    string? Team,
+    string? Route,
+    bool MayApprove,
+    string? Why);
+
+public sealed record ApprovalStart(
+    IReadOnlyList<DecisionResult> Results,
+    string? SignInUrl,
+    string? Binding);
+
+// What the approval record says about how access was proven.
+public sealed record ApprovalEvidence(
+    string Action,
+    string Policy,
+    string? RouteKey,
+    string Via);
+
+public sealed record ReturnRequest(
+    string? State,
+    string? Code,
+    string? Error,
+    string PrincipalId,
+    string? Name,
+    string? Binding);
+
 public sealed record AssessmentRequestResult(
     bool Accepted,
     int RetryAfterSeconds,
@@ -124,7 +159,10 @@ public sealed class AutopilotService(
     AutopilotOptions options,
     PortalLinks portal,
     TimeProvider timeProvider,
-    ILogger<AutopilotService> logger)
+    ILogger<AutopilotService> logger,
+    IRouteStore? routes = null,
+    IApprovalSignIn? signIn = null,
+    EntitlementChecker? entitlement = null)
 {
     public const int ProposalLimit = 100;
     public const int BulkLimit = 25;
@@ -172,11 +210,481 @@ public sealed class AutopilotService(
 
     private (DateTimeOffset At, AutopilotSnapshot Snapshot)? cache;
 
+    private readonly ApprovalNominations nominations = new(options);
+
     public bool Enabled => options.Configured;
+
+    // Whether approvals can run at all: they need the person's own Azure
+    // sign-in, and there is no weaker way to approve.
+    public bool SignInReady =>
+        signIn?.Configured == true && entitlement is not null;
 
     public bool CanApprove(string? objectId)
     {
         return options.Configured && options.IsApprover(objectId);
+    }
+
+    public async Task<RouteDocument> GetRoutesAsync(
+        CancellationToken cancellationToken)
+    {
+        return routes is null
+            ? RouteDocument.Empty
+            : await routes.GetAsync(cancellationToken);
+    }
+
+    public async Task<RouteSaveResult> SaveRoutesAsync(
+        RouteDocument? candidate,
+        int expectedVersion,
+        Approver by,
+        CancellationToken cancellationToken)
+    {
+        if (!options.Configured || routes is null)
+        {
+            return new RouteSaveResult(
+                "unavailable",
+                "Routes are not set up for this console.",
+                null);
+        }
+
+        if (!nominations.IsOperator(by.ObjectId))
+        {
+            return new RouteSaveResult(
+                "forbidden",
+                "Only an operator can change who is told and who " +
+                "approves.",
+                null);
+        }
+
+        RouteValidation check = RouteValidator.Validate(
+            candidate,
+            options.Destinations ?? new DestinationRules([], []));
+        if (!check.IsValid)
+        {
+            return new RouteSaveResult("invalid", check.Message, null);
+        }
+
+        RouteWriteResult written = await routes.PutAsync(
+            check.Document!,
+            expectedVersion,
+            by.ObjectId,
+            timeProvider.GetUtcNow(),
+            cancellationToken);
+        return written.Written
+            ? new RouteSaveResult(
+                "saved",
+                "Saved.",
+                written.Document)
+            : new RouteSaveResult(
+                "conflict",
+                "Someone else changed the routes while you were editing. " +
+                "Review the current routes and try again.",
+                written.Document);
+    }
+
+    public async Task<IReadOnlyList<ProposalRouting>> RoutingAsync(
+        IReadOnlyList<ProposalItem> items,
+        ApproverIdentity who,
+        CancellationToken cancellationToken)
+    {
+        RouteDocument document = await GetRoutesAsync(cancellationToken);
+        return items
+            .Select(item =>
+            {
+                Nomination nomination = nominations.Nominate(
+                    document,
+                    item.ResourceId,
+                    who);
+                return new ProposalRouting(
+                    item.Id,
+                    nomination.Team,
+                    nomination.RouteKey,
+                    nomination.Allowed && SignInReady,
+                    nomination.Allowed
+                        ? SignInReady
+                            ? null
+                            : "Approving needs the sign-in for Azure to " +
+                                "be set up."
+                        : nomination.Message);
+            })
+            .ToArray();
+    }
+
+    // Approving is two steps. This is the first: it checks what can be
+    // checked without the person's Azure token, remembers the request for
+    // ten minutes and says where to send the person to sign in. Nothing is
+    // approved yet.
+    public async Task<ApprovalStart> StartApprovalAsync(
+        IReadOnlyList<ApprovalItem> items,
+        ApproverIdentity who,
+        CancellationToken cancellationToken)
+    {
+        if (!options.Configured)
+        {
+            return Refused(Unavailable());
+        }
+
+        if (!SignInReady)
+        {
+            return Refused(
+                new DecisionResult(
+                    "unavailable",
+                    "Approving needs the sign-in for Azure to be set up. " +
+                    "Nothing was approved."));
+        }
+
+        if (items.Count is 0 or > BulkLimit)
+        {
+            return Refused(
+                new DecisionResult(
+                    "invalid",
+                    $"Approve between 1 and {BulkLimit} changes at a time."));
+        }
+
+        RouteDocument document = await GetRoutesAsync(cancellationToken);
+        var refused = new List<DecisionResult>();
+        var accepted = new List<SignInItem>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (ApprovalItem item in items)
+        {
+            if (!seen.Add(item.Id))
+            {
+                refused.Add(
+                    new DecisionResult(
+                        "invalid",
+                        "The same change was listed twice."));
+                continue;
+            }
+
+            (ValidProposal? proposal, DecisionResult? failure) =
+                await PrepareAsync(item, cancellationToken);
+            if (proposal is null)
+            {
+                refused.Add(failure!);
+                continue;
+            }
+
+            Nomination nomination = nominations.Nominate(
+                document,
+                proposal.View.AzureResourceId,
+                who);
+            if (!nomination.Allowed)
+            {
+                refused.Add(new DecisionResult("forbidden", nomination.Message));
+                continue;
+            }
+
+            accepted.Add(new SignInItem(item.Id, item.Hash!));
+        }
+
+        if (accepted.Count == 0)
+        {
+            return new ApprovalStart(refused, null, null);
+        }
+
+        SignInStart start = await signIn!.StartAsync(
+            new SignInRequest(who.ToApprover(), accepted, refused),
+            cancellationToken);
+        return new ApprovalStart([], start.AuthorizeUrl, start.Binding);
+    }
+
+    // The second step, when Microsoft Entra sends the person back. It
+    // answers with the id of a stored result that the console page then
+    // reads once.
+    public async Task<string> CompleteApprovalAsync(
+        ReturnRequest returned,
+        CancellationToken cancellationToken)
+    {
+        string resultId = Convert.ToHexString(
+            System.Security.Cryptography.RandomNumberGenerator.GetBytes(16))
+            .ToLowerInvariant();
+        IReadOnlyList<DecisionResult> results;
+        try
+        {
+            results = await CompleteAsync(returned, cancellationToken);
+        }
+        catch (SignInException exception)
+        {
+            results =
+            [
+                new DecisionResult(
+                    "unavailable",
+                    exception.Message + " Nothing was approved."),
+            ];
+        }
+        catch (RequestFailedException)
+        {
+            results =
+            [
+                new DecisionResult(
+                    "unavailable",
+                    "The decision store could not be reached. Nothing was " +
+                    "approved."),
+            ];
+        }
+
+        await signIn!.PutResultAsync(
+            new SignInResult(
+                resultId,
+                returned.PrincipalId,
+                results,
+                timeProvider.GetUtcNow()),
+            cancellationToken);
+        cache = null;
+        return resultId;
+    }
+
+    public async Task<SignInResult?> TakeResultAsync(
+        string resultId,
+        string principalId,
+        CancellationToken cancellationToken)
+    {
+        if (signIn is null)
+        {
+            return null;
+        }
+
+        SignInResult? result = await signIn.TakeResultAsync(
+            resultId,
+            cancellationToken);
+        return result is not null
+            && string.Equals(
+                result.ObjectId,
+                principalId,
+                StringComparison.OrdinalIgnoreCase)
+                ? result
+                : null;
+    }
+
+    private async Task<IReadOnlyList<DecisionResult>> CompleteAsync(
+        ReturnRequest returned,
+        CancellationToken cancellationToken)
+    {
+        if (!SignInReady || string.IsNullOrEmpty(returned.State))
+        {
+            return [Expired()];
+        }
+
+        SignInRecord? record = await signIn!.TakeAsync(
+            returned.State,
+            cancellationToken);
+        if (record is null)
+        {
+            return [Expired()];
+        }
+
+        if (!string.Equals(
+            record.ObjectId,
+            returned.PrincipalId,
+            StringComparison.OrdinalIgnoreCase))
+        {
+            return
+            [
+                new DecisionResult(
+                    "forbidden",
+                    "That sign-in was started by someone else. Nothing " +
+                    "was approved."),
+            ];
+        }
+
+        if (!signIn.BindingMatches(record, returned.Binding))
+        {
+            return
+            [
+                new DecisionResult(
+                    "forbidden",
+                    "That sign-in was not started in this browser. " +
+                    "Nothing was approved."),
+            ];
+        }
+
+        if (!string.IsNullOrEmpty(returned.Error) || string.IsNullOrEmpty(returned.Code))
+        {
+            return
+            [
+                .. record.Refused,
+                new DecisionResult(
+                    "unavailable",
+                    ReasonForError(returned.Error) + " Nothing was approved."),
+            ];
+        }
+
+        SignInGrant grant = await signIn.RedeemAsync(
+            record,
+            returned.Code,
+            cancellationToken);
+        var who = new ApproverIdentity(
+            grant.ObjectId,
+            record.Name,
+            grant.Groups,
+            grant.GroupsOverflow);
+        RouteDocument document = await GetRoutesAsync(cancellationToken);
+
+        // Every change is checked with the one token before any record is
+        // written, and the token is dropped before the first write.
+        var results = new List<DecisionResult>(record.Refused);
+        var entitled = new List<(ApprovalItem Item, ApprovalEvidence Evidence)>();
+        var verdicts = new Dictionary<string, AccessResult>(
+            StringComparer.OrdinalIgnoreCase);
+        foreach (SignInItem item in record.Items)
+        {
+            var approval = new ApprovalItem(item.Id, item.Hash);
+            (ValidProposal? proposal, DecisionResult? failure) =
+                await PrepareAsync(approval, cancellationToken);
+            if (proposal is null)
+            {
+                results.Add(failure!);
+                continue;
+            }
+
+            ProposalView view = proposal.View;
+            Nomination nomination = nominations.Nominate(
+                document,
+                view.AzureResourceId,
+                who);
+            if (!nomination.Allowed)
+            {
+                results.Add(new DecisionResult("forbidden", nomination.Message));
+                continue;
+            }
+
+            string action = EntitlementChecker.ActionFor(view.Kind);
+            string key = $"{view.AzureResourceId}|{action}";
+            if (!verdicts.TryGetValue(key, out AccessResult? verdict))
+            {
+                verdict = await entitlement!.CheckAsync(
+                    grant.AccessToken,
+                    grant.ObjectId,
+                    grant.Groups,
+                    view.AzureResourceId,
+                    view.Kind,
+                    cancellationToken);
+                verdicts[key] = verdict;
+            }
+
+            if (!verdict.IsAllowed)
+            {
+                results.Add(
+                    new DecisionResult(
+                        "forbidden",
+                        verdict.Verdict == AccessVerdict.Unknown
+                            ? $"Azure could not confirm your access: {verdict.Reason} Nothing was approved."
+                            : $"Azure does not let you approve this: {verdict.Reason}"));
+                continue;
+            }
+
+            entitled.Add(
+                (
+                    approval,
+                    new ApprovalEvidence(
+                        action,
+                        nomination.Policy,
+                        nomination.RouteKey,
+                        "delegated")));
+        }
+
+        Dictionary<string, long> committed = await LoadCommittedAsync(
+            cancellationToken);
+        foreach ((ApprovalItem item, ApprovalEvidence evidence) in entitled)
+        {
+            results.Add(
+                await ApproveOneAsync(
+                    item,
+                    who.ToApprover(),
+                    committed,
+                    evidence,
+                    cancellationToken));
+        }
+
+        return results;
+    }
+
+    private static string ReasonForError(string? error)
+    {
+        return error switch
+        {
+            "access_denied" =>
+                "The sign-in for Azure was cancelled or refused.",
+            "consent_required" or "interaction_required" =>
+                "Azure needs an administrator to allow Augur to check your " +
+                "access first. Ask an administrator to run the console " +
+                "setup again.",
+            null or "" => "Microsoft Entra did not return a sign-in.",
+            _ => "Microsoft Entra could not complete the sign-in.",
+        };
+    }
+
+    private static ApprovalStart Refused(DecisionResult result)
+    {
+        return new ApprovalStart([result], null, null);
+    }
+
+    private static DecisionResult Expired()
+    {
+        return new DecisionResult(
+            "expired",
+            "The sign-in expired or was already used. Approve again. " +
+            "Nothing was approved.");
+    }
+
+    // The checks that need no token: the proposal exists, is valid, is the
+    // exact one that was shown and is still open.
+    private async Task<(ValidProposal?, DecisionResult?)> PrepareAsync(
+        ApprovalItem item,
+        CancellationToken cancellationToken)
+    {
+        if (!ProposalId.IsMatch(item.Id))
+        {
+            return (null, new DecisionResult(
+                "invalid",
+                "That is not a proposal."));
+        }
+
+        byte[]? raw = await proposals.GetRawAsync(
+            item.Id,
+            cancellationToken);
+        if (raw is null)
+        {
+            return (null, new DecisionResult(
+                "not_found",
+                "That proposal no longer exists."));
+        }
+
+        DateTimeOffset now = timeProvider.GetUtcNow();
+        ProposalCheck check = validator.Check(raw, now);
+        if (check.Proposal is not { } proposal)
+        {
+            logger.LogWarning(
+                "Proposal {ProposalId} failed validation: {Reason}.",
+                item.Id,
+                check.Reason);
+            return (null, new DecisionResult(
+                "invalid",
+                "That proposal is not valid and cannot be approved."));
+        }
+
+        ProposalView view = proposal.View;
+        if (string.IsNullOrEmpty(item.Hash))
+        {
+            return (null, new DecisionResult(
+                "invalid",
+                "An approval must name the exact proposal that was shown."));
+        }
+
+        if (!string.Equals(
+            item.Hash,
+            view.Hash,
+            StringComparison.Ordinal))
+        {
+            return (null, new DecisionResult(
+                "changed",
+                "The proposal changed after it was shown. Review it again."));
+        }
+
+        return now >= view.ExpiresAt
+            ? (null, new DecisionResult(
+                "expired",
+                "This proposal has expired. Augur will propose it again."))
+            : (proposal, null);
     }
 
     public async Task<AutopilotSnapshot> GetSnapshotAsync(
@@ -257,7 +765,10 @@ public sealed class AutopilotService(
             scope.RootElement.Clone());
     }
 
-    public async Task<IReadOnlyList<DecisionResult>> ApproveAsync(
+    // Records approvals once access has been proven elsewhere. The console's
+    // HTTP routes never call it directly: approving goes through
+    // StartApprovalAsync and CompleteApprovalAsync.
+    internal async Task<IReadOnlyList<DecisionResult>> ApproveAsync(
         IReadOnlyList<ApprovalItem> items,
         Approver approver,
         CancellationToken cancellationToken)
@@ -294,6 +805,7 @@ public sealed class AutopilotService(
                         item,
                         approver,
                         committed,
+                        null,
                         cancellationToken)
                     : new DecisionResult(
                         "invalid",
@@ -408,63 +920,18 @@ public sealed class AutopilotService(
         ApprovalItem item,
         Approver approver,
         Dictionary<string, long> committed,
+        ApprovalEvidence? evidence,
         CancellationToken cancellationToken)
     {
-        if (!ProposalId.IsMatch(item.Id))
+        (ValidProposal? proposal, DecisionResult? failure) =
+            await PrepareAsync(item, cancellationToken);
+        if (proposal is null)
         {
-            return new DecisionResult(
-                "invalid",
-                "That is not a proposal.");
-        }
-
-        byte[]? raw = await proposals.GetRawAsync(
-            item.Id,
-            cancellationToken);
-        if (raw is null)
-        {
-            return new DecisionResult(
-                "not_found",
-                "That proposal no longer exists.");
+            return failure!;
         }
 
         DateTimeOffset now = timeProvider.GetUtcNow();
-        ProposalCheck check = validator.Check(raw, now);
-        if (check.Proposal is not { } proposal)
-        {
-            logger.LogWarning(
-                "Proposal {ProposalId} failed validation: {Reason}.",
-                item.Id,
-                check.Reason);
-            return new DecisionResult(
-                "invalid",
-                "That proposal is not valid and cannot be approved.");
-        }
-
         ProposalView view = proposal.View;
-        if (string.IsNullOrEmpty(item.Hash))
-        {
-            return new DecisionResult(
-                "invalid",
-                "An approval must name the exact proposal that was shown.");
-        }
-
-        if (!string.Equals(
-            item.Hash,
-            view.Hash,
-            StringComparison.Ordinal))
-        {
-            return new DecisionResult(
-                "changed",
-                "The proposal changed after it was shown. Review it again.");
-        }
-
-        if (now >= view.ExpiresAt)
-        {
-            return new DecisionResult(
-                "expired",
-                "This proposal has expired. Augur will propose it again.");
-        }
-
         string? recordedHash = await decisions.GetApprovalOperationHashAsync(
             view.ApprovalId,
             cancellationToken);
@@ -512,6 +979,7 @@ public sealed class AutopilotService(
                 await WriteDecisionAsync(
                     proposal,
                     approver,
+                    evidence,
                     now,
                     cancellationToken);
             }
@@ -553,6 +1021,7 @@ public sealed class AutopilotService(
     private async Task WriteDecisionAsync(
         ValidProposal proposal,
         Approver approver,
+        ApprovalEvidence? evidence,
         DateTimeOffset now,
         CancellationToken cancellationToken)
     {
@@ -590,6 +1059,15 @@ public sealed class AutopilotService(
                 approvedBy = approver.ObjectId,
                 approvedByName = approver.Name,
                 approvedAt,
+                entitlement = evidence is null
+                    ? null
+                    : new
+                    {
+                        action = evidence.Action,
+                        policy = evidence.Policy,
+                        routeKey = evidence.RouteKey,
+                        via = evidence.Via,
+                    },
             });
         await decisions.PutRequestAsync(
             view.OperationId,
@@ -880,7 +1358,8 @@ public sealed class AutopilotService(
             view.Evidence,
             view.CreatedAt,
             view.ExpiresAt,
-            view.Model);
+            view.Model,
+            view.AzureResourceId);
     }
 
     private AutopilotSnapshot Empty(

@@ -9,7 +9,9 @@ public sealed record AutopilotOptions(
     string RulesResourceGroupId,
     IReadOnlyList<string> EnrolledResourceGroupIds,
     long RuleAllowanceMicrosUsd,
-    IReadOnlyCollection<string>? Approvers = null)
+    IReadOnlyCollection<string>? Approvers = null,
+    DestinationRules? Destinations = null,
+    string? NotifierPrincipalId = null)
 {
     public const long DefaultAllowanceMicrosUsd = 5_000_000;
 
@@ -30,7 +32,10 @@ public sealed record AutopilotOptions(
         string? rulesResourceGroupId,
         string? enrolledResourceGroupIds,
         string? allowanceMicrosUsd,
-        string? approverObjectIds = null)
+        string? approverObjectIds = null,
+        string? mailDomains = null,
+        string? teamsHosts = null,
+        string? notifierPrincipalId = null)
     {
         string[] enrolled = (enrolledResourceGroupIds ?? string.Empty)
             .Split(
@@ -58,7 +63,11 @@ public sealed record AutopilotOptions(
             (approverObjectIds ?? string.Empty).Split(
                 ',',
                 StringSplitOptions.RemoveEmptyEntries
-                    | StringSplitOptions.TrimEntries));
+                    | StringSplitOptions.TrimEntries),
+            DestinationRules.FromSettings(mailDomains, teamsHosts),
+            Guid.TryParse(notifierPrincipalId, out Guid notifier)
+                ? notifier.ToString("D", CultureInfo.InvariantCulture)
+                : null);
     }
 
     private static HashSet<string> Normalize(

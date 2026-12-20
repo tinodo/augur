@@ -17,6 +17,9 @@
     <PackageReference Include="Microsoft.Extensions.Hosting" />
   </ItemGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Augur.Build.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <EmbeddedResource Include="Assets\index.html" LogicalName="console/index.html" />
     <EmbeddedResource Include="Assets\console.css" LogicalName="console/console.css" />
     <EmbeddedResource Include="Assets\console.js" LogicalName="console/console.js" />

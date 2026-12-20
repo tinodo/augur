@@ -52,6 +52,12 @@ ROLE_OUTPUTS = (
 CREDENTIAL_NAME = "console-managed-identity"
 TOKEN_EXCHANGE_AUDIENCE = "api://AzureADTokenExchange"
 DEFAULT_ACCESS_ROLE = "-".join(("0" * 8, "0" * 4, "0" * 4, "0" * 4, "0" * 12))
+# The application Azure Resource Manager's delegated permission belongs to
+# (Azure Service Management), and the one permission an approval asks for.
+ARM_APPLICATION = "-".join(("797f4846", "ba00", "4fd7", "ba43", "dac1f8f63013"))
+ARM_PERMISSION = "user_impersonation"
+RETURN_PATH = "/arm/return"
+LOGIN_PATH = "/.auth/login/aad/callback"
 ROLE_PARAMETERS = {
     "storageBlobDataOwnerRoleId": "Storage Blob Data Owner",
     "storageBlobDataReaderRoleId": "Storage Blob Data Reader",
@@ -67,6 +73,7 @@ SUFFIX = re.compile(r"[a-z0-9]{8}")
 # anything outside these alphabets (& | < > ^ % " ! ( ) and the like) is refused.
 RESOURCE_GROUP = re.compile(r"[A-Za-z0-9._-]{1,90}")
 APP_NAME = re.compile(r"[A-Za-z0-9._-]{1,120}")
+GUID_ARGUMENT = GUID
 PERSON = re.compile(rf"{GUID.pattern}|[A-Za-z0-9._+#-]{{1,128}}@[A-Za-z0-9.-]{{1,253}}")
 ROLE_ASSIGNMENT_ID = re.compile(
     rf"/subscriptions/{GUID.pattern}/resourceGroups/[A-Za-z0-9._-]{{1,90}}"
@@ -171,6 +178,18 @@ def signed_in_user() -> str:
         az("ad", "signed-in-user", "show", "--query", "id", "--output", "tsv"),
         "The signed-in user",
     )
+
+
+def resolve_groups(groups: Sequence[str]) -> list[str]:
+    # A group is named by its object id and must exist in this tenant.
+    resolved: list[str] = []
+    for group in groups:
+        identifier = az("ad", "group", "show", "--group", checked_guid(group, "The group"), "--query", "id", "--output", "tsv")
+        if not GUID.fullmatch(identifier):
+            raise EnableError(f"'{group}' is not a group in this tenant.")
+        if identifier.lower() not in resolved:
+            resolved.append(identifier.lower())
+    return resolved
 
 
 def resolve_people(people: Sequence[str]) -> list[str]:
@@ -297,7 +316,12 @@ def reconcile_role_assignments(resource_group: str, principal_id: str, declared:
         print(f"Removed a role the console no longer needs: {assignment.get('roleDefinitionName', 'unknown role')}.")
 
 
-def verify_registration(app: dict[str, Any], redirect_uri: str, trusted_owners: set[str]) -> None:
+def verify_registration(
+    app: dict[str, Any],
+    redirect_uris: Sequence[str],
+    trusted_owners: set[str],
+    arm_sign_in: bool,
+) -> None:
     # An existing registration is only adopted when it is what this script
     # would have created; anything else could hand sign-in to someone else.
     problems = []
@@ -305,10 +329,13 @@ def verify_registration(app: dict[str, Any], redirect_uri: str, trusted_owners: 
         problems.append("it has credentials")
     if app.get("identifierUris"):
         problems.append("it exposes an API address")
-    if any(uri != redirect_uri for uri in (app.get("web") or {}).get("redirectUris") or []):
+    if any(uri not in redirect_uris for uri in (app.get("web") or {}).get("redirectUris") or []):
         problems.append("it has other redirect addresses")
     if (app.get("spa") or {}).get("redirectUris") or (app.get("publicClient") or {}).get("redirectUris"):
         problems.append("it has redirect addresses for other kinds of client")
+    asked = app.get("requiredResourceAccess") or []
+    if any(str(item.get("resourceAppId", "")).lower() != ARM_APPLICATION for item in asked) or (asked and not arm_sign_in):
+        problems.append("it asks for permissions this script did not ask for")
     owners = az_json("ad", "app", "owner", "list", "--id", checked_guid(app["id"], "The app registration")) or []
     if any(str(owner.get("id", "")).lower() not in trusted_owners for owner in owners):
         problems.append("it has other owners")
@@ -320,7 +347,26 @@ def verify_registration(app: dict[str, Any], redirect_uri: str, trusted_owners: 
         )
 
 
-def ensure_application(name: str, redirect_uri: str, trusted_owners: set[str]) -> dict[str, str]:
+def arm_permission() -> tuple[str, str]:
+    # The enterprise application of Azure Service Management and the id of its
+    # delegated permission, read from this tenant instead of being assumed.
+    principals = az_json("ad", "sp", "list", "--filter", f"appId eq '{ARM_APPLICATION}'") or []
+    if not principals:
+        raise EnableError("Azure Service Management is not present in this tenant.")
+    principal = principals[0]
+    for scope in principal.get("oauth2PermissionScopes") or []:
+        if scope.get("value") == ARM_PERMISSION:
+            return checked_guid(principal["id"], "Azure Service Management"), checked_guid(scope["id"], "The permission")
+    raise EnableError("Azure Service Management does not offer the permission an approval needs.")
+
+
+def ensure_application(
+    name: str,
+    redirect_uris: Sequence[str],
+    trusted_owners: set[str],
+    arm_sign_in: bool,
+    permission_id: str | None,
+) -> dict[str, str]:
     matches = [
         app
         for app in az_json("ad", "app", "list", "--display-name", name) or []
@@ -338,33 +384,78 @@ def ensure_application(name: str, redirect_uri: str, trusted_owners: set[str]) -
             "--sign-in-audience",
             "AzureADMyOrg",
             "--web-redirect-uris",
-            redirect_uri,
+            *redirect_uris,
             "--enable-id-token-issuance",
             "true",
         )
         print(f"Created the app registration '{name}'.")
     else:
         app = matches[0]
-        verify_registration(app, redirect_uri, trusted_owners)
-        web = app.get("web") or {}
-        if redirect_uri not in (web.get("redirectUris") or []) or not (
-            (web.get("implicitGrantSettings") or {}).get("enableIdTokenIssuance")
-        ):
-            graph(
-                "PATCH",
-                f"/applications/{checked_guid(app['id'], 'The app registration')}",
-                {
-                    "web": {
-                        "redirectUris": [redirect_uri],
-                        "implicitGrantSettings": {"enableIdTokenIssuance": True},
-                    }
-                },
-            )
-            print(f"Updated the sign-in settings of '{name}'.")
+        verify_registration(app, redirect_uris, trusted_owners, arm_sign_in)
+    desired: dict[str, Any] = {
+        "web": {
+            "redirectUris": list(redirect_uris),
+            "implicitGrantSettings": {"enableIdTokenIssuance": True},
+        },
+        # Only the groups that are assigned to the console's enterprise
+        # application appear in the token, which keeps the claim small.
+        "groupMembershipClaims": "ApplicationGroup" if arm_sign_in else None,
+        "requiredResourceAccess": (
+            [{"resourceAppId": ARM_APPLICATION, "resourceAccess": [{"id": permission_id, "type": "Scope"}]}]
+            if arm_sign_in
+            else []
+        ),
+    }
+    web = app.get("web") or {}
+    current = {
+        "uris": sorted(web.get("redirectUris") or []),
+        "token": bool((web.get("implicitGrantSettings") or {}).get("enableIdTokenIssuance")),
+        "groups": app.get("groupMembershipClaims"),
+        "access": app.get("requiredResourceAccess") or [],
+    }
+    wanted = {
+        "uris": sorted(redirect_uris),
+        "token": True,
+        "groups": desired["groupMembershipClaims"],
+        "access": desired["requiredResourceAccess"],
+    }
+    if current != wanted:
+        graph("PATCH", f"/applications/{checked_guid(app['id'], 'The app registration')}", desired)
+        print(f"Updated the sign-in settings of '{name}'.")
     return {
         "clientId": checked_guid(app["appId"], "The app registration"),
         "objectId": checked_guid(app["id"], "The app registration"),
     }
+
+
+def ensure_arm_consent(client_principal: str, arm_principal: str) -> None:
+    # An administrator allows the console to ask Azure Resource Manager for
+    # each signed-in person's own access. It gives the console no right of
+    # its own: Azure still checks every person.
+    page = graph("GET", f"/oauth2PermissionGrants?$filter=clientId eq '{client_principal}'") or {}
+    mine = [
+        grant
+        for grant in page.get("value", [])
+        if str(grant.get("resourceId", "")).lower() == arm_principal and grant.get("consentType") == "AllPrincipals"
+    ]
+    if mine:
+        scopes = set(str(mine[0].get("scope") or "").split())
+        if ARM_PERMISSION in scopes:
+            return
+        identifier = checked_guid(mine[0].get("id"), "The consent")
+        graph("PATCH", f"/oauth2PermissionGrants/{identifier}", {"scope": " ".join(sorted(scopes | {ARM_PERMISSION}))})
+    else:
+        graph(
+            "POST",
+            "/oauth2PermissionGrants",
+            {
+                "clientId": client_principal,
+                "consentType": "AllPrincipals",
+                "resourceId": arm_principal,
+                "scope": ARM_PERMISSION,
+            },
+        )
+    print("An administrator consent now lets the console ask Azure Resource Manager for each person's own access.")
 
 
 def ensure_service_principal(client_id: str) -> str:
@@ -420,7 +511,7 @@ def ensure_federated_credential(
     print("Linked the console's managed identity as its only credential.")
 
 
-def ensure_assignments(principal: str, people: Sequence[str]) -> None:
+def ensure_assignments(principal: str, people: Sequence[str], groups: Sequence[str] = ()) -> None:
     page = graph("GET", f"/servicePrincipals/{principal}/appRoleAssignedTo?$top=999") or {}
     if page.get("@odata.nextLink"):
         raise EnableError(
@@ -428,10 +519,11 @@ def ensure_assignments(principal: str, people: Sequence[str]) -> None:
             "Review it in Microsoft Entra ID."
         )
     existing = page.get("value", [])
+    wanted = [*people, *groups]
     # Only the default-access assignments are this script's to manage.
     managed = [item for item in existing if str(item.get("appRoleId", "")).lower() == DEFAULT_ACCESS_ROLE]
     assigned = {str(item.get("principalId", "")).lower() for item in managed}
-    for person in people:
+    for person in wanted:
         if person not in assigned:
             graph(
                 "POST",
@@ -442,14 +534,16 @@ def ensure_assignments(principal: str, people: Sequence[str]) -> None:
                     "appRoleId": DEFAULT_ACCESS_ROLE,
                 },
             )
-            print("Allowed one more person to sign in.")
+            print("Allowed one more person or group to sign in.")
     # The list is complete: a user who is no longer on it loses access. Only
     # user assignments are removed; anything else is reported, never touched.
+    # A group that is dropped from the list stops working anyway, because the
+    # console's own allow list and its sign-in rule no longer name it.
     for item in existing:
         if item not in managed:
             print("Left an assignment for a different app role in place; review it in Microsoft Entra ID.")
             continue
-        if str(item.get("principalId", "")).lower() in people:
+        if str(item.get("principalId", "")).lower() in wanted:
             continue
         if item.get("principalType") != "User":
             print("Left an assignment to something other than a user in place; review it in Microsoft Entra ID.")
@@ -475,6 +569,9 @@ def enable(arguments: argparse.Namespace) -> str:
     # changes, and every approver must also be allowed to sign in.
     approvers = resolve_people([signed_in, *arguments.approver]) if arguments.approver else [signed_in]
     people = [*people, *(person for person in approvers if person not in people)]
+    # Groups whose members may sign in, and so may be named as approvers of a
+    # team in the console. The groups must exist, and only direct members count.
+    groups = resolve_groups(getattr(arguments, "allow_group", None) or [])
     roles = {
         **resolve_role_parameters(),
         "product": product,
@@ -482,6 +579,9 @@ def enable(arguments: argparse.Namespace) -> str:
         "autopilotEnabled": "true" if arguments.enable_autopilot else "false",
         "approverObjectIds": ",".join(approvers),
         "ruleAllowanceMicrosUsd": str(arguments.rule_allowance_usd * 1_000_000),
+        "allowedMailDomains": ",".join(getattr(arguments, "mail_domain", None) or []),
+        "teamsHosts": ",".join(getattr(arguments, "teams_host", None) or []),
+        "notifierPrincipalId": getattr(arguments, "notifier_principal_id", None) or "",
     }
 
     suffix = runtime_suffix(arguments.resource_group)
@@ -494,17 +594,36 @@ def enable(arguments: argparse.Namespace) -> str:
             raise EnableError("The console app was not created.")
 
     host = console["consoleHostName"]
+    # Approving sends a person to Microsoft Entra for their own Azure sign-in,
+    # so the registration gets one more address and the one delegated
+    # permission, and an administrator consents to it once.
+    arm_sign_in = product == "augur" and arguments.enable_autopilot
+    arm_principal, permission_id = arm_permission() if arm_sign_in else ("", None)
+    redirect_uris = [f"https://{host}{LOGIN_PATH}"]
+    if arm_sign_in:
+        redirect_uris.append(f"https://{host}{RETURN_PATH}")
     # Only the person running the script may already own an adopted
     # registration: an owner can add credentials to it, and a listed viewer
     # must never be able to sign in as the console.
     application = ensure_application(
         app_name,
-        f"https://{host}/.auth/login/aad/callback",
+        redirect_uris,
         {signed_in},
+        arm_sign_in,
+        permission_id,
     )
     principal = ensure_service_principal(application["clientId"])
     ensure_federated_credential(application["objectId"], tenant_id, console["consoleIdentityPrincipalId"])
-    ensure_assignments(principal, people)
+    ensure_assignments(principal, people, groups)
+    if arm_sign_in:
+        try:
+            ensure_arm_consent(principal, arm_principal)
+        except EnableError as error:
+            print(
+                "Could not record the administrator consent: "
+                f"{error} A Global Administrator or Privileged Role Administrator must run this setup once, "
+                "or approvals will say that consent is missing."
+            )
 
     print("Turning on sign-in for the console...")
     outputs = deploy(
@@ -514,6 +633,7 @@ def enable(arguments: argparse.Namespace) -> str:
         {
             **roles,
             "allowedObjectIds": ",".join(people),
+            "allowedGroupObjectIds": ",".join(groups),
             "entraTenantId": tenant_id,
             "entraClientId": application["clientId"],
         },
@@ -546,6 +666,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=argument(PERSON, "The user"),
         help="User principal name or object ID allowed to sign in in addition to you; repeat for "
         "more people. The list is complete: anyone else who had access loses it.",
+    )
+    parser.add_argument(
+        "--allow-group",
+        action="append",
+        default=[],
+        metavar="GROUP",
+        type=argument(GUID_ARGUMENT, "The group object ID"),
+        help="Augur only: object ID of a group whose direct members may sign in, so that a team's own people can "
+        "approve what a route in the console names them for. Repeat for more groups. The list is complete.",
+    )
+    parser.add_argument(
+        "--mail-domain",
+        action="append",
+        default=[],
+        metavar="DOMAIN",
+        type=argument(HOST, "The mail domain"),
+        help="Augur only: a mail domain an operator may route messages to. Without one, email destinations are off.",
+    )
+    parser.add_argument(
+        "--teams-host",
+        action="append",
+        default=[],
+        metavar="HOST",
+        type=argument(HOST, "The host"),
+        help="Augur only: the exact host of a Workflows webhook an operator may register as a Teams destination. "
+        "Without one, Teams destinations are off.",
+    )
+    parser.add_argument(
+        "--notifier-principal-id",
+        default=None,
+        metavar="OBJECT_ID",
+        type=argument(GUID_ARGUMENT, "The object ID"),
+        help="Augur only: the object ID of the Notifier's service principal, which the console shows so that a "
+        "Workflows flow can be set to let only it start the flow.",
     )
     parser.add_argument(
         "--app-name",
@@ -590,6 +744,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--enable-simulation only applies to the Augur console; Herald's console is read-only.")
     if arguments.enable_autopilot and arguments.product != "augur":
         parser.error("--enable-autopilot only applies to the Augur console; Herald's console is read-only.")
+    if arguments.product != "augur" and (
+        arguments.allow_group or arguments.mail_domain or arguments.teams_host or arguments.notifier_principal_id
+    ):
+        parser.error("Groups, mail domains and Teams hosts only apply to the Augur console.")
     try:
         host = enable(arguments)
     except EnableError as error:

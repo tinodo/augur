@@ -260,3 +260,18 @@ td.go { text-align: right; white-space: nowrap; }
 .raw { margin-top: 0.8rem; }
 .raw summary { cursor: pointer; font-weight: 600; font-size: 0.88rem; margin-bottom: 0.4rem; }
 .dialog-actions { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 1rem; }
+.form { display: grid; gap: 0.2rem; margin-top: 0.6rem; }
+.form label { display: grid; gap: 0.25rem; margin-top: 0.6rem; font-size: 0.88rem; font-weight: 600; }
+.form .note { font-weight: 400; }
+.form input, .form textarea, .form select {
+  font: inherit;
+  font-weight: 400;
+  padding: 0.4rem 0.55rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--ink);
+  width: 100%;
+}
+.form textarea { resize: vertical; font-family: "Cascadia Mono", Consolas, monospace; font-size: 0.8rem; }
+.decisions .when { color: var(--muted); font-size: 0.76rem; }

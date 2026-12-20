@@ -9,6 +9,7 @@
   const APPROVE = 'approve-monitoring';
   const RETRY = 'retry-monitoring';
   const ASSESS = 'assess-now';
+  const SAVE_ROUTES = 'save-routes';
   const PORTAL = 'https://portal.azure.com/';
 
   const $ = (id) => document.getElementById(id);
@@ -556,6 +557,7 @@
     const body = $('ap-pending-body');
     clear(body);
     const pending = data.proposals;
+    const routing = new Map((data.routing || []).map((entry) => [entry.id, entry]));
     const known = new Set(pending.map((item) => item.id));
     for (const id of [...state.selected]) {
       if (!known.has(id)) state.selected.delete(id);
@@ -570,9 +572,10 @@
     }
     for (const item of pending) {
       const row = make('tr');
+      const route = routing.get(item.id) || {};
 
       const pick = make('td', 'pick');
-      if (data.canApprove) {
+      if (route.mayApprove) {
         const box = document.createElement('input');
         box.type = 'checkbox';
         box.checked = state.selected.has(item.id);
@@ -589,6 +592,8 @@
       const what = make('td');
       what.append(linkOrText(item.resource, item.resourceLink, 'strong-link'));
       what.append(make('span', 'sub', `${typeLabel(item.resourceType)} in ${item.resourceGroup}`));
+      what.append(make('span', 'sub', route.team ? `Team: ${route.team}` : 'No team has declared this resource'));
+      if (!route.mayApprove && route.why) what.append(make('span', 'sub', route.why));
       row.append(what);
 
       const condition = make('td');
@@ -658,7 +663,7 @@
       text.append(make('span', 'sub', decision.message));
       text.append(make('span', 'when', ago(decision.at)));
       row.append(text);
-      if (decision.canRetry && data.canApprove) {
+      if (decision.canRetry && data.operator) {
         const retry = make('button', 'secondary', 'Try again');
         retry.type = 'button';
         retry.addEventListener('click', () => retryDecision(decision, retry));
@@ -679,10 +684,12 @@
 
     const budget = data.budget;
     $('ap-budget').textContent = `Rules cost about ${money(budget.committedMicrosUsd)} of ${money(budget.allowanceMicrosUsd)} a month`;
-    $('assess').hidden = !data.canApprove;
+    $('assess').hidden = !data.operator;
     $('ap-bulk').hidden = !data.canApprove;
+    $('ap-howto').hidden = !data.canApprove;
     const notes = [];
-    if (!data.canApprove) notes.push('You can look at the proposals, but only an approver can approve them.');
+    if (!data.canApprove) notes.push('You can look at the proposals, but only a person who is named as an approver can approve them.');
+    if (data.canApprove && !data.signInReady) notes.push('Approving is switched off until an operator sets up the Azure sign-in for this console.');
     if (!data.ok) notes.push('Some of Augur\u2019s state could not be read just now.');
     if (data.unreadable > 0) notes.push(`${data.unreadable} proposal${data.unreadable === 1 ? '' : 's'} could not be checked and ${data.unreadable === 1 ? 'is' : 'are'} hidden.`);
     if (data.expired > 0) notes.push(`${data.expired} expired proposal${data.expired === 1 ? ' is' : 's are'} hidden. Augur proposes them again on its next check.`);
@@ -691,6 +698,7 @@
     renderPending(data);
     renderRules(data);
     renderDecisions(data);
+    loadRoutes();
     const links = data.links || {};
     setLink('ap-link-alerts', links.alerts);
     setLink('ap-link-rules', links.rulesGroup);
@@ -712,7 +720,13 @@
     $('approval-result').textContent = '';
     $('approval-result').className = 'result';
     $('approval-confirm').disabled = false;
-    $('approval-confirm').hidden = !(state.autopilot && state.autopilot.canApprove);
+    const routing = new Map(((state.autopilot && state.autopilot.routing) || []).map((entry) => [entry.id, entry]));
+    const blocked = items.filter((item) => !(routing.get(item.id) || {}).mayApprove);
+    $('approval-confirm').hidden = blocked.length > 0;
+    if (blocked.length > 0) {
+      $('approval-result').textContent = (routing.get(blocked[0].id) || {}).why || 'You cannot approve this.';
+      $('approval-result').className = 'result bad';
+    }
     $('approval-confirm').textContent = single ? 'Approve' : `Approve ${items.length}`;
     $('approval-cancel').textContent = 'Close';
     const dialog = $('approval-dialog');
@@ -787,6 +801,11 @@
         items: items.map((item) => ({ id: item.id, hash: item.hash })),
       });
       const body = await response.json();
+      if (body.signIn) {
+        result.textContent = 'Taking you to Microsoft Entra so Azure can check your own access...';
+        window.location.assign(body.signIn);
+        return;
+      }
       const results = body.results || [];
       const accepted = results.filter((item) => item.status === 'approved' || item.status === 'already_approved').length;
       if (accepted === results.length) {
@@ -852,7 +871,353 @@
     }
   }
 
+  async function put(path, confirmation, body) {
+    return api(path, {
+      method: 'PUT',
+      headers: {
+        'X-Requested-With': REQUESTED_WITH,
+        'x-ops-confirmation': confirmation,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+  }
+
+  // A short stable id for a destination, so editing a team's list keeps the
+  // ids of the destinations that did not change.
+  function fnv(text) {
+    let hash = 0x811c9dc5;
+    for (let index = 0; index < text.length; index += 1) {
+      hash ^= text.charCodeAt(index);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash.toString(16).padStart(8, '0');
+  }
+
+  function destinationsToText(list) {
+    return (list || []).map((item) => `${item.kind} ${item.address}`).join('\n');
+  }
+
+  function destinationsFromText(text) {
+    const result = [];
+    for (const raw of text.split('\n')) {
+      const line = raw.trim();
+      if (!line) continue;
+      let kind;
+      let address;
+      const split = line.match(/^(email|teams)\s+(\S+)$/i);
+      if (split) {
+        kind = split[1].toLowerCase();
+        address = split[2];
+      } else if (/^https:\/\//i.test(line)) {
+        kind = 'teams';
+        address = line;
+      } else if (/^\S+@\S+$/.test(line)) {
+        kind = 'email';
+        address = line;
+      } else {
+        throw new Error(`I do not understand this line: ${line}`);
+      }
+      result.push({ id: `${kind}-${fnv(`${kind}|${address.toLowerCase()}`)}`, kind, address });
+    }
+    return result;
+  }
+
+  function linesOf(text) {
+    return text.split('\n').map((item) => item.trim()).filter(Boolean);
+  }
+
+  function routeSummary(route) {
+    const people = route.approverObjectIds.length;
+    const groups = route.approverGroupIds.length;
+    const parts = [];
+    if (people > 0) parts.push(`${people} ${people === 1 ? 'person' : 'people'}`);
+    if (groups > 0) parts.push(`${groups} ${groups === 1 ? 'group' : 'groups'}`);
+    if (route.approvalPolicy === 'operators_only') return 'Operators only';
+    return parts.length === 0 ? 'Operators only until someone is named' : parts.join(' and ');
+  }
+
+  function showRoutesStatus(message, kind) {
+    const node = $('routes-action');
+    node.textContent = message;
+    node.className = kind ? `result ${kind}` : 'result';
+  }
+
+  function renderRoutes(data) {
+    state.routes = data;
+    $('routes').hidden = false;
+    const rules = data.rules || {};
+    const notes = [];
+    notes.push((rules.mailDomains || []).length > 0
+      ? `Email can go to addresses at ${rules.mailDomains.join(', ')}.`
+      : 'Email is not switched on for this Augur, so no mail is sent.');
+    notes.push((rules.teamsHosts || []).length > 0
+      ? 'Teams cards go to Workflows webhooks on the approved hosts. In each flow, set who can trigger it to a specific user and enter this identity: ' +
+        (data.notifierPrincipalId || 'not set up yet') + '.'
+      : 'Teams is not switched on for this Augur. An operator adds the host of a Workflows webhook first.');
+    if (!data.signInReady) notes.push('Approving is switched off until the Azure sign-in is set up.');
+    $('routes-status').textContent = notes.join(' ');
+
+    const routes = data.routes.routes || [];
+    const body = $('routes-body');
+    clear(body);
+    if (routes.length === 0) emptyRow(body, 4, 'No team has a route yet. Until one does, operators approve everything.');
+    for (const route of routes) {
+      const row = make('tr');
+      const name = make('td');
+      name.append(make('strong', '', route.name));
+      name.append(make('span', 'sub', route.key));
+      row.append(name);
+      row.append(make('td', '', routeSummary(route)));
+      const told = make('td');
+      const places = [...(route.destinations || []), ...(route.backupDestinations || [])];
+      if (places.length === 0) told.append(make('span', 'sub', 'Nobody is told yet. The proposals only show here.'));
+      for (const place of route.destinations || []) {
+        told.append(make('span', 'sub', place.kind === 'teams' ? 'A Teams channel or chat' : place.address));
+      }
+      if ((route.backupDestinations || []).length > 0) {
+        told.append(make('span', 'sub', `${route.backupDestinations.length} more after ${Math.round(route.escalationMinutes / 60)} h`));
+      }
+      row.append(told);
+      const go = make('td', 'go');
+      const edit = make('button', 'secondary', 'Change');
+      edit.type = 'button';
+      edit.addEventListener('click', () => openRouteDialog(route));
+      go.append(edit);
+      row.append(go);
+      body.append(row);
+    }
+
+    const declarations = data.routes.declarations || [];
+    const declared = $('declarations-body');
+    clear(declared);
+    if (declarations.length === 0) emptyRow(declared, 4, 'No scope is declared yet.');
+    for (const declaration of declarations) {
+      const row = make('tr');
+      row.append(make('td', 'mono', declaration.scope));
+      const team = make('td');
+      team.append(make('strong', '', declaration.team));
+      team.append(make('span', 'sub', declaration.routeKey));
+      row.append(team);
+      row.append(make('td', '', declaration.criticality));
+      const go = make('td', 'go');
+      const remove = make('button', 'secondary', 'Remove');
+      remove.type = 'button';
+      remove.addEventListener('click', () => removeDeclaration(declaration));
+      go.append(remove);
+      row.append(go);
+      declared.append(row);
+    }
+  }
+
+  async function loadRoutes() {
+    if (!state.autopilot || !state.autopilot.operator) {
+      $('routes').hidden = true;
+      return;
+    }
+    try {
+      const response = await api('/api/routes');
+      renderRoutes(await response.json());
+    } catch (error) {
+      $('routes').hidden = false;
+      showRoutesStatus(await errorMessage(error, 'The teams could not be read just now.'), 'bad');
+    }
+  }
+
+  async function saveRoutes(next, output) {
+    const current = state.routes ? state.routes.routes : { version: 0, routes: [], declarations: [] };
+    try {
+      const response = await put('/api/routes', SAVE_ROUTES, {
+        expectedVersion: current.version,
+        routes: next.routes,
+        declarations: next.declarations,
+      });
+      const body = await response.json();
+      if (state.routes) state.routes.routes = body.routes;
+      renderRoutes(state.routes);
+      output('Saved.', 'good');
+      return true;
+    } catch (error) {
+      output(await errorMessage(error, 'The change could not be saved.'), 'bad');
+      if (error instanceof ApiError && error.response && error.response.status === 409) loadRoutes();
+      return false;
+    }
+  }
+
+  function openRouteDialog(route) {
+    state.editing = route ? route.key : null;
+    $('route-title').textContent = route ? `Team: ${route.name}` : 'Add a team';
+    $('route-key').value = route ? route.key : '';
+    $('route-key').disabled = Boolean(route);
+    $('route-name').value = route ? route.name : '';
+    $('route-users').value = route ? route.approverObjectIds.join('\n') : '';
+    $('route-groups').value = route ? route.approverGroupIds.join('\n') : '';
+    $('route-policy').value = route ? route.approvalPolicy : 'declared_with_write_access';
+    $('route-destinations').value = route ? destinationsToText(route.destinations) : '';
+    $('route-backups').value = route ? destinationsToText(route.backupDestinations) : '';
+    $('route-digest').value = route ? route.digestMinutes : 1440;
+    $('route-escalate').value = route ? route.escalationMinutes : 2880;
+    $('route-remove').hidden = !route;
+    const principal = state.routes && state.routes.notifierPrincipalId;
+    $('route-hint').textContent = principal
+      ? `For a Teams address: in the flow, set who can trigger it to a specific user and enter ${principal}. Copy the address without the sig part.`
+      : '';
+    $('route-result').textContent = '';
+    $('route-result').className = 'result';
+    const dialog = $('route-dialog');
+    if (!dialog.open) dialog.showModal();
+  }
+
+  function routeFromDialog() {
+    const key = state.editing || $('route-key').value.trim();
+    return {
+      key,
+      name: $('route-name').value.trim(),
+      approverObjectIds: linesOf($('route-users').value),
+      approverGroupIds: linesOf($('route-groups').value),
+      destinations: destinationsFromText($('route-destinations').value),
+      backupDestinations: destinationsFromText($('route-backups').value),
+      approvalPolicy: $('route-policy').value,
+      digestMinutes: Number($('route-digest').value),
+      escalationMinutes: Number($('route-escalate').value),
+    };
+  }
+
+  function dialogOutput(id) {
+    return (message, kind) => {
+      $(id).textContent = message;
+      $(id).className = kind ? `result ${kind}` : 'result';
+    };
+  }
+
+  async function saveRoute() {
+    const output = dialogOutput('route-result');
+    let route;
+    try {
+      route = routeFromDialog();
+    } catch (error) {
+      output(error.message, 'bad');
+      return;
+    }
+    const current = state.routes.routes;
+    const others = current.routes.filter((item) => item.key !== route.key);
+    output('Saving...', '');
+    const saved = await saveRoutes(
+      { routes: [...others, route].sort((a, b) => a.key.localeCompare(b.key)), declarations: current.declarations },
+      output);
+    if (saved) $('route-dialog').close();
+  }
+
+  async function removeRoute() {
+    const current = state.routes.routes;
+    const key = state.editing;
+    const output = dialogOutput('route-result');
+    if (current.declarations.some((item) => item.routeKey === key)) {
+      output('This team still owns declared scopes. Remove those first.', 'bad');
+      return;
+    }
+    const saved = await saveRoutes(
+      { routes: current.routes.filter((item) => item.key !== key), declarations: current.declarations },
+      output);
+    if (saved) $('route-dialog').close();
+  }
+
+  function openDeclarationDialog() {
+    const routes = state.routes ? state.routes.routes.routes : [];
+    const select = $('declaration-route');
+    clear(select);
+    for (const route of routes) {
+      const option = make('option', '', route.name);
+      option.value = route.key;
+      select.append(option);
+    }
+    $('declaration-scope').value = '';
+    $('declaration-team').value = '';
+    $('declaration-importance').value = 'medium';
+    $('declaration-result').textContent = routes.length === 0 ? 'Add a team first.' : '';
+    $('declaration-result').className = routes.length === 0 ? 'result bad' : 'result';
+    $('declaration-save').disabled = routes.length === 0;
+    const dialog = $('declaration-dialog');
+    if (!dialog.open) dialog.showModal();
+  }
+
+  async function saveDeclaration() {
+    const output = dialogOutput('declaration-result');
+    const current = state.routes.routes;
+    const routeKey = $('declaration-route').value;
+    const route = current.routes.find((item) => item.key === routeKey);
+    const scope = $('declaration-scope').value.trim().replace(/\/+$/, '');
+    const declaration = {
+      scope,
+      routeKey,
+      team: $('declaration-team').value.trim() || (route ? route.name : ''),
+      criticality: $('declaration-importance').value,
+    };
+    const others = current.declarations.filter((item) => item.scope.toLowerCase() !== scope.toLowerCase());
+    output('Saving...', '');
+    const saved = await saveRoutes({ routes: current.routes, declarations: [...others, declaration] }, output);
+    if (saved) $('declaration-dialog').close();
+  }
+
+  async function removeDeclaration(declaration) {
+    const current = state.routes.routes;
+    showRoutesStatus('Saving...', '');
+    await saveRoutes(
+      { routes: current.routes, declarations: current.declarations.filter((item) => item.scope !== declaration.scope) },
+      showRoutesStatus);
+  }
+
+  async function showReturnedDecision() {
+    const params = new URLSearchParams(window.location.search);
+    const id = params.get('decision');
+    if (!id) return;
+    window.history.replaceState(null, '', window.location.pathname);
+    let results;
+    try {
+      const response = await api(`/api/decision/${encodeURIComponent(id)}`);
+      results = (await response.json()).results || [];
+    } catch (error) {
+      setApAction('The result of your approval could not be shown. Look under Recent decisions below.', 'bad');
+      return;
+    }
+    openDecisionDialog(results);
+  }
+
+  function openDecisionDialog(results) {
+    state.dialog = null;
+    $('approval-title').textContent = 'Your approval';
+    const list = $('approval-items');
+    clear(list);
+    for (const item of results) {
+      const entry = make('li');
+      const accepted = item.status === 'approved' || item.status === 'already_approved';
+      entry.append(make('span', accepted ? 'chip ok' : 'chip bad', accepted ? 'Approved' : 'Not approved'));
+      entry.append(make('span', 'sub', item.message));
+      list.append(entry);
+    }
+    clear($('approval-facts'));
+    $('approval-total').textContent = '';
+    $('approval-raw').hidden = true;
+    $('approval-confirm').hidden = true;
+    $('approval-cancel').textContent = 'Close';
+    $('approval-result').textContent = '';
+    $('approval-result').className = 'result';
+    const dialog = $('approval-dialog');
+    if (!dialog.open) dialog.showModal();
+    startFastRefresh();
+    refresh();
+  }
+
   function start() {
+    $('route-add').addEventListener('click', () => openRouteDialog(null));
+    $('route-save').addEventListener('click', saveRoute);
+    $('route-remove').addEventListener('click', removeRoute);
+    $('route-cancel').addEventListener('click', () => $('route-dialog').close());
+    $('route-close').addEventListener('click', () => $('route-dialog').close());
+    $('declaration-add').addEventListener('click', openDeclarationDialog);
+    $('declaration-save').addEventListener('click', saveDeclaration);
+    $('declaration-cancel').addEventListener('click', () => $('declaration-dialog').close());
+    $('declaration-close').addEventListener('click', () => $('declaration-dialog').close());
     $('refresh').addEventListener('click', refresh);
     $('assess').addEventListener('click', assessNow);
     $('ap-approve-selected').addEventListener('click', approveSelected);
@@ -878,6 +1243,7 @@
     setInterval(() => {
       if (!document.hidden && $('auto').checked) refresh();
     }, REFRESH_MS);
+    showReturnedDecision();
     refresh();
   }
 
