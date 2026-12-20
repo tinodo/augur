@@ -628,11 +628,12 @@ html[data-theme="dark"] {
             <p class="section-kicker">Operational visibility</p>
             <h2>See worker health, draft results and controlled denials.</h2>
             <p>
-              The deployed reference ships two read-only views: a sign-in
-              protected operator console and an Azure Monitor workbook. The
-              console reads the same queues and Blob containers the workers
-              use. The workbook reads Application Insights and Log Analytics.
-              Both show what the workers actually did.
+              The deployed reference ships two views of the Augur runtime: a
+              sign-in protected operator console and an Azure Monitor
+              workbook. The console reads the queues and Blob container that
+              belong to Augur. The workbook reads the Augur Application
+              Insights resource. Neither shows anything that belongs to the
+              event feed, which has its own console and workbook.
             </p>
           </div>
           <div class="split" style="margin-bottom: 1rem">
@@ -640,16 +641,16 @@ html[data-theme="dark"] {
               <h3>Operator console</h3>
               <ul class="feature-list">
                 <li>One page, signed in with Microsoft Entra ID; only the people you list can open it.</li>
-                <li>Live queue depth, failed messages, the latest Herald events and the newest review drafts, refreshed every 30 seconds.</li>
-                <li>A test-event button sends one clearly labelled event through the pipeline and shows the draft it produces. It changes nothing in Azure.</li>
+                <li>Live queue depth, failed messages and the newest review drafts, refreshed every 30 seconds. Augur keeps a resource only as a hash, so drafts show a short hash, not a name.</li>
+                <li>An optional, development-only button places one clearly labelled simulated delivery in the Augur inbound queue. It enters at that queue, not at the feed, and changes nothing in Azure.</li>
               </ul>
             </div>
             <div class="notice">
               <h3>Azure Monitor workbook</h3>
               <ul class="feature-list">
-                <li>A funnel from Azure change to review draft, with runs and failures for each stage.</li>
+                <li>A funnel from feed event to review draft, with runs and failures for each stage.</li>
                 <li>Throughput over time, failed runs, exceptions and messages moved to failed queues.</li>
-                <li>Event Grid delivery metrics and the Function App inventory.</li>
+                <li>The Function App inventory.</li>
               </ul>
             </div>
           </div>
@@ -696,12 +697,12 @@ html[data-theme="dark"] {
                 <tr>
                   <td><strong>Operator console</strong></td>
                   <td>Function App → Overview → Default domain</td>
-                  <td>Live queues, failed messages, Herald events, review drafts and the test event</td>
+                  <td>Live queues, failed messages, review drafts and, in development, the simulated delivery</td>
                 </tr>
                 <tr>
                   <td><strong>Azure Monitor workbook</strong></td>
-                  <td>Resource group → Herald and Augur operations, or Monitor → Workbooks</td>
-                  <td>Pipeline funnel, throughput, failures, exceptions and Event Grid delivery</td>
+                  <td>Resource group → Augur operations, or Monitor → Workbooks</td>
+                  <td>Pipeline funnel, throughput, failures and exceptions</td>
                 </tr>
                 <tr>
                   <td><strong>Augur Function Apps</strong></td>
@@ -820,9 +821,10 @@ html[data-theme="dark"] {
           </div>
           <p class="muted" style="margin-top: 1rem">
             A sixth app, the operator console, sits outside this path. It has
-            its own managed identity, reads drafts, queue depth and the Herald
-            archive, and can send one clearly labelled test event. It holds no
-            role on scopes, evidence, approvals or Azure Monitor.
+            its own managed identity, reads the Augur drafts and queue depth,
+            and can optionally place one clearly labelled simulated delivery
+            in the Augur inbound queue. It holds no role on scopes, evidence,
+            approvals, Azure Monitor or the data of any other product.
           </p>
         </div>
       </section>

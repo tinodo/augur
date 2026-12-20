@@ -4,17 +4,17 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Herald and Augur operations</title>
+  <title>Augur operations</title>
   <link rel="stylesheet" href="/assets/console.css">
   <script src="/assets/console.js" defer></script>
 </head>
 <body>
   <header class="top">
     <div class="brand">
-      <span class="mark" aria-hidden="true">HA</span>
+      <span class="mark" aria-hidden="true">A</span>
       <div>
-        <h1>Herald and Augur</h1>
-        <p>Live operations console</p>
+        <h1>Augur</h1>
+        <p>Operations console</p>
       </div>
     </div>
     <div class="controls">
@@ -61,17 +61,16 @@
       <article class="card safe">
         <h2>What this console can change</h2>
         <p class="big small">Nothing in Azure</p>
-        <p class="note">It only reads state and can send one clearly labelled test event.</p>
+        <p id="safe-note" class="note">It only reads Augur&rsquo;s own state.</p>
       </article>
     </section>
 
     <section class="panel" aria-label="How an event travels">
       <h2>How an event travels</h2>
       <ol class="flow">
-        <li><strong>Azure</strong><span>A resource changes</span></li>
-        <li><strong>Herald</strong><span>Cleans and archives the event</span></li>
+        <li><strong>Feed</strong><span>Delivers an event to Augur</span></li>
         <li class="queue"><strong id="flow-q1">&ndash;</strong><span>herald-events queue</span></li>
-        <li><strong>Augur Brain</strong><span>Proposes a monitoring change</span></li>
+        <li><strong>Brain</strong><span>Proposes a monitoring change</span></li>
         <li class="queue"><strong id="flow-q2">&ndash;</strong><span>candidates queue</span></li>
         <li><strong>Registrar</strong><span>Writes a review draft</span></li>
         <li class="you"><strong>You</strong><span>Review the draft</span></li>
@@ -80,35 +79,6 @@
 
     <div class="layout">
       <div class="main-col">
-        <section class="panel feed" aria-label="Herald feed">
-          <div class="panel-head">
-            <h2>Herald feed</h2>
-            <span class="head-tools">
-              <label class="auto">
-                <input id="hide-noise" type="checkbox" checked>
-                Hide Azure deployment records
-              </label>
-              <span id="feed-meta" class="note"></span>
-            </span>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th scope="col">When</th>
-                  <th scope="col">Change</th>
-                  <th scope="col">Resource</th>
-                  <th scope="col">Augur</th>
-                </tr>
-              </thead>
-              <tbody id="feed-body">
-                <tr><td colspan="4" class="empty">Loading&hellip;</td></tr>
-              </tbody>
-            </table>
-          </div>
-          <p class="note">The newest Azure changes Herald captured. &ldquo;Draft&rdquo; means Augur turned the change into a review draft.</p>
-        </section>
-
         <section class="panel drafts" aria-label="Review drafts">
           <div class="panel-head">
             <h2>Review drafts</h2>
@@ -120,7 +90,7 @@
                 <tr>
                   <th scope="col">When</th>
                   <th scope="col">Proposal</th>
-                  <th scope="col">Resource</th>
+                  <th scope="col">Target</th>
                   <th scope="col">State</th>
                 </tr>
               </thead>
@@ -129,7 +99,7 @@
               </tbody>
             </table>
           </div>
-          <p class="note">A draft stays open for review for 15 minutes and then expires. Open one to see exactly what was proposed.</p>
+          <p class="note">A draft stays open for review for 15 minutes and then expires. Augur keeps a resource only as a hash, so a target shows as a short hash, not a name. Open a draft to see exactly what was proposed.</p>
         </section>
       </div>
 
@@ -141,14 +111,14 @@
           </ul>
         </section>
 
-        <section class="panel" aria-label="Send a test event">
+        <section id="simulate-panel" class="panel" aria-label="Simulate a delivery" hidden>
           <h2>Try it</h2>
-          <p>Send one synthetic, clearly labelled event into the pipeline. A new test draft should appear within about a minute. Nothing in Azure is changed.</p>
+          <p>Place one synthetic, clearly labelled delivery in Augur&rsquo;s inbound queue, as the feed would. It enters Augur at its own queue and does not pass through the feed. A test draft should appear within a minute or two. Nothing in Azure is changed.</p>
           <label class="confirm">
             <input id="smoke-confirm" type="checkbox">
-            I understand this sends a test event
+            I understand this adds a simulated delivery
           </label>
-          <button id="smoke" type="button" disabled>Send test event</button>
+          <button id="smoke" type="button" disabled>Simulate a delivery</button>
           <p id="smoke-result" class="result" role="status"></p>
         </section>
 
@@ -166,8 +136,8 @@
     <details class="panel about">
       <summary>About this page</summary>
       <ul>
-        <li>This page is served by a small Azure Function app that only you are allowed to sign in to.</li>
-        <li>It reads review drafts and queue depth, refreshes every 30 seconds, and never shows secrets.</li>
+        <li>This page is served by a small Azure Function app that only the people you list can sign in to.</li>
+        <li>It reads Augur&rsquo;s own review drafts and queue depth, refreshes every 30 seconds, and never shows secrets.</li>
         <li>Azure Monitor changes stay disabled. A draft is a proposal only; nothing is applied from here.</li>
         <li>For charts, failures and history, open the dashboards workbook from the panel above.</li>
       </ul>

@@ -164,6 +164,7 @@ ALLOWED_CHANGE_FILES = {
     ".github/dependabot.yml",
     ".github/PULL_REQUEST_TEMPLATE.md",
     "CONTRIBUTING.md",
+    "contracts/feed/herald-v2.pin.json",
     "global.json",
     "Directory.Build.props",
     "Directory.Packages.props",

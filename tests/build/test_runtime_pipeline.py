@@ -85,7 +85,7 @@ class RuntimePipelineTests(unittest.TestCase):
                 json.dumps({"packages": entries}),
                 encoding="utf-8",
             )
-            self.assertEqual(len(read_package_manifest(root)), 9)
+            self.assertEqual(len(read_package_manifest(root)), 10)
             entries[0]["worker"] = "Wrong"
             (root / "manifest.json").write_text(
                 json.dumps({"packages": entries}),

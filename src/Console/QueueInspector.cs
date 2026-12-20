@@ -28,9 +28,9 @@ public sealed class QueueInspector(QueueServiceClient service)
 {
     private static readonly (string Name, bool Failed)[] Queues =
     [
-        (ConsoleQueues.HeraldEvents, false),
+        (ConsoleQueues.Inbound, false),
         (ConsoleQueues.MonitoringCandidates, false),
-        (ConsoleQueues.HeraldEventsFailed, true),
+        (ConsoleQueues.InboundFailed, true),
         (ConsoleQueues.MonitoringCandidatesFailed, true),
     ];
 
@@ -51,7 +51,7 @@ public sealed class QueueInspector(QueueServiceClient service)
         CancellationToken cancellationToken)
     {
         await service
-            .GetQueueClient(ConsoleQueues.HeraldEvents)
+            .GetQueueClient(ConsoleQueues.Inbound)
             .SendMessageAsync(message, cancellationToken);
     }
 

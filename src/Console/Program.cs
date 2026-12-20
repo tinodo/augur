@@ -31,12 +31,6 @@ Host.CreateDefaultBuilder(args)
                     configuration["Console:AugurBlobServiceUri"],
                     credential,
                     ConsoleContainers.Drafts)));
-        services.AddSingleton<IFeedReader>(
-            new BlobFeedReader(
-                StorageClients.Container(
-                    configuration["Console:HeraldBlobServiceUri"],
-                    credential,
-                    ConsoleContainers.HeraldArchive)));
         services.AddSingleton<IQueueInspector>(inspector);
         services.AddSingleton<ISmokeSender>(inspector);
         services.AddSingleton<ISmokeThrottle>(
@@ -47,6 +41,9 @@ Host.CreateDefaultBuilder(args)
                         credential,
                         ConsoleContainers.State))));
         services.AddSingleton<SmokeEventFactory>();
+        services.AddSingleton(
+            ConsoleOptions.FromSettings(
+                configuration["Console:SimulationEnabled"]));
         services.AddSingleton(
             PortalLinks.FromConfiguration(configuration));
         services.AddSingleton<ConsoleService>();

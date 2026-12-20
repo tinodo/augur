@@ -177,7 +177,8 @@ public sealed class ConsoleRuntimeTests
         Assert.Equal(
             SmokeEventFactory.TargetIdFor(RuntimeFixtures.ResourceId),
             summary.Target);
-        Assert.False(summary.Synthetic);
+        Assert.False(summary!.Synthetic);
+        Assert.Equal("feed.resource.changed.v2", summary.SourceKind);
         Assert.StartsWith("draft:", summary.Id);
 
         Assert.False(
@@ -249,36 +250,6 @@ public sealed class ConsoleRuntimeTests
     }
 
     [Fact]
-    public void FeedEventsAreReadFromHeraldCanonicalEnvelopes()
-    {
-        byte[] line = System.Text.Encoding.UTF8.GetBytes(
-            RuntimeFixtures.HeraldChangedEvent() + "\n");
-
-        Assert.True(FeedEventParser.TryParse(line, out FeedEvent? item));
-        Assert.Equal("feed.resource.changed.v2", item!.Type);
-        Assert.Equal("write", item.Operation);
-        Assert.Equal(RuntimeFixtures.ResourceId, item.Subject);
-        Assert.Equal(
-            "Microsoft.Storage/storageAccounts",
-            item.ResourceType);
-        Assert.Equal(
-            SmokeEventFactory.TargetIdFor(RuntimeFixtures.ResourceId),
-            item.TargetId);
-
-        Assert.True(
-            FeedEventParser.TryParse(
-                System.Text.Encoding.UTF8.GetBytes(
-                    RuntimeFixtures.HeraldDeletedEvent()),
-                out FeedEvent? deleted));
-        Assert.Equal("feed.resource.deleted.v2", deleted!.Type);
-        Assert.False(
-            FeedEventParser.TryParse(
-                """{"type":"feed.subscription.connected.v2"}"""u8.ToArray(),
-                out _));
-        Assert.False(FeedEventParser.TryParse("junk"u8.ToArray(), out _));
-    }
-
-    [Fact]
     public void NewestBlobsKeepTheLatestEntriesWhateverTheListingOrder()
     {
         var selector = new NewestBlobs(3);
@@ -336,13 +307,70 @@ public sealed class ConsoleRuntimeTests
 
         Assert.False(snapshot.Drafts.Ok);
         Assert.Empty(snapshot.Drafts.Items);
-        Assert.True(snapshot.Feed.Ok);
-        Assert.Single(snapshot.Feed.Items);
         Assert.True(snapshot.Queues.Ok);
         Assert.Equal(4, snapshot.Queues.Items.Count);
         Assert.Equal(
             2,
             snapshot.Queues.Items.Count(item => item.Failed));
+    }
+
+    [Fact]
+    public async Task SimulationIsOffUnlessTheDeploymentTurnsItOn()
+    {
+        var queues = new FakeQueues();
+        ConsoleService service = Service(
+            new FakeDrafts(),
+            queues,
+            new MutableTimeProvider(Now),
+            simulation: false);
+
+        Assert.False(service.SimulationEnabled);
+        Assert.False((await service.GetSnapshotAsync(default)).SimulationEnabled);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.SubmitSmokeAsync(default));
+        Assert.Empty(queues.Sent);
+
+        Assert.False(ConsoleOptions.FromSettings(null).SimulationEnabled);
+        Assert.False(ConsoleOptions.FromSettings("false").SimulationEnabled);
+        Assert.False(ConsoleOptions.FromSettings("1").SimulationEnabled);
+        Assert.True(ConsoleOptions.FromSettings(" True ").SimulationEnabled);
+    }
+
+    [Fact]
+    public void ConsoleHasNoPathIntoTheFeedProducersData()
+    {
+        System.Reflection.Assembly console =
+            typeof(ConsoleService).Assembly;
+
+        Assert.DoesNotContain(
+            console.GetTypes(),
+            type => type.Name.Contains("Feed", StringComparison.Ordinal));
+        Assert.Equal(
+            ["Drafts", "State"],
+            typeof(ConsoleContainers)
+                .GetFields()
+                .Select(field => field.Name)
+                .Order());
+        Assert.Equal(
+            [
+                "Inbound",
+                "InboundFailed",
+                "MonitoringCandidates",
+                "MonitoringCandidatesFailed",
+            ],
+            typeof(ConsoleQueues)
+                .GetFields()
+                .Select(field => field.Name)
+                .Order());
+        Assert.DoesNotContain(
+            console.GetTypes()
+                .SelectMany(type => type.GetFields(
+                    System.Reflection.BindingFlags.Public
+                    | System.Reflection.BindingFlags.NonPublic
+                    | System.Reflection.BindingFlags.Static))
+                .Where(field => field.IsLiteral && field.FieldType == typeof(string))
+                .Select(field => (string)field.GetRawConstantValue()!),
+            value => value.Contains("archive", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
@@ -361,7 +389,7 @@ public sealed class ConsoleRuntimeTests
         SmokeOutcome limited = await service.SubmitSmokeAsync(default);
 
         Assert.NotNull(accepted.Accepted);
-        Assert.Equal(ConsoleQueues.HeraldEvents, accepted.Accepted.Queue);
+        Assert.Equal(ConsoleQueues.Inbound, accepted.Accepted.Queue);
         Assert.Null(limited.Accepted);
         Assert.True(limited.RetryAfterSeconds > 0);
         Assert.Single(queues.Sent);
@@ -421,6 +449,9 @@ public sealed class ConsoleRuntimeTests
         string page = System.Text.Encoding.UTF8.GetString(html);
         string code = System.Text.Encoding.UTF8.GetString(script);
         string style = System.Text.Encoding.UTF8.GetString(css);
+        Assert.Contains("<title>Augur operations</title>", page);
+        Assert.DoesNotContain("archive", page, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("archive", code, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotMatch(@"<script(?![^>]*\bsrc=)", page);
         Assert.DoesNotMatch(@"\sstyle\s*=", page);
         Assert.DoesNotMatch(@"\son[a-z]+\s*=", page);
@@ -558,7 +589,8 @@ public sealed class ConsoleRuntimeTests
             expires.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"),
             Now,
             "hash",
-            false);
+            false,
+            "feed.resource.changed.v2");
     }
 
     private static ConsoleService Service(
@@ -566,50 +598,18 @@ public sealed class ConsoleRuntimeTests
         FakeQueues queues,
         TimeProvider clock,
         ISmokeThrottle? throttle = null,
-        IFeedReader? feed = null)
+        bool simulation = true)
     {
         return new ConsoleService(
             drafts,
-            feed ?? new FakeFeed(),
             queues,
             queues,
             throttle ?? new SmokeThrottle(new MemoryThrottleStore()),
             new SmokeEventFactory(),
             new PortalLinks(null, null, null),
+            new ConsoleOptions(simulation),
             clock,
             NullLogger<ConsoleService>.Instance);
-    }
-
-    private sealed class FakeFeed : IFeedReader
-    {
-        public bool Fail { get; init; }
-
-        public Task<FeedListing> ListAsync(
-            int maximum,
-            DateTimeOffset now,
-            CancellationToken cancellationToken)
-        {
-            if (Fail)
-            {
-                throw new InvalidOperationException("boom");
-            }
-
-            return Task.FromResult(
-                new FeedListing(
-                    [
-                        new FeedEvent(
-                            "event-0001",
-                            "feed.resource.changed.v2",
-                            "write",
-                            RuntimeFixtures.ResourceId,
-                            "Microsoft.Storage/storageAccounts",
-                            "2026-12-20T09:59:00Z",
-                            SmokeEventFactory.TargetIdFor(
-                                RuntimeFixtures.ResourceId)),
-                    ],
-                    1,
-                    false));
-        }
     }
 
     private sealed class MutableTimeProvider(DateTimeOffset start)
@@ -668,9 +668,9 @@ public sealed class ConsoleRuntimeTests
         {
             IReadOnlyList<QueueDepth> depths =
             [
-                new(ConsoleQueues.HeraldEvents, 0, true),
+                new(ConsoleQueues.Inbound, 0, true),
                 new(ConsoleQueues.MonitoringCandidates, 0, true),
-                new(ConsoleQueues.HeraldEventsFailed, 0, true, true),
+                new(ConsoleQueues.InboundFailed, 0, true, true),
                 new(ConsoleQueues.MonitoringCandidatesFailed, 0, true, true),
             ];
             return Task.FromResult(depths);

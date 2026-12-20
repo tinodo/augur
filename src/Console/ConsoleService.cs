@@ -15,6 +15,7 @@ public sealed record DraftView(
     DateTimeOffset LastModified,
     string ContentHash,
     bool Synthetic,
+    string SourceKind,
     bool Expired);
 
 public sealed record QueueSection(
@@ -28,17 +29,11 @@ public sealed record DraftSection(
     int Unreadable,
     IReadOnlyList<DraftView> Items);
 
-public sealed record FeedSection(
-    bool Ok,
-    int Examined,
-    bool Truncated,
-    IReadOnlyList<FeedEvent> Items);
-
 public sealed record ConsoleSnapshot(
     DateTimeOffset GeneratedAt,
+    bool SimulationEnabled,
     QueueSection Queues,
     DraftSection Drafts,
-    FeedSection Feed,
     ConsoleLinks Links);
 
 public sealed record SmokeAccepted(
@@ -50,25 +45,40 @@ public sealed record SmokeOutcome(
     SmokeAccepted? Accepted,
     int RetryAfterSeconds);
 
+// Simulating a delivery writes to Augur's inbound queue, so it is off unless
+// the deployment turns it on for a non-production environment.
+public sealed record ConsoleOptions(bool SimulationEnabled)
+{
+    public static ConsoleOptions FromSettings(string? simulationEnabled)
+    {
+        return new ConsoleOptions(
+            string.Equals(
+                simulationEnabled?.Trim(),
+                "true",
+                StringComparison.OrdinalIgnoreCase));
+    }
+}
+
 public sealed class ConsoleService(
     IDraftReader drafts,
-    IFeedReader feed,
     IQueueInspector queues,
     ISmokeSender sender,
     ISmokeThrottle throttle,
     SmokeEventFactory smokeEvents,
     PortalLinks links,
+    ConsoleOptions options,
     TimeProvider timeProvider,
     ILogger<ConsoleService> logger)
 {
     public const int DraftLimit = 50;
-    public const int FeedLimit = 30;
 
     private static readonly TimeSpan CacheLifetime =
         TimeSpan.FromSeconds(10);
 
     private readonly SemaphoreSlim gate = new(1, 1);
     private (DateTimeOffset At, ConsoleSnapshot Snapshot)? cache;
+
+    public bool SimulationEnabled => options.SimulationEnabled;
 
     public async Task<ConsoleSnapshot> GetSnapshotAsync(
         CancellationToken cancellationToken)
@@ -89,16 +99,14 @@ public sealed class ConsoleService(
             DateTimeOffset now = timeProvider.GetUtcNow();
             Task<DraftSection> draftTask =
                 ReadDraftsAsync(now, cancellationToken);
-            Task<FeedSection> feedTask =
-                ReadFeedAsync(now, cancellationToken);
             Task<QueueSection> queueTask =
                 ReadQueuesAsync(cancellationToken);
-            await Task.WhenAll(draftTask, feedTask, queueTask);
+            await Task.WhenAll(draftTask, queueTask);
             var snapshot = new ConsoleSnapshot(
                 now,
+                options.SimulationEnabled,
                 queueTask.Result,
                 draftTask.Result,
-                feedTask.Result,
                 links.Build());
             cache = (now, snapshot);
             return snapshot;
@@ -120,6 +128,12 @@ public sealed class ConsoleService(
     public async Task<SmokeOutcome> SubmitSmokeAsync(
         CancellationToken cancellationToken)
     {
+        if (!options.SimulationEnabled)
+        {
+            throw new InvalidOperationException(
+                "Delivery simulation is not enabled.");
+        }
+
         DateTimeOffset now = timeProvider.GetUtcNow();
         ThrottleDecision decision =
             await throttle.TryAcquireAsync(now, cancellationToken);
@@ -132,12 +146,12 @@ public sealed class ConsoleService(
         await sender.SendAsync(message, cancellationToken);
         cache = null;
         logger.LogInformation(
-            "Synthetic test event {EventId} was queued.",
+            "Simulated delivery {EventId} was queued.",
             eventId);
         return new SmokeOutcome(
             new SmokeAccepted(
                 eventId,
-                ConsoleQueues.HeraldEvents,
+                ConsoleQueues.Inbound,
                 now),
             0);
     }
@@ -182,32 +196,6 @@ public sealed class ConsoleService(
         }
     }
 
-    private async Task<FeedSection> ReadFeedAsync(
-        DateTimeOffset now,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            FeedListing listing = await feed.ListAsync(
-                FeedLimit,
-                now,
-                cancellationToken);
-            return new FeedSection(
-                true,
-                listing.Examined,
-                listing.Truncated,
-                listing.Items
-                    .OrderByDescending(item => item.ObservedAt)
-                    .ToArray());
-        }
-        catch (Exception exception)
-            when (exception is not OperationCanceledException)
-        {
-            logger.LogWarning(exception, "Feed listing failed.");
-            return new FeedSection(false, 0, false, []);
-        }
-    }
-
     private async Task<QueueSection> ReadQueuesAsync(
         CancellationToken cancellationToken)
     {
@@ -248,6 +236,7 @@ public sealed class ConsoleService(
             item.LastModified,
             item.ContentHash,
             item.Synthetic,
+            item.SourceKind,
             expired);
     }
 }

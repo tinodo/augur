@@ -554,9 +554,22 @@ resource augurStorageTableRole 'Microsoft.Authorization/roleAssignments@2022-04-
   }
 }
 
+resource augurQueueService 'Microsoft.Storage/storageAccounts/queueServices@2023-05-01' existing = {
+  parent: augurStorageAccount
+  name: 'default'
+}
+
+resource augurInboundQueue 'Microsoft.Storage/storageAccounts/queueServices/queues@2023-05-01' existing = {
+  parent: augurQueueService
+  name: 'herald-events'
+}
+
+// Herald delivers into exactly one Augur queue. A role on the whole account
+// would also let it write to Augur's other queues, including the candidates
+// queue that sits behind Brain.
 resource heraldToAugurQueueRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(augurStorageAccount.id, heraldIdentity.id, storageQueueDataMessageSenderRoleId)
-  scope: augurStorageAccount
+  name: guid(augurInboundQueue.id, heraldIdentity.id, storageQueueDataMessageSenderRoleId)
+  scope: augurInboundQueue
   dependsOn: [
     augurStorage
   ]

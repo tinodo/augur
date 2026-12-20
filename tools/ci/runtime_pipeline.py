@@ -24,6 +24,7 @@ HERALD_WORKERS = (
     ("FeedController", Path("src/FeedController/FeedController.csproj")),
     ("Sanitizer", Path("src/Sanitizer/Sanitizer.csproj")),
     ("Archive", Path("src/Archive/Archive.csproj")),
+    ("Console", Path("src/Console/Console.csproj")),
 )
 AUGUR_WORKERS = (
     ("Brain", Path("src/Brain/Brain.csproj")),
