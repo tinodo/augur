@@ -17,6 +17,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\..\src\Brain\Brain.csproj" />
+    <ProjectReference Include="..\..\..\src\Console\Console.csproj" />
     <ProjectReference Include="..\..\..\src\Hands\Hands.csproj" />
     <ProjectReference Include="..\..\..\src\ScopeController\ScopeController.csproj" />
     <ProjectReference Include="..\..\..\src\Librarian\Librarian.csproj" />

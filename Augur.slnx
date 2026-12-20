@@ -1,5 +1,6 @@
 <Solution>
   <Project Path="src/Brain/Brain.csproj" />
+  <Project Path="src/Console/Console.csproj" />
   <Project Path="src/Hands/Hands.csproj" />
   <Project Path="src/Librarian/Librarian.csproj" />
   <Project Path="src/Registrar/Registrar.csproj" />

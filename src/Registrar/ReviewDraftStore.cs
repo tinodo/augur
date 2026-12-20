@@ -18,21 +18,12 @@ public interface IReviewDraftStore
         string draftId,
         int version,
         CancellationToken cancellationToken);
-
-    Task<IReadOnlyList<StoredReviewDraft>> ListAsync(
-        int maximum,
-        CancellationToken cancellationToken);
 }
-
-public sealed record StoredReviewDraft(
-    ReviewDraft Draft,
-    DateTimeOffset LastModified);
 
 public sealed class BlobReviewDraftStore(
     BlobContainerClient container) : IReviewDraftStore
 {
     public const int MaxDraftBytes = 128 * 1024;
-    public const int MaxDraftList = 50;
 
     private static readonly JsonSerializerOptions ReadOptions =
         new(JsonSerializerDefaults.Web)
@@ -137,45 +128,6 @@ public sealed class BlobReviewDraftStore(
         {
             return null;
         }
-    }
-
-    public async Task<IReadOnlyList<StoredReviewDraft>> ListAsync(
-        int maximum,
-        CancellationToken cancellationToken)
-    {
-        if (maximum is < 1 or > MaxDraftList)
-        {
-            throw new ArgumentOutOfRangeException(nameof(maximum));
-        }
-
-        var candidates = new List<(string Name, DateTimeOffset Modified)>();
-        await foreach (BlobItem item in container
-            .GetBlobsAsync(
-                traits: BlobTraits.None,
-                states: BlobStates.None,
-                prefix: "drafts/",
-                cancellationToken: cancellationToken)
-            .WithCancellation(cancellationToken))
-        {
-            if (item.Properties.LastModified is DateTimeOffset modified)
-            {
-                candidates.Add((item.Name, modified));
-            }
-        }
-
-        var results = new List<StoredReviewDraft>(maximum);
-        foreach ((string name, DateTimeOffset modified) in candidates
-            .OrderByDescending(value => value.Modified)
-            .ThenBy(value => value.Name, StringComparer.Ordinal)
-            .Take(maximum))
-        {
-            ReviewDraft draft = await ReadDraftAsync(
-                container.GetBlobClient(name),
-                cancellationToken);
-            results.Add(new StoredReviewDraft(draft, modified));
-        }
-
-        return results;
     }
 
     private static async Task<bool> UploadIfAbsentAsync(

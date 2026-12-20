@@ -396,6 +396,7 @@ class BuildBoundaryTests(unittest.TestCase):
             ROOT / "src/ScopeController/ScopeController.csproj",
             ROOT / "src/Librarian/Librarian.csproj",
             ROOT / "src/Registrar/Registrar.csproj",
+            ROOT / "src/Console/Console.csproj",
         ):
             self.assertEqual(
                 validate_evaluated_project(project), []

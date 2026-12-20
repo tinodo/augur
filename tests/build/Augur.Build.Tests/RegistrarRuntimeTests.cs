@@ -110,77 +110,6 @@ public sealed class RegistrarRuntimeTests
                 "contentHash"));
     }
 
-    [Fact]
-    public async Task OperatorSmokeCreatesARealSyntheticHeraldEvent()
-    {
-        var queues = new MemoryQueueService();
-        var store = new MemoryDraftStore();
-        var registrar = new RegistrarService(
-            new MonitoringCandidateParser(),
-            new ReviewDraftFactory(),
-            store);
-        var service = new OperatorService(
-            registrar,
-            queues,
-            new OperatorSmokeEventFactory(),
-            new FixedTimeProvider(
-                DateTimeOffset.Parse("2026-12-19T17:30:45Z")));
-
-        OperatorSmokeResult result =
-            await service.SubmitSmokeEventAsync(
-                CancellationToken.None);
-
-        Assert.Equal(
-            AzureRuntimeQueueService.HeraldEvents,
-            result.Queue);
-        Assert.Equal(
-            "operator-smoke-202612191730",
-            result.EventId);
-        Assert.Single(queues.SentMessages);
-        Augur.Brain.HeraldParseResult parsed =
-            new Augur.Brain.HeraldEventParser()
-                .Parse(queues.SentMessages[0]);
-        Assert.True(parsed.IsValid, parsed.RejectionReason);
-        Assert.NotNull(parsed.Candidate);
-        Assert.Equal("upsert", parsed.Candidate.ProposedOperation);
-    }
-
-    [Fact]
-    public async Task OperatorSnapshotExposesBoundedQueuesAndDrafts()
-    {
-        var queues = new MemoryQueueService();
-        var store = new MemoryDraftStore();
-        var registrar = new RegistrarService(
-            new MonitoringCandidateParser(),
-            new ReviewDraftFactory(),
-            store);
-        string candidateJson = JsonSerializer.Serialize(
-            new Augur.Brain.HeraldEventParser().Parse(
-                RuntimeFixtures.HeraldChangedEvent()).Candidate,
-            new JsonSerializerOptions(JsonSerializerDefaults.Web));
-        await registrar.RegisterAsync(
-            candidateJson,
-            CancellationToken.None);
-        var service = new OperatorService(
-            registrar,
-            queues,
-            new OperatorSmokeEventFactory(),
-            new FixedTimeProvider(
-                DateTimeOffset.Parse("2026-12-19T17:30:45Z")));
-
-        OperatorSnapshot snapshot =
-            await service.GetSnapshotAsync(
-                CancellationToken.None);
-
-        Assert.Equal(WorkerIdentity.Name, snapshot.Worker);
-        Assert.Equal(2, snapshot.Queues.Count);
-        Assert.Single(snapshot.Drafts);
-        Assert.Equal("awaiting_approval", snapshot.Drafts[0].Status);
-        Assert.DoesNotContain(
-            RuntimeFixtures.SubscriptionId,
-            JsonSerializer.Serialize(snapshot));
-    }
-
     private sealed class MemoryDraftStore : IReviewDraftStore
     {
         public Dictionary<string, ReviewDraft> Items { get; } = new(
@@ -219,57 +148,6 @@ public sealed class RegistrarRuntimeTests
                 $"{draftId}:{version}",
                 out ReviewDraft? value);
             return Task.FromResult(value);
-        }
-
-        public Task<IReadOnlyList<StoredReviewDraft>> ListAsync(
-            int maximum,
-            CancellationToken cancellationToken)
-        {
-            IReadOnlyList<StoredReviewDraft> values = Items.Values
-                .OrderByDescending(item => item.Operation.ObservedAt)
-                .Take(maximum)
-                .Select(item => new StoredReviewDraft(
-                    item,
-                    DateTimeOffset.Parse(item.Operation.ObservedAt)))
-                .ToArray();
-            return Task.FromResult(values);
-        }
-    }
-
-    private sealed class MemoryQueueService : IRuntimeQueueService
-    {
-        public List<string> SentMessages { get; } = [];
-
-        public Task<IReadOnlyList<OperatorQueueStatus>>
-            GetStatusAsync(CancellationToken cancellationToken)
-        {
-            IReadOnlyList<OperatorQueueStatus> queues =
-            [
-                new(AzureRuntimeQueueService.HeraldEvents, 0),
-                new(AzureRuntimeQueueService.MonitoringCandidates, 0),
-            ];
-            return Task.FromResult(queues);
-        }
-
-        public Task SendAsync(
-            string queueName,
-            string message,
-            CancellationToken cancellationToken)
-        {
-            Assert.Equal(
-                AzureRuntimeQueueService.HeraldEvents,
-                queueName);
-            SentMessages.Add(message);
-            return Task.CompletedTask;
-        }
-    }
-
-    private sealed class FixedTimeProvider(DateTimeOffset utcNow)
-        : TimeProvider
-    {
-        public override DateTimeOffset GetUtcNow()
-        {
-            return utcNow;
         }
     }
 }

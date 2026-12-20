@@ -28,6 +28,7 @@ PROJECTS = (
     ROOT / "src/ScopeController/ScopeController.csproj",
     ROOT / "src/Librarian/Librarian.csproj",
     ROOT / "src/Registrar/Registrar.csproj",
+    ROOT / "src/Console/Console.csproj",
 )
 LOCKS = (
     ROOT / "src/Brain/packages.lock.json",
@@ -35,6 +36,7 @@ LOCKS = (
     ROOT / "src/ScopeController/packages.lock.json",
     ROOT / "src/Librarian/packages.lock.json",
     ROOT / "src/Registrar/packages.lock.json",
+    ROOT / "src/Console/packages.lock.json",
     ROOT / "tests/build/Augur.Build.Tests/packages.lock.json",
 )
 EXPECTED_SOLUTION_PROJECTS = {
@@ -43,6 +45,7 @@ EXPECTED_SOLUTION_PROJECTS = {
     "src/ScopeController/ScopeController.csproj",
     "src/Librarian/Librarian.csproj",
     "src/Registrar/Registrar.csproj",
+    "src/Console/Console.csproj",
     "tests/build/Augur.Build.Tests/Augur.Build.Tests.csproj",
 }
 EXPECTED_CONTRACT_SHA256 = (
@@ -139,6 +142,7 @@ ALLOWED_CHANGE_PREFIXES = (
     "src/ScopeController/",
     "src/Librarian/",
     "src/Registrar/",
+    "src/Console/",
     "iac/runtime/",
     ".github/workflows/",
     "tools/ci/",

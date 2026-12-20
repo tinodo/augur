@@ -29,6 +29,31 @@ unexpected destructive Azure changes, redacts command output, verifies package
 hashes and checks the live runtime before reporting success. Release approval
 remains manual.
 
+## Operator console
+
+The operator console is a separate Function app with its own managed identity.
+It stays closed until an owner turns it on and lists the people who may use it:
+
+- Microsoft Entra ID built-in authentication protects every route, and sign-in
+  requires an explicit user assignment. The app also checks the signed-in
+  object identifier against its own allow list, and it fails closed when that
+  list is empty or authentication is off.
+- The app registration holds no secret. The console's managed identity is its
+  only credential.
+- The managed identity can read the review draft container, the Herald archive
+  container and four named queues (depth and failed messages), and it can send
+  to the `herald-events` queue. It has no role on scopes, evidence, approvals,
+  the Hands settings or any Azure Monitor resource. Apart from full access to
+  its own deployment-and-state Storage account, each role assignment is scoped
+  to one container or queue, never to an Augur or Herald Storage account.
+- The only state-changing call sends one synthetic, clearly labelled event. It
+  requires a same-origin request, a custom header and an explicit confirmation
+  header, and it is limited to one event every 30 seconds.
+- Pages are served with a strict content security policy, and the console
+  never reads or shows secrets or keys.
+- The Azure Monitor workbook reads telemetry with the viewer's own permissions
+  and grants nothing to any worker.
+
 Before a push, run:
 
 ```text

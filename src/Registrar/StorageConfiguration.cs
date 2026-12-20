@@ -1,6 +1,5 @@
 using Azure.Core;
 using Azure.Storage.Blobs;
-using Azure.Storage.Queues;
 using Microsoft.Extensions.Configuration;
 
 namespace Augur.Registrar;
@@ -50,34 +49,6 @@ internal static class BlobClientFactory
             .GetBlobContainerClient(containerName);
     }
 
-    public static QueueServiceClient CreateQueueService(
-        IConfiguration configuration,
-        TokenCredential credential)
-    {
-        string endpoint =
-            configuration["AugurStorage:queueServiceUri"] ?? string.Empty;
-        if (!Uri.TryCreate(endpoint, UriKind.Absolute, out Uri? uri)
-            || uri.Scheme != Uri.UriSchemeHttps
-            || !string.IsNullOrEmpty(uri.UserInfo)
-            || !uri.IsDefaultPort
-            || !IsPermittedQueueHost(uri.Host)
-            || uri.AbsolutePath != "/"
-            || !string.IsNullOrEmpty(uri.Query)
-            || !string.IsNullOrEmpty(uri.Fragment))
-        {
-            throw new InvalidOperationException(
-                "A canonical HTTPS Queue service endpoint is required.");
-        }
-
-        return new QueueServiceClient(
-            uri,
-            credential,
-            new QueueClientOptions
-            {
-                MessageEncoding = QueueMessageEncoding.None,
-            });
-    }
-
     private static bool IsPermittedHost(string host)
     {
         return host.EndsWith(
@@ -88,19 +59,6 @@ internal static class BlobClientFactory
                 StringComparison.OrdinalIgnoreCase)
             || host.EndsWith(
                 ".blob.core.chinacloudapi.cn",
-                StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool IsPermittedQueueHost(string host)
-    {
-        return host.EndsWith(
-                ".queue.core.windows.net",
-                StringComparison.OrdinalIgnoreCase)
-            || host.EndsWith(
-                ".queue.core.usgovcloudapi.net",
-                StringComparison.OrdinalIgnoreCase)
-            || host.EndsWith(
-                ".queue.core.chinacloudapi.cn",
                 StringComparison.OrdinalIgnoreCase);
     }
 }
