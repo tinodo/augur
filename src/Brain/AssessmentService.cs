@@ -165,6 +165,7 @@ public sealed class AssessmentService(
     IArmReader arm,
     IRuleLedger ledger,
     IProposalStore proposals,
+    ClassService classes,
     KnowledgeService knowledge,
     Backtester backtester,
     ProposalFactory factory,
@@ -259,10 +260,18 @@ public sealed class AssessmentService(
             return new AssessmentResult(AssessmentOutcome.NoMetrics);
         }
 
+        ResourceClass resourceClass;
         KnowledgeRecord learned;
         try
         {
-            learned = await knowledge.GetAsync(catalog, cancellationToken);
+            resourceClass = await classes.ReadAsync(
+                message.AzureResourceId,
+                target.ResourceType,
+                cancellationToken);
+            learned = await knowledge.GetAsync(
+                catalog,
+                resourceClass,
+                cancellationToken);
         }
         catch (ModelBudgetExhaustedException)
         {
@@ -286,7 +295,7 @@ public sealed class AssessmentService(
         }
 
         bool tooNoisy = false;
-        (KnowledgeSignal Signal, BacktestResult Test)? untested = null;
+        SignalAnalysis? untested = null;
         foreach (KnowledgeSignal signal in learned.Signals)
         {
             CatalogEntry? entry = catalog.Find(signal.Metric);
@@ -295,17 +304,23 @@ public sealed class AssessmentService(
                 continue;
             }
 
-            BacktestResult test = await backtester.RunAsync(
+            SignalAnalysis analysis = await backtester.AnalyzeAsync(
                 message.AzureResourceId,
                 signal,
+                entry,
                 catalog.GrainOf(entry),
                 cancellationToken);
+            BacktestResult test = analysis.Test;
             if (!test.Passed)
             {
                 tooNoisy |= test.Reason == "would_fire_too_often";
-                if (test.Reason == "not_enough_history")
+                // Only a level that has a meaning of its own can be offered
+                // without a replay. A measured level that could not be
+                // measured has no number to offer.
+                if (test.Reason == "not_enough_history"
+                    && signal.Form == ThresholdForms.Fixed)
                 {
-                    untested ??= (signal, test);
+                    untested ??= analysis;
                 }
 
                 continue;
@@ -314,8 +329,8 @@ public sealed class AssessmentService(
             BuiltProposal built = factory.CreateUpsert(
                 target,
                 learned,
-                signal,
-                test,
+                resourceClass,
+                analysis,
                 message.SourceEventId,
                 now);
             return await PublishAsync(built, target, now, cancellationToken);
@@ -329,8 +344,8 @@ public sealed class AssessmentService(
             BuiltProposal offered = factory.CreateUpsert(
                 target,
                 learned,
-                fallback.Signal,
-                fallback.Test,
+                resourceClass,
+                fallback,
                 message.SourceEventId,
                 now);
             return await PublishAsync(offered, target, now, cancellationToken);

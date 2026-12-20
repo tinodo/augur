@@ -585,11 +585,13 @@ html[data-theme="dark"] {
               <span class="card-number">3</span>
               <h3>Propose, approve, create</h3>
               <p>
-                Brain asks a model once per resource type which metric is worth
-                watching, tests the rule against the resource's last day of
-                metrics and writes a proposal. You approve it in the console,
-                and Hands creates exactly that alert rule. Invalid or
-                incomplete authority is rejected.
+                Brain asks a model which metric is worth watching, once per
+                resource type and size class. It measures what is normal for
+                the resource from up to 14 days of its own metrics, tests the
+                rule on history it did not use to choose the level and writes a
+                proposal. You approve it in the console, and Hands creates
+                exactly that alert rule. Invalid or incomplete authority is
+                rejected.
               </p>
             </article>
           </div>

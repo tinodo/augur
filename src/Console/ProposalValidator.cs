@@ -752,6 +752,90 @@ public sealed class ProposalValidator(AutopilotOptions options)
                 "just before it deletes the rule.";
         }
 
+        var parts = new List<string>();
+        string? basis = BasisText(context);
+        if (basis is not null)
+        {
+            parts.Add(basis);
+        }
+
+        parts.Add(ReplayText(context, basis is not null));
+        string? facts = ClassText(context);
+        if (facts is not null)
+        {
+            parts.Add(facts);
+        }
+
+        return string.Join(' ', parts);
+    }
+
+    // Where the level of the rule comes from, next to the number: measured
+    // from this resource's own history, or a level that has a meaning of its
+    // own. A proposal made before levels were measured has no basis, and
+    // says nothing about one.
+    private static string? BasisText(JsonElement context)
+    {
+        if (!context.TryGetProperty("basis", out JsonElement basis)
+            || basis.ValueKind != JsonValueKind.Object
+            || !Word(basis, "form", out string form))
+        {
+            return null;
+        }
+
+        string unit = Word(basis, "unit", out string unitText)
+            ? unitText
+            : "the metric's unit";
+        if (form == "fixed")
+        {
+            return
+                "The level has a meaning of its own in this metric's unit " +
+                $"({unit}), so it is not measured.";
+        }
+
+        if (form != "baseline"
+            || !Word(basis, "statistic", out string statistic)
+            || !Number(basis, "factor", out double factor)
+            || !Number(basis, "tuningDays", out double days)
+            || !basis.TryGetProperty("stats", out JsonElement stats)
+            || stats.ValueKind != JsonValueKind.Object
+            || !Number(stats, "median", out double median)
+            || !Number(stats, "p95", out double p95)
+            || !Number(stats, "p99", out double p99)
+            || !Number(stats, "max", out double max))
+        {
+            return null;
+        }
+
+        string name = statistic switch
+        {
+            "median" => "middle value",
+            "p95" => "95th percentile",
+            "p99" => "99th percentile",
+            "max" => "highest value",
+            _ => string.Empty,
+        };
+        double chosen = statistic switch
+        {
+            "median" => median,
+            "p95" => p95,
+            "p99" => p99,
+            _ => max,
+        };
+        if (name.Length == 0)
+        {
+            return null;
+        }
+
+        return
+            $"Measured on {Period(days * 24)} of this resource's own " +
+            $"history ({unit}): middle {Plain(median)}, 95th percentile " +
+            $"{Plain(p95)}, 99th percentile {Plain(p99)}, highest " +
+            $"{Plain(max)}. The level is {Plain(factor)} times the {name} " +
+            $"({Plain(chosen)}).";
+    }
+
+    private static string ReplayText(JsonElement context, bool measured)
+    {
         if (!context.TryGetProperty("backtest", out JsonElement test)
             || test.ValueKind != JsonValueKind.Object
             || !Int(test, "windows", out long windows)
@@ -762,18 +846,99 @@ public sealed class ProposalValidator(AutopilotOptions options)
             return "No metric history was available to check this against.";
         }
 
+        // Proposals made before the replay was longer say nothing of its
+        // length, and it was 24 hours.
+        string period = Period(
+            Number(test, "hours", out double hours) && hours > 0
+                ? hours
+                : 24);
         if (withData < Math.Min(windows, 6))
         {
             return
-                "There was too little metric history in the last 24 hours " +
+                $"There was too little metric history in the last {period} " +
                 $"to test this rule ({withData} of {windows} checks had " +
                 "data).";
         }
 
-        return
-            $"Over the last 24 hours this would have fired {fired} " +
-            $"{(fired == 1 ? "time" : "times")} in {withData} checks " +
-            "that had data.";
+        string times = fired == 1 ? "time" : "times";
+        return measured
+            ? $"In the last {period}, which were not used to choose the " +
+                $"level, this would have fired {fired} {times} in " +
+                $"{withData} checks that had data."
+            : $"Over the last {period} this would have fired {fired} " +
+                $"{times} in {withData} checks that had data.";
+    }
+
+    private static string? ClassText(JsonElement context)
+    {
+        if (!context.TryGetProperty("class", out JsonElement facts)
+            || facts.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        var items = new List<string>();
+        foreach (JsonElement fact in facts.EnumerateArray().Take(2))
+        {
+            if (fact.ValueKind == JsonValueKind.Object
+                && Word(fact, "property", out string property)
+                && Word(fact, "value", out string value))
+            {
+                items.Add($"{property} = {value}");
+            }
+        }
+
+        return items.Count == 0
+            ? null
+            : "Size or tier this was made for: " +
+                string.Join(", ", items) + ".";
+    }
+
+    private static string Period(double hours)
+    {
+        return hours >= 48
+            ? $"{Math.Round(hours / 24, 1).ToString("0.#", CultureInfo.InvariantCulture)} days"
+            : $"{Math.Round(hours).ToString("0", CultureInfo.InvariantCulture)} hours";
+    }
+
+    // A number as people read it, with a few digits and no exponent.
+    private static string Plain(double value)
+    {
+        return double.IsFinite(value)
+            ? Math.Round(value, 4).ToString("0.####", CultureInfo.InvariantCulture)
+            : "0";
+    }
+
+    // A short plain word or two, with only the characters a name, a unit or a
+    // size is written in, so nothing else from a proposal reaches the screen.
+    private static bool Word(JsonElement element, string name, out string text)
+    {
+        text = string.Empty;
+        if (!element.TryGetProperty(name, out JsonElement value)
+            || value.ValueKind != JsonValueKind.String
+            || value.GetString() is not { Length: > 0 and <= 48 } raw
+            || !Regex.IsMatch(
+                raw,
+                "^[A-Za-z0-9][A-Za-z0-9._ /-]*$",
+                RegexOptions.CultureInvariant))
+        {
+            return false;
+        }
+
+        text = raw;
+        return true;
+    }
+
+    private static bool Number(
+        JsonElement element,
+        string name,
+        out double value)
+    {
+        value = 0;
+        return element.TryGetProperty(name, out JsonElement number)
+            && number.ValueKind == JsonValueKind.Number
+            && number.TryGetDouble(out value)
+            && double.IsFinite(value);
     }
 
     private static string Text(

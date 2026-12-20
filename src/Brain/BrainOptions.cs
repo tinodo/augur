@@ -165,7 +165,7 @@ public sealed record BrainOptions(
                 "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
                 RegexOptions.CultureInvariant)
             ? value
-            : "epoch:2";
+            : "epoch:3";
     }
 
     private static int Bounded(

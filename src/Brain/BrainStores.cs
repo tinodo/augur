@@ -269,9 +269,72 @@ public sealed class BlobProposalStore(BlobContainerClient container)
 public sealed class BlobKnowledgeStore(
     BlobContainerClient container,
     BrainOptions options)
-    : IKnowledgeStore, IModelBudget
+    : IKnowledgeStore, IClassStore, IModelBudget
 {
     private const int Attempts = 5;
+
+    public async Task<int> CountAsync(
+        string typePrefix,
+        CancellationToken cancellationToken)
+    {
+        int count = 0;
+        await foreach (BlobItem item in container.GetBlobsAsync(
+            BlobTraits.None,
+            BlobStates.None,
+            $"records/knowledge-{typePrefix}-",
+            cancellationToken))
+        {
+            _ = item;
+            count++;
+            if (count >= KnowledgeService.MaximumClasses)
+            {
+                break;
+            }
+        }
+
+        return count;
+    }
+
+    public async Task<ClassProjection?> GetProjectionAsync(
+        string id,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            BlobDownloadResult download = (await container
+                .GetBlobClient($"projections/{id}.json")
+                .DownloadContentAsync(cancellationToken)).Value;
+            return JsonSerializer.Deserialize<ClassProjection>(
+                download.Content.ToMemory().Span,
+                RuntimeJsonOptions.Web);
+        }
+        catch (RequestFailedException exception)
+            when (exception.Status == 404)
+        {
+            return null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    // A projection is written over an earlier one that chose nothing, so a
+    // type that was refused once can be asked about again after a day.
+    public async Task PutProjectionAsync(
+        ClassProjection projection,
+        CancellationToken cancellationToken)
+    {
+        await container
+            .GetBlobClient($"projections/{projection.Id}.json")
+            .UploadAsync(
+                BinaryData.FromBytes(
+                    JsonSerializer.SerializeToUtf8Bytes(
+                        projection,
+                        RuntimeJsonOptions.Web)),
+                overwrite: true,
+                cancellationToken);
+    }
 
     public async Task<KnowledgeRecord?> GetAsync(
         string id,

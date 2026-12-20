@@ -7,15 +7,41 @@ public sealed record BacktestResult(
     bool Passed,
     string Reason);
 
-// Replays the proposed rule over the last day of the resource's own metric
-// history, so the owner sees how often it would have fired, and a rule that
-// would be silent or constantly firing is never offered.
+// Where a level came from, kept with the proposal so the person who approves
+// it sees the basis next to the number: the form, the statistic and factor
+// the model chose, what was measured and over how long, and how long the
+// replay that was not used to choose it ran.
+public sealed record SignalBasis(
+    string Form,
+    string Statistic,
+    decimal Factor,
+    string Unit,
+    double TuningDays,
+    double ReplayHours,
+    BaselineStats? Stats);
+
+public sealed record SignalAnalysis(
+    KnowledgeSignal Signal,
+    BacktestResult Test,
+    SignalBasis Basis);
+
+// Looks at the last two weeks of the resource's own metric history. For a
+// level that is measured, the history is split in two: the older part says
+// what is normal and the newer part, which did not shape the level, is where
+// the rule is replayed, so the owner sees how often it would have fired and a
+// rule that would be silent or constantly firing is never offered. A level
+// that has a meaning of its own is replayed over all of it.
 public sealed class Backtester(IArmReader arm, TimeProvider timeProvider)
 {
-    public static readonly TimeSpan History = TimeSpan.FromHours(24);
+    public static readonly TimeSpan History = TimeSpan.FromDays(14);
 
+    // The newer part is a share of the history there is, between these.
+    public static readonly TimeSpan MinimumReplay = TimeSpan.FromHours(6);
+    public static readonly TimeSpan MaximumReplay = TimeSpan.FromDays(4);
+
+    private const double ReplayShare = 0.3;
     private const int MinimumWindowsWithData = 6;
-    private const int MaximumPoints = 500;
+    private const int MaximumPoints = 5_000;
 
     private static readonly TimeSpan[] Grains =
     [
@@ -29,9 +55,10 @@ public sealed class Backtester(IArmReader arm, TimeProvider timeProvider)
         TimeSpan.FromDays(1),
     ];
 
-    public async Task<BacktestResult> RunAsync(
+    public async Task<SignalAnalysis> AnalyzeAsync(
         string azureResourceId,
         KnowledgeSignal signal,
+        CatalogEntry entry,
         TimeSpan smallestGrain,
         CancellationToken cancellationToken)
     {
@@ -54,7 +81,109 @@ public sealed class Backtester(IArmReader arm, TimeProvider timeProvider)
             end,
             grain,
             cancellationToken);
-        return Evaluate(points, signal, window, frequency, start, end);
+        return Analyze(
+            points,
+            signal,
+            entry.Unit,
+            window,
+            frequency,
+            start,
+            end);
+    }
+
+    public static SignalAnalysis Analyze(
+        IReadOnlyList<MetricPoint> points,
+        KnowledgeSignal signal,
+        string unit,
+        TimeSpan window,
+        TimeSpan frequency,
+        DateTimeOffset start,
+        DateTimeOffset end)
+    {
+        if (signal.Form != ThresholdForms.Baseline)
+        {
+            return new SignalAnalysis(
+                signal,
+                Evaluate(points, signal, window, frequency, start, end),
+                new SignalBasis(
+                    ThresholdForms.Fixed,
+                    "none",
+                    0,
+                    unit,
+                    0,
+                    (end - start).TotalHours,
+                    null));
+        }
+
+        // Only the history there is counts: a resource younger than the
+        // whole stretch is measured on what it has.
+        DateTimeOffset? first = points
+            .Where(point => point.Value is not null)
+            .Select(point => (DateTimeOffset?)point.Time)
+            .Min();
+        if (first is null)
+        {
+            return Unmeasured(signal, unit, 0, 0, "not_enough_history");
+        }
+
+        DateTimeOffset tuningStart = first.Value > start ? first.Value : start;
+        TimeSpan replay = Clamp(
+            (end - tuningStart) * ReplayShare,
+            MinimumReplay,
+            MaximumReplay);
+        DateTimeOffset split = end - replay;
+        BaselineStats stats = Baselines.Measure(
+            WindowSeries.Values(
+                points,
+                signal.Aggregation,
+                window,
+                frequency,
+                tuningStart,
+                split));
+        if (!Baselines.IsEnough(stats))
+        {
+            return Unmeasured(
+                signal,
+                unit,
+                stats.Windows,
+                stats.WithData,
+                "not_enough_history");
+        }
+
+        decimal? level = Baselines.Resolve(
+            stats,
+            signal.Statistic,
+            signal.Factor,
+            signal.Operator,
+            unit);
+        if (level is null)
+        {
+            return Unmeasured(
+                signal,
+                unit,
+                stats.Windows,
+                stats.WithData,
+                "no_usable_level");
+        }
+
+        KnowledgeSignal resolved = signal with { Threshold = level.Value };
+        return new SignalAnalysis(
+            resolved,
+            Evaluate(
+                points,
+                resolved,
+                window,
+                frequency,
+                split - window,
+                end),
+            new SignalBasis(
+                ThresholdForms.Baseline,
+                signal.Statistic,
+                signal.Factor,
+                unit,
+                (split - tuningStart).TotalDays,
+                replay.TotalHours,
+                stats));
     }
 
     public static BacktestResult Evaluate(
@@ -65,25 +194,25 @@ public sealed class Backtester(IArmReader arm, TimeProvider timeProvider)
         DateTimeOffset start,
         DateTimeOffset end)
     {
-        int windows = 0;
+        IReadOnlyList<double?> values = WindowSeries.Values(
+            points,
+            signal.Aggregation,
+            window,
+            frequency,
+            start,
+            end);
+        int windows = values.Count;
         int withData = 0;
         int fired = 0;
-        for (DateTimeOffset at = start + window; at <= end; at += frequency)
+        foreach (double? value in values)
         {
-            windows++;
-            double[] values = points
-                .Where(point => point.Value is not null
-                    && point.Time > at - window
-                    && point.Time <= at)
-                .Select(point => point.Value!.Value)
-                .ToArray();
-            if (values.Length == 0)
+            if (value is null)
             {
                 continue;
             }
 
             withData++;
-            if (Compare(Aggregate(values, signal.Aggregation), signal))
+            if (Compare(value.Value, signal))
             {
                 fired++;
             }
@@ -113,15 +242,34 @@ public sealed class Backtester(IArmReader arm, TimeProvider timeProvider)
         return new BacktestResult(windows, withData, fired, true, "passed");
     }
 
-    private static double Aggregate(double[] values, string aggregation)
+    private static SignalAnalysis Unmeasured(
+        KnowledgeSignal signal,
+        string unit,
+        int windows,
+        int withData,
+        string reason)
     {
-        return aggregation switch
-        {
-            "Minimum" => values.Min(),
-            "Maximum" => values.Max(),
-            "Average" => values.Average(),
-            _ => values.Sum(),
-        };
+        return new SignalAnalysis(
+            signal,
+            new BacktestResult(windows, withData, 0, false, reason),
+            new SignalBasis(
+                ThresholdForms.Baseline,
+                signal.Statistic,
+                signal.Factor,
+                unit,
+                0,
+                0,
+                null));
+    }
+
+    private static TimeSpan Clamp(
+        TimeSpan value,
+        TimeSpan minimum,
+        TimeSpan maximum)
+    {
+        return value < minimum
+            ? minimum
+            : value > maximum ? maximum : value;
     }
 
     private static bool Compare(double value, KnowledgeSignal signal)

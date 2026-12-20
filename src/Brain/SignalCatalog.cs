@@ -92,18 +92,33 @@ public sealed class SignalCatalog
 
     public string ToPromptJson()
     {
+        return ToPromptJson(ResourceClass.Unknown);
+    }
+
+    // What the model is shown: the metrics Azure publishes for the type and,
+    // when the resource's class is known, the bounded facts that make it up.
+    // Never a name, an identifier or a measured value.
+    public string ToPromptJson(ResourceClass resourceClass)
+    {
+        var prompt = new Dictionary<string, object>
+        {
+            ["resourceType"] = ResourceType,
+        };
+        if (resourceClass.IsKnown)
+        {
+            prompt["classFacts"] = resourceClass.Facts.Select(
+                fact => new { property = fact.Path, value = fact.Value });
+        }
+
+        prompt["metrics"] = Entries.Select(entry => new
+        {
+            name = entry.Name,
+            unit = entry.Unit,
+            aggregations = entry.Aggregations,
+            smallestTimeGrain = entry.SmallestGrain,
+        });
         return JsonSerializer.Serialize(
-            new
-            {
-                resourceType = ResourceType,
-                metrics = Entries.Select(entry => new
-                {
-                    name = entry.Name,
-                    unit = entry.Unit,
-                    aggregations = entry.Aggregations,
-                    smallestTimeGrain = entry.SmallestGrain,
-                }),
-            },
+            prompt,
             new JsonSerializerOptions(JsonSerializerDefaults.Web));
     }
 

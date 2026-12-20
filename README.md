@@ -2,8 +2,9 @@
 
 Augur turns canonical Herald resource-change events into reviewable Azure
 monitoring proposals. It looks at each resource, asks a model which metric is
-worth watching, tests the resulting alert rule against the resource's last day
-of metrics, and shows the proposal in its operator console. **Nothing is
+worth watching, measures what is normal for that resource from its own metric
+history, tests the resulting alert rule on history it did not use to choose the
+level, and shows the proposal in its operator console. **Nothing is
 created until you approve it**; after you do, Augur creates that one alert
 rule in Azure.
 
@@ -21,8 +22,11 @@ and private data endpoints.
 - Create bounded monitoring candidates without static resource-kind rules.
 - Persist versioned review drafts for authenticated retrieval.
 - Propose one metric alert rule per resource. A model is asked once per
-  resource type and metric catalog, never per resource, and sees only the
-  resource type and the metric names Azure publishes for it.
+  resource type and once per size or tier class, never per resource. It sees
+  only the resource type, the metric names Azure publishes for it and a short
+  redacted list of the resource's size and tier settings. A level with no fixed
+  meaning is measured from the resource's own history; the model never states
+  it.
 - Create or remove an alert rule only after the owner approves that exact
   change in the operator console. The approval is recorded where only the
   console can write, and the executor carries out exactly what it records.
@@ -40,7 +44,8 @@ and private data endpoints.
    hours, and when you choose **Check resources now**. Under **Waiting for
    your approval** each proposal shows the resource, the condition in plain
    words (for example, "Total Transactions is above 80 over 15 minutes"), why,
-   how often it would have fired in the last 24 hours, and about what it costs
+   what the level was measured from, how often it would have fired on recent
+   days that were not used to choose it, and about what it costs
    (a rule is roughly ten US cents a month).
 3. Choose **Review** to see the exact request, then **Approve**. To approve
    several, select them and choose **Approve selected** (at most 25 at a time).
@@ -104,7 +109,9 @@ another team's resources. A person who is in no route sees nothing.
 Add a team's group with `--allow-group <object id>` when you run the setup
 script, so its direct members can sign in. A route can only name a group that
 the console admits this way, and a group that is taken off the list stops
-nominating at once.
+nominating at once. Allowing a group turns on a group lookup in the built-in
+sign-in that may need an extra Microsoft Graph right; that path has not been
+tried live, so try it with one person before you rely on it.
 
 ## Who is told
 
@@ -165,6 +172,40 @@ test, and changing the address means testing again. The test cannot show who
 else in your tenant may start the flow: that is the "specific users" setting you
 make in the flow. A webhook card cannot be updated or withdrawn, and the flow
 belongs to the person who created it, so give it a co-owner.
+
+## How Augur learns
+
+Augur starts out knowing nothing about your resources and learns only from what
+Azure itself says about them. It does not yet learn from your approvals and
+rejections.
+
+- **What kind of resource this is.** It reads a short, redacted list of a
+  resource's size and tier settings (for example its SKU name) from Azure
+  Resource Graph. A model, asked once per resource type, picks which of those
+  settings change what normal looks like. Resources of one type that differ in
+  those settings are different classes (at most 32 per type) and each class
+  gets its own answer. A resource whose settings Augur may not read stays
+  unclassified. Identifiers, addresses, dates, secrets and long values never
+  reach the model.
+- **What is normal for this resource.** A level with a fixed meaning, such as a
+  percentage, may come from the model. For anything else, such as a count or a
+  byte rate, the model only chooses the form of the rule: above or below the
+  resource's middle, 95th or 99th percentile or highest value, times a factor.
+  Augur measures the level itself from up to 14 days of that resource's own
+  metrics and rounds it to four digits. It needs 48 windows with data first;
+  until then it proposes nothing for that metric and looks again in two hours.
+- **Whether the rule would have worked.** Augur chooses the level on the older
+  part of that history, replays the rule on the newer part, which it did not
+  use (between 6 hours and 4 days), and shows how often the rule would have
+  fired.
+
+Every proposal shows what its level was measured on, so you can judge it
+yourself.
+
+Not built yet: reading the published limits of a size from Microsoft
+documentation (for example the network bandwidth of a virtual machine size),
+learning from your approvals and rejections, and noticing that a resource
+changed size or tier and proposing a new level for it.
 
 ## Observe the running system
 
