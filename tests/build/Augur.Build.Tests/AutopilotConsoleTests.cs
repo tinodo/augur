@@ -655,13 +655,22 @@ internal static class ProposalFixture
 
     public static AutopilotOptions Options(
         long allowance = 5_000_000,
-        string[]? approvers = null)
+        string[]? approvers = null,
+        string[]? admitted = null)
     {
         return new AutopilotOptions(
             RulesGroup,
             [RuntimeFixtures.ResourceGroupId],
             allowance,
-            approvers ?? [OwnerId]);
+            approvers ?? [OwnerId],
+            admitted is null
+                ? null
+                : new DestinationRules(
+                    [],
+                    [],
+                    new HashSet<string>(
+                        admitted,
+                        StringComparer.OrdinalIgnoreCase)));
     }
 
     public static string OtherResourceId(string name)
@@ -958,6 +967,10 @@ internal sealed class AutopilotWorld
 
     public List<string> Dispatched { get; } = [];
 
+    public bool FailAudit { get; set; }
+
+    public HashSet<string> FailApprovalFor { get; } = [];
+
     public int Assessments { get; private set; }
 
     public int RequestWrites { get; private set; }
@@ -1008,11 +1021,20 @@ internal sealed class AutopilotWorld
         return Service(new MutableClock(now));
     }
 
-    public AutopilotService Service(TimeProvider clock)
+    public AutopilotService Service(
+        TimeProvider clock,
+        IRouteStore? routes = null,
+        IApprovalSignIn? signIn = null,
+        EntitlementChecker? entitlement = null,
+        DestinationRules? destinations = null)
     {
-        AutopilotOptions options = configured
-            ? ProposalFixture.Options(allowance, approvers)
-            : new AutopilotOptions(string.Empty, [], allowance);
+        AutopilotOptions options =
+            new(string.Empty, [], allowance);
+        if (configured)
+        {
+            options = ProposalFixture.Options(allowance, approvers);
+            options = options with { Destinations = destinations };
+        }
         return new AutopilotService(
             this,
             this,
@@ -1023,7 +1045,10 @@ internal sealed class AutopilotWorld
             options,
             new PortalLinks(null, null, null),
             clock,
-            NullLogger<AutopilotService>.Instance);
+            NullLogger<AutopilotService>.Instance,
+            routes,
+            signIn,
+            entitlement);
     }
 
     public Hands.ApprovedOperationRunner Runner(
@@ -1114,6 +1139,11 @@ internal sealed class AutopilotWorld
         string operationHash,
         CancellationToken cancellationToken)
     {
+        if (FailApprovalFor.Contains(approvalId))
+        {
+            throw new Azure.RequestFailedException("the store is down");
+        }
+
         if (Approvals.TryGetValue(approvalId, out byte[]? existing))
         {
             using JsonDocument document = JsonDocument.Parse(existing);
@@ -1135,7 +1165,12 @@ internal sealed class AutopilotWorld
         ReadOnlyMemory<byte> audit,
         CancellationToken cancellationToken)
     {
-        Audits.TryAdd(approvalId, audit.ToArray());
+        if (FailAudit)
+        {
+            throw new Azure.RequestFailedException("the store is down");
+        }
+
+        Audits[approvalId] = audit.ToArray();
         return Task.CompletedTask;
     }
 

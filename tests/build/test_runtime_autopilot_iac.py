@@ -210,6 +210,10 @@ class EnableAutopilotScriptTests(unittest.TestCase):
         values: dict[str, object] = {
             "resource_group": "rg-first",
             "allow": [],
+            "allow_group": [],
+            "mail_domain": [],
+            "teams_host": [],
+            "notifier_principal_id": None,
             "rule_allowance_usd": 5,
             "enable_simulation": False,
             "approver": [],

@@ -62,7 +62,11 @@ static void AddAutopilot(
         configuration["Console:RulesResourceGroupId"],
         configuration["Console:EnrolledResourceGroupIds"],
         configuration["Console:RuleAllowanceMicrosUsd"],
-        configuration["Console:ApproverObjectIds"]);
+        configuration["Console:ApproverObjectIds"],
+        configuration["Console:AllowedMailDomains"],
+        configuration["Console:TeamsHosts"],
+        configuration["Console:NotifierPrincipalId"],
+        configuration["Console:AllowedObjectIds"]);
     services.AddSingleton(options);
     services.AddSingleton<ProposalValidator>();
     if (options.Configured)
@@ -70,6 +74,30 @@ static void AddAutopilot(
         BlobServiceClient state = StorageClients.BlobService(
             configuration["Console:StateBlobServiceUri"],
             credential);
+        SignInOptions signInOptions = SignInOptions.FromSettings(
+            configuration["Console:EntraAuthority"],
+            configuration["Console:EntraTenantId"],
+            configuration["Console:EntraClientId"],
+            configuration["Console:PublicHostName"],
+            configuration["Console:ArmEndpoint"]);
+        services.AddSingleton(signInOptions);
+        services.AddSingleton<ISignInStore>(
+            new BlobSignInStore(
+                state.GetBlobContainerClient(ConsoleContainers.State)));
+        services.AddSingleton<IApprovalSignIn>(
+            provider => new DelegatedSignIn(
+                signInOptions,
+                credential,
+                SignInHttp.Create(),
+                provider.GetRequiredService<ISignInStore>(),
+                TimeProvider.System));
+        services.AddSingleton(
+            new EntitlementChecker(
+                new ArmAccessClient(SignInHttp.Create(), signInOptions)));
+        services.AddSingleton<IRouteStore>(
+            new BlobRouteStore(
+                state.GetBlobContainerClient(RouteContainers.Routes),
+                TimeProvider.System));
         services.AddSingleton<IProposalReader>(
             new BlobProposalReader(
                 StorageClients.Container(

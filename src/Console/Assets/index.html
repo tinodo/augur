@@ -50,6 +50,7 @@
       <p id="ap-action" class="result" role="status"></p>
 
       <h3 id="ap-pending-title">Waiting for your approval</h3>
+      <p id="ap-howto" class="note" hidden>You approve with your own Azure rights. Pressing Approve sends you to Microsoft Entra for a moment, usually without asking for anything, so Azure can check that you may make this change.</p>
       <div class="bulk" id="ap-bulk">
         <label class="confirm">
           <input id="ap-select-all" type="checkbox">
@@ -98,10 +99,57 @@
         <li class="empty">Loading&hellip;</li>
       </ul>
 
-      <p class="note">Augur only creates and removes these rules. It does not send notifications: when a rule fires, the alert shows up in Azure Monitor.
+      <p class="note">Augur only creates and removes these rules. When a rule fires, the alert shows up in Azure Monitor and goes to the action groups your team owns.
         <a id="ap-link-alerts" href="#" target="_blank" rel="noopener noreferrer" hidden>Open fired alerts</a>
         <a id="ap-link-rules" href="#" target="_blank" rel="noopener noreferrer" hidden>Open the rules group</a>
       </p>
+    </section>
+
+    <section id="routes" class="panel" aria-label="Who is told and who approves" hidden>
+      <div class="panel-head">
+        <h2>Who is told and who approves</h2>
+        <span class="head-tools">
+          <button id="route-add" type="button" class="secondary">Add a team</button>
+          <button id="declaration-add" type="button" class="secondary">Declare what a team owns</button>
+        </span>
+      </div>
+      <p>Each team has a route: the people who may approve its monitoring changes and the places Augur tells them. A team owns the subscriptions, resource groups or resources you declare for it. A resource that no team declared can be approved by operators only. People who are named on a route see that route's proposals, rules and decisions and nobody else's; operators see everything. A message is only a pointer to this page. The decision is made here with your own Azure sign-in, and Azure must agree that you may make the change.</p>
+      <p id="routes-status" class="note" role="status"></p>
+      <p id="routes-action" class="result" role="status"></p>
+
+      <h3>Teams</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Team</th>
+              <th scope="col">Who may approve</th>
+              <th scope="col">Who is told</th>
+              <th scope="col"><span class="visually-hidden">Change</span></th>
+            </tr>
+          </thead>
+          <tbody id="routes-body">
+            <tr><td colspan="4" class="empty">Loading&hellip;</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>What each team owns</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Scope</th>
+              <th scope="col">Team</th>
+              <th scope="col">Importance</th>
+              <th scope="col"><span class="visually-hidden">Change</span></th>
+            </tr>
+          </thead>
+          <tbody id="declarations-body">
+            <tr><td colspan="4" class="empty">Loading&hellip;</td></tr>
+          </tbody>
+        </table>
+      </div>
     </section>
 
     <section class="cards" aria-label="Summary">
@@ -228,6 +276,57 @@
       <button id="approval-cancel" type="button" class="secondary">Cancel</button>
     </div>
     <p id="approval-result" class="result" role="status"></p>
+  </dialog>
+
+  <dialog id="route-dialog" aria-labelledby="route-title">
+    <div class="dialog-head">
+      <h2 id="route-title">Team</h2>
+      <button id="route-close" type="button" class="secondary">Close</button>
+    </div>
+    <div class="form">
+      <label>Short name<input id="route-key" type="text" maxlength="40" autocomplete="off"><span class="note">Lower-case letters, digits and dashes, for example payments.</span></label>
+      <label>Team name<input id="route-name" type="text" maxlength="80" autocomplete="off"></label>
+      <label>People who may approve<textarea id="route-users" rows="3" spellcheck="false"></textarea><span class="note">Object ids from Microsoft Entra, one per line. Operators can always approve.</span></label>
+      <label>Groups whose members may approve<textarea id="route-groups" rows="3" spellcheck="false"></textarea><span class="note">Object ids of groups assigned to this console in Microsoft Entra, one per line. Only direct members count.</span></label>
+      <label>Who may approve<select id="route-policy">
+        <option value="declared_with_write_access">Named people who also have write access to the resource</option>
+        <option value="operators_only">Operators only</option>
+      </select></label>
+      <label>Who is told<textarea id="route-destinations" rows="4" spellcheck="false"></textarea><span class="note">One per line: email name@domain, or teams followed by the address of a Workflows webhook.</span></label>
+      <label>Told when nobody answers<textarea id="route-backups" rows="3" spellcheck="false"></textarea><span class="note">The same format. Used when a request stays unanswered.</span></label>
+      <label>Digest every (minutes)<input id="route-digest" type="number" min="60" max="10080" value="1440"></label>
+      <label>Ask the backup after (minutes)<input id="route-escalate" type="number" min="60" max="43200" value="2880"></label>
+      <p id="route-hint" class="note"></p>
+    </div>
+    <div class="dialog-actions">
+      <button id="route-save" type="button">Save</button>
+      <button id="route-remove" type="button" class="secondary">Remove this team</button>
+      <button id="route-cancel" type="button" class="secondary">Cancel</button>
+    </div>
+    <p id="route-result" class="result" role="status"></p>
+  </dialog>
+
+  <dialog id="declaration-dialog" aria-labelledby="declaration-title">
+    <div class="dialog-head">
+      <h2 id="declaration-title">What a team owns</h2>
+      <button id="declaration-close" type="button" class="secondary">Close</button>
+    </div>
+    <div class="form">
+      <label>Scope<input id="declaration-scope" type="text" maxlength="2048" autocomplete="off" spellcheck="false"><span class="note">A subscription, a resource group or a resource id, for example /subscriptions/&hellip;/resourceGroups/&hellip;. The most specific scope wins.</span></label>
+      <label>Team<select id="declaration-route"></select></label>
+      <label>Team name shown<input id="declaration-team" type="text" maxlength="80" autocomplete="off"></label>
+      <label>Importance<select id="declaration-importance">
+        <option value="low">Low</option>
+        <option value="medium" selected>Medium</option>
+        <option value="high">High</option>
+        <option value="critical">Critical</option>
+      </select></label>
+    </div>
+    <div class="dialog-actions">
+      <button id="declaration-save" type="button">Save</button>
+      <button id="declaration-cancel" type="button" class="secondary">Cancel</button>
+    </div>
+    <p id="declaration-result" class="result" role="status"></p>
   </dialog>
 
   <dialog id="draft-dialog" aria-labelledby="draft-title">

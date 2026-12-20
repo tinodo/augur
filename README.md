@@ -44,8 +44,10 @@ and private data endpoints.
    (a rule is roughly ten US cents a month).
 3. Choose **Review** to see the exact request, then **Approve**. To approve
    several, select them and choose **Approve selected** (at most 25 at a time).
-   The console refuses an approval that would go over the monthly allowance
-   (5 US dollars unless you set another).
+   Augur sends you to Microsoft Entra for a moment, usually without asking you
+   for anything, so Azure can check that you personally may make that change;
+   see **Who approves**. The console refuses an approval that would go over the
+   monthly allowance (5 US dollars unless you set another).
 4. Within about a minute Augur creates the rule in its rules resource group.
    **Rules Augur manages** lists it with a link, and **Recent decisions**
    shows whether it worked, with **Try again** if Azure refused it.
@@ -71,6 +73,38 @@ Brain their narrow access. It is safe to run again. Add `--approver <user>` to
 let someone else approve; the people allowed to sign in but not named as
 approvers can see everything and approve nothing. Then run the `runtime`
 workflow once so the pipeline publishes the new code.
+
+## Who approves
+
+Two things decide whether you can approve a change, and both must say yes.
+
+1. **You are named.** Operators (the people you list with `--approver`) may
+   approve any change. A team's own people may approve changes to what that
+   team owns. An operator sets that up in the console, under **Who is told and
+   who approves**: add a team, name its approvers (people, or groups whose
+   direct members count) and declare what the team owns (a subscription, a
+   resource group or a resource; the most specific one wins). A resource no
+   team declared can be approved by operators only.
+2. **Azure agrees.** You must hold, at that resource, the permission to write
+   metric alert rules (a Contributor on its resource group does). Augur does
+   not guess this from a list of roles. When you press **Approve** it asks
+   Azure with your own sign-in, in your name, and it stores nothing of that
+   sign-in. If Azure cannot tell, because of a deny assignment that might
+   apply or an error, nothing is approved and the console says why.
+
+A Reader can see everything and approve nothing. The approval needs a one-time
+administrator consent so that the console may ask Azure about each person; the
+setup script records it when an administrator runs it and says so when it could
+not.
+
+**What you see.** Operators see every proposal, rule and decision. Anyone else
+sees only those of the teams whose route names them, so one team never reads
+another team's resources. A person who is in no route sees nothing.
+
+Add a team's group with `--allow-group <object id>` when you run the setup
+script, so its direct members can sign in. A route can only name a group that
+the console admits this way, and a group that is taken off the list stops
+nominating at once.
 
 ## Observe the running system
 

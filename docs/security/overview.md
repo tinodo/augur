@@ -81,6 +81,52 @@ the operator console. The boundaries that make that true:
   from text next to it), and refuses a proposal that changed after it was
   shown, expired, is outside the enrolled resource groups, or would go over the
   monthly allowance. The queue message carries only the operation identifier.
+- **Who may approve, and Azure's own answer.** Being allowed to open the
+  console is not being allowed to approve. A person is named as an approver in
+  one of two ways: an operator (listed when the console is set up), or the
+  approver of the team that declared the resource, in a route that an operator
+  wrote in the console. A resource that no team declared can be approved by
+  operators only. Being named is half of it: the person must also hold, at that
+  resource, the permission to write metric alert rules, and Azure itself says
+  so. Approving sends the person to Microsoft Entra to sign in for Azure
+  Resource Manager (the authorization code flow with PKCE, the delegated
+  `user_impersonation` scope, no refresh token). The registration has no
+  secret: the console proves who it is with a token of its managed identity.
+  The console reads the person's own permissions at the resource, their deny
+  assignments and, as a live proof, the resource's metric definitions, all with
+  the person's own token, which lives in memory for that one request. A
+  deny assignment that might apply (it names the person, everyone or a group
+  the console cannot resolve), a partial or malformed answer and an error all
+  refuse: nothing is approved on a guess. Removing a rule whose resource is
+  gone needs no metric read. Role-assignment conditions are not visible to the
+  permissions call; they exist only for data actions and cannot apply to the
+  metric alert write this check asks about, which is a stated residual. The
+  step that sends the person away records a single-use state bound to the
+  person, the exact proposals and hashes, and the browser that started it; the
+  return is refused when any of them differs, and a request from anyone else
+  leaves the state for its owner instead of using it up. Each sign-in has its
+  own cookie, so two open sign-ins do not clear each other. Who may approve is
+  read from storage, never from a copy, when the person returns and again just
+  before anything is written, so a route edited in between is honoured. The
+  evidence of the check is stored before the approval, and each change in a
+  request is recorded or refused for itself. The executor still makes the
+  write with its own identity in Augur's rules group, so the check shows that
+  Azure would let this person author the monitoring, not that they could write
+  into that group.
+- **What people see.** Operators see every proposal, rule and decision. A
+  person named on a route sees that route's items and nobody else's, and the
+  detail of a proposal follows the same rule.
+- **Routes.** Routes and the scopes teams declare are stored in the console's
+  own Storage account as versioned records that only an operator can change;
+  a version becomes current only when the guarded current record is
+  published, so a failed save never blocks the next one. Approver groups are
+  read from the token's group claim, which the registration limits to groups
+  assigned to the console's application, so only direct members count, a
+  person whose claim overflows counts as being in no group, and a group that
+  the console does not admit cannot be named. Email and Teams destinations
+  are checked against the domains and exact hosts the deployment names, and a
+  Teams address that carries a signature is refused because a signature would
+  make the address itself a credential.
 - **The executor's reach.** Hands signs in as its own managed identity. Its
   only write right is a custom role that can read, write and delete metric
   alert rules in one dedicated resource group, and it also holds Reader on the

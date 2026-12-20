@@ -12,9 +12,12 @@ public sealed record AutopilotEnvelope(
     string? SignedInAs,
     bool Enabled,
     bool CanApprove,
+    bool Operator,
+    bool SignInReady,
     bool Ok,
     AutopilotBudget Budget,
     IReadOnlyList<ProposalItem> Proposals,
+    IReadOnlyList<ProposalRouting> Routing,
     IReadOnlyList<RuleItem> Rules,
     IReadOnlyList<DecisionItem> Decisions,
     int Expired,
@@ -22,6 +25,10 @@ public sealed record AutopilotEnvelope(
     AutopilotLinks Links);
 
 public sealed record DecisionEnvelope(
+    IReadOnlyList<DecisionResult> Results);
+
+public sealed record SignInEnvelope(
+    string SignIn,
     IReadOnlyList<DecisionResult> Results);
 
 public sealed class AutopilotApiFunctions(AutopilotService service)
@@ -41,8 +48,35 @@ public sealed class AutopilotApiFunctions(AutopilotService service)
         HttpRequestData request,
         CancellationToken cancellationToken)
     {
-        AutopilotSnapshot snapshot =
-            await service.GetSnapshotAsync(cancellationToken);
+        string? principal = PrincipalId(request);
+        bool isOperator = service.CanApprove(principal);
+        ApproverIdentity? who = TryIdentity(
+            request,
+            out ApproverIdentity? identity)
+            ? identity
+            : null;
+        AutopilotSnapshot snapshot = await service.VisibleAsync(
+            await service.GetSnapshotAsync(cancellationToken),
+            who,
+            cancellationToken);
+        IReadOnlyList<ProposalRouting> routing = [];
+        if (snapshot.Enabled && who is not null)
+        {
+            try
+            {
+                routing = await service.RoutingAsync(
+                    snapshot.Proposals,
+                    who,
+                    cancellationToken);
+            }
+            catch (Exception exception)
+                when (exception is RequestFailedException
+                    or InvalidOperationException)
+            {
+                routing = [];
+            }
+        }
+
         return await ConsoleResponses.JsonAsync(
             request,
             HttpStatusCode.OK,
@@ -50,10 +84,13 @@ public sealed class AutopilotApiFunctions(AutopilotService service)
                 snapshot.GeneratedAt,
                 SignedInName(request),
                 snapshot.Enabled,
-                service.CanApprove(PrincipalId(request)),
+                isOperator || routing.Any(item => item.MayApprove),
+                isOperator,
+                service.SignInReady,
                 snapshot.Ok,
                 snapshot.Budget,
                 snapshot.Proposals,
+                routing,
                 snapshot.Rules,
                 snapshot.Decisions,
                 snapshot.Expired,
@@ -72,8 +109,12 @@ public sealed class AutopilotApiFunctions(AutopilotService service)
         string proposalId,
         CancellationToken cancellationToken)
     {
+        TryIdentity(request, out ApproverIdentity? who);
         ProposalDetail? detail = await ReadAsync(
-            () => service.GetProposalAsync(proposalId, cancellationToken));
+            () => service.GetProposalAsync(
+                proposalId,
+                who,
+                cancellationToken));
         return detail is null
             ? ConsoleResponses.Status(request, HttpStatusCode.NotFound)
             : await ConsoleResponses.JsonAsync(
@@ -106,7 +147,7 @@ public sealed class AutopilotApiFunctions(AutopilotService service)
                 HttpStatusCode.PreconditionRequired);
         }
 
-        if (!TryApprover(request, out Approver? approver))
+        if (!TryIdentity(request, out ApproverIdentity? approver))
         {
             return ConsoleResponses.Status(
                 request,
@@ -115,6 +156,7 @@ public sealed class AutopilotApiFunctions(AutopilotService service)
 
         using JsonDocument? body = await ReadBodyAsync(
             request,
+            MaximumBodyBytes,
             cancellationToken);
         if (body is null
             || !TryItems(body.RootElement, out ApprovalItem[] items))
@@ -128,20 +170,28 @@ public sealed class AutopilotApiFunctions(AutopilotService service)
 
         try
         {
-            IReadOnlyList<DecisionResult> results =
-                await service.ApproveAsync(
-                    items,
-                    approver!,
-                    cancellationToken);
-            return await ConsoleResponses.JsonAsync(
-                request,
-                results.All(result => result.Accepted)
-                    ? HttpStatusCode.Accepted
-                    : results.Any(result => result.Accepted)
-                        ? HttpStatusCode.MultiStatus
-                        : StatusOf(results[0]),
-                new DecisionEnvelope(results),
+            ApprovalStart start = await service.StartApprovalAsync(
+                items,
+                approver!,
                 cancellationToken);
+            if (start.SignInUrl is null)
+            {
+                return await ConsoleResponses.JsonAsync(
+                    request,
+                    StatusOf(start.Results[0]),
+                    new DecisionEnvelope(start.Results),
+                    cancellationToken);
+            }
+
+            HttpResponseData response = await ConsoleResponses.JsonAsync(
+                request,
+                HttpStatusCode.Accepted,
+                new SignInEnvelope(start.SignInUrl, start.Results),
+                cancellationToken);
+            response.Headers.Add(
+                "Set-Cookie",
+                SignInCookie.Set(start.State!, start.Binding!));
+            return response;
         }
         catch (RequestFailedException)
         {
@@ -150,6 +200,14 @@ public sealed class AutopilotApiFunctions(AutopilotService service)
                 HttpStatusCode.ServiceUnavailable,
                 "The decision store could not be reached. Nothing " +
                 "was approved.",
+                cancellationToken);
+        }
+        catch (SignInException exception)
+        {
+            return await ConsoleResponses.MessageAsync(
+                request,
+                HttpStatusCode.ServiceUnavailable,
+                exception.Message + " Nothing was approved.",
                 cancellationToken);
         }
     }
@@ -179,6 +237,7 @@ public sealed class AutopilotApiFunctions(AutopilotService service)
 
         using JsonDocument? body = await ReadBodyAsync(
             request,
+            MaximumBodyBytes,
             cancellationToken);
         if (body is null
             || body.RootElement.ValueKind != JsonValueKind.Object
@@ -328,7 +387,7 @@ public sealed class AutopilotApiFunctions(AutopilotService service)
         };
     }
 
-    private static bool HasConfirmation(
+    internal static bool HasConfirmation(
         HttpRequestData request,
         string expected)
     {
@@ -341,7 +400,7 @@ public sealed class AutopilotApiFunctions(AutopilotService service)
                 StringComparison.Ordinal);
     }
 
-    private static string? PrincipalId(HttpRequestData request)
+    internal static string? PrincipalId(HttpRequestData request)
     {
         return request.Headers.TryGetValues(
                 "x-ms-client-principal-id",
@@ -350,7 +409,7 @@ public sealed class AutopilotApiFunctions(AutopilotService service)
             : null;
     }
 
-    private static bool TryApprover(
+    internal static bool TryApprover(
         HttpRequestData request,
         out Approver? approver)
     {
@@ -363,6 +422,31 @@ public sealed class AutopilotApiFunctions(AutopilotService service)
         approver = new Approver(
             objectId.ToString("D", CultureInfo.InvariantCulture),
             SignedInName(request));
+        return true;
+    }
+
+    internal static bool TryIdentity(
+        HttpRequestData request,
+        out ApproverIdentity? identity)
+    {
+        identity = null;
+        if (!TryApprover(request, out Approver? approver))
+        {
+            return false;
+        }
+
+        string? header = request.Headers.TryGetValues(
+                "x-ms-client-principal",
+                out IEnumerable<string>? values)
+            ? values.FirstOrDefault()
+            : null;
+        (IReadOnlySet<string> groups, bool overflow) =
+            ClientPrincipal.Groups(header);
+        identity = new ApproverIdentity(
+            approver!.ObjectId,
+            approver.Name,
+            groups,
+            overflow);
         return true;
     }
 
@@ -401,8 +485,9 @@ public sealed class AutopilotApiFunctions(AutopilotService service)
         return true;
     }
 
-    private static async Task<JsonDocument?> ReadBodyAsync(
+    internal static async Task<JsonDocument?> ReadBodyAsync(
         HttpRequestData request,
+        int maximumBytes,
         CancellationToken cancellationToken)
     {
         using var buffer = new MemoryStream();
@@ -413,7 +498,7 @@ public sealed class AutopilotApiFunctions(AutopilotService service)
             cancellationToken)) > 0)
         {
             buffer.Write(chunk, 0, read);
-            if (buffer.Length > MaximumBodyBytes)
+            if (buffer.Length > maximumBytes)
             {
                 return null;
             }
@@ -423,7 +508,7 @@ public sealed class AutopilotApiFunctions(AutopilotService service)
         {
             return JsonDocument.Parse(
                 buffer.ToArray(),
-                new JsonDocumentOptions { MaxDepth = 8 });
+                new JsonDocumentOptions { MaxDepth = 16 });
         }
         catch (JsonException)
         {
@@ -431,7 +516,7 @@ public sealed class AutopilotApiFunctions(AutopilotService service)
         }
     }
 
-    private static string? SignedInName(HttpRequestData request)
+    internal static string? SignedInName(HttpRequestData request)
     {
         if (!request.Headers.TryGetValues(
                 "x-ms-client-principal-name",

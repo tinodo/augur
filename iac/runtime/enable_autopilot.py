@@ -146,6 +146,10 @@ def enable(arguments: argparse.Namespace) -> str:
             product="augur",
             resource_group=resource_group,
             allow=arguments.allow,
+            allow_group=arguments.allow_group,
+            mail_domain=arguments.mail_domain,
+            teams_host=arguments.teams_host,
+            notifier_principal_id=arguments.notifier_principal_id,
             app_name=None,
             enable_simulation=arguments.enable_simulation,
             enable_autopilot=True,
@@ -184,6 +188,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=console.argument(console.PERSON, "The user"),
         help="User principal name or object ID allowed to approve monitoring changes, in addition to you; repeat "
         "for more people. Everyone else on the --allow list can look but not approve.",
+    )
+    parser.add_argument(
+        "--allow-group",
+        action="append",
+        default=[],
+        metavar="GROUP",
+        type=console.argument(console.GUID_ARGUMENT, "The group object ID"),
+        help="Object ID of a group whose direct members may sign in to the console, so a team's own people can "
+        "approve what a route in the console names them for. Repeat for more groups. The list is complete.",
+    )
+    parser.add_argument(
+        "--mail-domain",
+        action="append",
+        default=[],
+        metavar="DOMAIN",
+        type=console.argument(console.HOST, "The mail domain"),
+        help="A mail domain an operator may route messages to. Without one, email destinations are off.",
+    )
+    parser.add_argument(
+        "--teams-host",
+        action="append",
+        default=[],
+        metavar="HOST",
+        type=console.argument(console.HOST, "The host"),
+        help="The exact host of a Workflows webhook an operator may register as a Teams destination. "
+        "Without one, Teams destinations are off.",
+    )
+    parser.add_argument(
+        "--notifier-principal-id",
+        default=None,
+        metavar="OBJECT_ID",
+        type=console.argument(console.GUID_ARGUMENT, "The object ID"),
+        help="The object ID of the Notifier's service principal, shown in the console so that a Workflows flow "
+        "can be set to let only it start the flow.",
     )
     parser.add_argument(
         "--rule-allowance-usd",

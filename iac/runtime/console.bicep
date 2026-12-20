@@ -39,6 +39,18 @@ param ruleAllowanceMicrosUsd int = 5000000
 @description('Augur only: comma-separated Entra object IDs that may approve changes. Everyone else on the allow list can look but not approve. Empty means nobody can approve.')
 param approverObjectIds string = ''
 
+@description('Comma-separated Entra object IDs of groups whose members may sign in to the console. The groups must also be assigned to the console enterprise application, and the app registration emits only those groups in its tokens.')
+param allowedGroupObjectIds string = ''
+
+@description('Augur only: comma-separated mail domains an operator may route messages to. Empty switches email destinations off.')
+param allowedMailDomains string = ''
+
+@description('Augur only: comma-separated exact hosts of Workflows webhooks an operator may register as Teams destinations. Empty switches Teams destinations off.')
+param teamsHosts string = ''
+
+@description('Augur only: object ID of the Notifier service principal, shown to operators so they can let it start a Workflows webhook.')
+param notifierPrincipalId string = ''
+
 var suffix = take(uniqueString(subscription().subscriptionId, resourceGroup().id, 'monitoring-autopilot-runtime'), 8)
 var virtualNetworkName = 'vnet-monitoring-runtime-${suffix}'
 var flexSubnetName = 'snet-flex-runtime'
@@ -120,6 +132,7 @@ var decisionContainerNames = approvalsOn ? [
   'augur-scopes'
   'augur-approvals'
   'augur-outcomes'
+  'augur-routes'
 ] : []
 // Sending is always off for the console unless a feature below turns it on.
 var baseConsoleContainers = [
@@ -152,6 +165,9 @@ var consoleTags = {
   purpose: 'runtime'
 }
 var authenticationConfigured = !empty(entraTenantId) && !empty(entraClientId) && !empty(allowedObjectIds)
+// Users and groups share one list: the console's guard admits a person who
+// is listed or who is in a listed group.
+var allowedAll = empty(allowedGroupObjectIds) ? allowedObjectIds : '${allowedObjectIds},${allowedGroupObjectIds}'
 
 resource virtualNetwork 'Microsoft.Network/virtualNetworks@2024-05-01' existing = {
   name: virtualNetworkName
@@ -388,7 +404,7 @@ var commonSettings = {
   Runtime__Worker: 'Console'
   Console__ManagedIdentityClientId: consoleIdentity.properties.clientId
   Console__StateBlobServiceUri: consoleStorage.outputs.primaryBlobEndpoint
-  Console__AllowedObjectIds: allowedObjectIds
+  Console__AllowedObjectIds: allowedAll
   Console__WorkbookResourceId: workbookResourceId
   OVERRIDE_USE_MI_FIC_ASSERTION_CLIENTID: consoleIdentity.properties.clientId
 }
@@ -398,6 +414,17 @@ var approvalSettings = approvalsOn
       Console__EnrolledResourceGroupIds: resourceGroup().id
       Console__RuleAllowanceMicrosUsd: string(ruleAllowanceMicrosUsd)
       Console__ApproverObjectIds: approverObjectIds
+      // An approval sends the person to Microsoft Entra for their own Azure
+      // sign-in, so the console needs to know its own registration and the
+      // addresses it may send people to. None of these is a secret.
+      Console__EntraTenantId: entraTenantId
+      Console__EntraClientId: entraClientId
+      Console__PublicHostName: consoleHostName
+      Console__EntraAuthority: environment().authentication.loginEndpoint
+      Console__ArmEndpoint: environment().resourceManager
+      Console__AllowedMailDomains: allowedMailDomains
+      Console__TeamsHosts: teamsHosts
+      Console__NotifierPrincipalId: notifierPrincipalId
     }
   : {}
 var productSettings = product == 'augur'
@@ -517,6 +544,7 @@ resource consoleAuthentication 'Microsoft.Web/sites/config@2024-04-01' = if (aut
           ]
           defaultAuthorizationPolicy: {
             allowedPrincipals: {
+              groups: empty(allowedGroupObjectIds) ? [] : split(allowedGroupObjectIds, ',')
               identities: split(allowedObjectIds, ',')
             }
           }

@@ -37,6 +37,10 @@ def arguments_for(**overrides: object):
         "product": "herald",
         "resource_group": "rg-first",
         "allow": [],
+        "allow_group": [],
+        "mail_domain": [],
+        "teams_host": [],
+        "notifier_principal_id": None,
         "app_name": None,
         "enable_simulation": False,
         "enable_autopilot": False,
@@ -220,6 +224,14 @@ class ConsoleInfrastructureTests(unittest.TestCase):
                 "Console__EnrolledResourceGroupIds",
                 "Console__RuleAllowanceMicrosUsd",
                 "Console__ApproverObjectIds",
+                "Console__EntraTenantId",
+                "Console__EntraClientId",
+                "Console__PublicHostName",
+                "Console__EntraAuthority",
+                "Console__ArmEndpoint",
+                "Console__AllowedMailDomains",
+                "Console__TeamsHosts",
+                "Console__NotifierPrincipalId",
             ],
         )
         self.assertNotIn("Herald", approvals.group("body"))
@@ -249,6 +261,7 @@ class ConsoleInfrastructureTests(unittest.TestCase):
             "  'augur-scopes'\n"
             "  'augur-approvals'\n"
             "  'augur-outcomes'\n"
+            "  'augur-routes'\n"
             "] : []",
             CONSOLE,
         )
@@ -423,13 +436,17 @@ class ConsoleInfrastructureTests(unittest.TestCase):
         self.assertIn("requireAuthentication: true", CONSOLE)
         self.assertIn("unauthenticatedClientAction: 'RedirectToLoginPage'", CONSOLE)
         self.assertIn("identities: split(allowedObjectIds, ',')", CONSOLE)
+        self.assertIn(
+            "groups: empty(allowedGroupObjectIds) ? [] : split(allowedGroupObjectIds, ',')",
+            CONSOLE,
+        )
         self.assertIn("requireHttps: true", CONSOLE)
         self.assertIn("httpsOnly: true", CONSOLE)
         self.assertRegex(
             CONSOLE,
             r"tokenStore: \{\n\s+enabled: false\n",
         )
-        self.assertIn("Console__AllowedObjectIds: allowedObjectIds", CONSOLE)
+        self.assertIn("Console__AllowedObjectIds: allowedAll", CONSOLE)
         self.assertIn(
             "clientSecretSettingName: 'OVERRIDE_USE_MI_FIC_ASSERTION_CLIENTID'",
             CONSOLE,
@@ -645,7 +662,7 @@ class EnableConsoleScriptTests(unittest.TestCase):
             "az_json",
             return_value=[{"id": owner.upper()}],
         ):
-            ENABLE_CONSOLE.verify_registration(app, redirect, {owner})
+            ENABLE_CONSOLE.verify_registration(app, [redirect], {owner}, False)
             for changed in (
                 {"passwordCredentials": [{}]},
                 {"keyCredentials": [{}]},
@@ -653,15 +670,149 @@ class EnableConsoleScriptTests(unittest.TestCase):
                 {"web": {"redirectUris": [redirect, "other-address"]}},
                 {"spa": {"redirectUris": ["single-page-address"]}},
                 {"publicClient": {"redirectUris": ["native-address"]}},
+                {"requiredResourceAccess": [{"resourceAppId": "some-other-api"}]},
+                {"requiredResourceAccess": [{"resourceAppId": ENABLE_CONSOLE.ARM_APPLICATION}]},
+                # A group claim that carries names would never match a route.
+                {"optionalClaims": {"idToken": [{"name": "groups", "additionalProperties": ["sam_account_name"]}]}},
             ):
                 with self.assertRaises(ENABLE_CONSOLE.EnableError):
                     ENABLE_CONSOLE.verify_registration(
                         {**app, **changed},
-                        redirect,
+                        [redirect],
                         {owner},
+                        False,
                     )
+            ENABLE_CONSOLE.verify_registration(
+                {**app, "optionalClaims": {"idToken": [{"name": "groups"}]}},
+                [redirect],
+                {owner},
+                False,
+            )
             with self.assertRaises(ENABLE_CONSOLE.EnableError):
-                ENABLE_CONSOLE.verify_registration(app, redirect, set())
+                ENABLE_CONSOLE.verify_registration(app, [redirect], set(), False)
+            # An approval-capable registration may carry the one return
+            # address and the one Azure permission, and nothing else.
+            both = [redirect, "return-address"]
+            ENABLE_CONSOLE.verify_registration(
+                {
+                    **app,
+                    "web": {"redirectUris": both},
+                    "requiredResourceAccess": [{"resourceAppId": ENABLE_CONSOLE.ARM_APPLICATION.upper()}],
+                },
+                both,
+                {owner},
+                True,
+            )
+
+    def test_the_registration_asks_only_for_the_return_address_and_one_azure_permission(
+        self,
+    ) -> None:
+        owner = "a" * 8 + ("-" + "a" * 4) * 3 + "-" + "a" * 12
+        client = "c" * 8 + ("-" + "c" * 4) * 3 + "-" + "c" * 12
+        permission = "9" * 8 + ("-" + "9" * 4) * 3 + "-" + "9" * 12
+        redirects = ["login-address", "return-address"]
+        existing = {
+            "id": owner,
+            "appId": client,
+            "displayName": "console",
+            "web": {"redirectUris": ["login-address"], "implicitGrantSettings": {"enableIdTokenIssuance": True}},
+        }
+        patches: list[tuple[str, str, dict]] = []
+
+        def fake_graph(method: str, path: str, body=None):
+            patches.append((method, path, body))
+
+        with patch.object(
+            ENABLE_CONSOLE,
+            "az_json",
+            side_effect=[[existing], [{"id": owner}]],
+        ), patch.object(ENABLE_CONSOLE, "graph", side_effect=fake_graph):
+            ENABLE_CONSOLE.ensure_application("console", redirects, {owner}, True, permission)
+        (method, path, body), = patches
+        self.assertEqual((method, path), ("PATCH", f"/applications/{owner}"))
+        self.assertEqual(body["web"]["redirectUris"], redirects)
+        self.assertEqual(body["groupMembershipClaims"], "ApplicationGroup")
+        self.assertEqual(
+            body["requiredResourceAccess"],
+            [
+                {
+                    "resourceAppId": ENABLE_CONSOLE.ARM_APPLICATION,
+                    "resourceAccess": [{"id": permission, "type": "Scope"}],
+                }
+            ],
+        )
+        # A console that cannot approve never asks Azure for anything, and a
+        # registration that already looks that way is left as it is.
+        patches.clear()
+        with patch.object(
+            ENABLE_CONSOLE,
+            "az_json",
+            side_effect=[[existing], [{"id": owner}]],
+        ), patch.object(ENABLE_CONSOLE, "graph", side_effect=fake_graph):
+            ENABLE_CONSOLE.ensure_application("console", ["login-address"], {owner}, False, None)
+        self.assertEqual(patches, [])
+
+    def test_administrator_consent_is_created_once_and_never_widened(self) -> None:
+        client = "c" * 8 + ("-" + "c" * 4) * 3 + "-" + "c" * 12
+        arm = "d" * 8 + ("-" + "d" * 4) * 3 + "-" + "d" * 12
+        grant = "e" * 8 + ("-" + "e" * 4) * 3 + "-" + "e" * 12
+        calls: list[tuple[str, str, object]] = []
+
+        def graph_with(value: list[dict]):
+            def fake(method: str, path: str, body=None):
+                calls.append((method, path, body))
+                return {"value": value} if method == "GET" else None
+
+            return fake
+
+        with patch.object(ENABLE_CONSOLE, "graph", side_effect=graph_with([])):
+            ENABLE_CONSOLE.ensure_arm_consent(client, arm)
+        self.assertEqual(
+            calls[-1],
+            (
+                "POST",
+                "/oauth2PermissionGrants",
+                {
+                    "clientId": client,
+                    "consentType": "AllPrincipals",
+                    "resourceId": arm,
+                    "scope": "user_impersonation",
+                },
+            ),
+        )
+        calls.clear()
+        present = {"id": grant, "resourceId": arm, "consentType": "AllPrincipals", "scope": "user_impersonation"}
+        with patch.object(ENABLE_CONSOLE, "graph", side_effect=graph_with([present])):
+            ENABLE_CONSOLE.ensure_arm_consent(client, arm)
+        self.assertEqual([call[0] for call in calls], ["GET"])
+        calls.clear()
+        other = {**present, "scope": "other_scope"}
+        with patch.object(ENABLE_CONSOLE, "graph", side_effect=graph_with([other])):
+            ENABLE_CONSOLE.ensure_arm_consent(client, arm)
+        self.assertEqual(
+            calls[-1],
+            ("PATCH", f"/oauth2PermissionGrants/{grant}", {"scope": "other_scope user_impersonation"}),
+        )
+        # A grant for some other person or another resource is not this one.
+        calls.clear()
+        elsewhere = {**present, "consentType": "Principal"}
+        with patch.object(ENABLE_CONSOLE, "graph", side_effect=graph_with([elsewhere])):
+            ENABLE_CONSOLE.ensure_arm_consent(client, arm)
+        self.assertEqual(calls[-1][0], "POST")
+        # Microsoft Graph names a consent with an opaque string, which is
+        # used as it is, and an identifier that could carry more is refused.
+        calls.clear()
+        opaque = {**present, "id": "Y29uc2VudC1ncmFudC1pZA", "scope": "other_scope"}
+        with patch.object(ENABLE_CONSOLE, "graph", side_effect=graph_with([opaque])):
+            ENABLE_CONSOLE.ensure_arm_consent(client, arm)
+        self.assertEqual(
+            calls[-1],
+            ("PATCH", "/oauth2PermissionGrants/Y29uc2VudC1ncmFudC1pZA", {"scope": "other_scope user_impersonation"}),
+        )
+        unsafe = {**present, "id": "bad id; calc", "scope": "other_scope"}
+        with patch.object(ENABLE_CONSOLE, "graph", side_effect=graph_with([unsafe])):
+            with self.assertRaises(ENABLE_CONSOLE.EnableError):
+                ENABLE_CONSOLE.ensure_arm_consent(client, arm)
 
     def test_the_runtime_suffix_comes_from_exactly_one_runtime_network(
         self,
@@ -787,8 +938,27 @@ class EnableConsoleScriptTests(unittest.TestCase):
 
         with patch.object(ENABLE_CONSOLE, "graph", side_effect=fake_graph):
             ENABLE_CONSOLE.ensure_assignments(principal, [keep])
-        # Only a user holding the default access role is removed: groups and
-        # assignments to other app roles are reported and left alone.
+        # A person or group holding the default access role that is no longer
+        # on the list loses it, so a dropped group cannot go on handing out its
+        # claim. Assignments to other app roles are reported and left alone.
+        self.assertEqual(
+            [call for call in calls if call[0] != "GET"],
+            [
+                (
+                    "DELETE",
+                    f"/servicePrincipals/{principal}/appRoleAssignedTo/drop-assignment-0000",
+                ),
+                (
+                    "DELETE",
+                    f"/servicePrincipals/{principal}/appRoleAssignedTo/group-assignment-000",
+                ),
+            ],
+        )
+        self.assertIn("$top=999", calls[0][1])
+
+        calls.clear()
+        with patch.object(ENABLE_CONSOLE, "graph", side_effect=fake_graph):
+            ENABLE_CONSOLE.ensure_assignments(principal, [keep], [group])
         self.assertEqual(
             [call for call in calls if call[0] != "GET"],
             [
@@ -798,7 +968,6 @@ class EnableConsoleScriptTests(unittest.TestCase):
                 )
             ],
         )
-        self.assertIn("$top=999", calls[0][1])
 
         existing[1]["id"] = "bad id; calc"
         with patch.object(ENABLE_CONSOLE, "graph", side_effect=fake_graph):
@@ -918,6 +1087,9 @@ class EnableConsoleScriptTests(unittest.TestCase):
             allow=[viewer],
             approver=[helper],
             enable_autopilot=True,
+            mail_domain=["mail.example.net"],
+            teams_host=["flows.example.net"],
+            notifier_principal_id=identity,
         )
         with patch.object(ENABLE_CONSOLE, "az", return_value=operator), patch.object(
             ENABLE_CONSOLE, "signed_in_user", return_value=operator
@@ -930,12 +1102,16 @@ class EnableConsoleScriptTests(unittest.TestCase):
         ), patch.object(
             ENABLE_CONSOLE, "find_console", return_value=console
         ), patch.object(
-            ENABLE_CONSOLE, "ensure_application", return_value={"clientId": helper, "objectId": helper}
+            ENABLE_CONSOLE, "arm_permission", return_value=(helper, viewer)
         ), patch.object(
+            ENABLE_CONSOLE, "ensure_application", return_value={"clientId": helper, "objectId": helper}
+        ) as application, patch.object(
             ENABLE_CONSOLE, "ensure_service_principal", return_value=identity
         ), patch.object(
             ENABLE_CONSOLE, "ensure_federated_credential"
         ), patch.object(
+            ENABLE_CONSOLE, "ensure_arm_consent"
+        ) as consent, patch.object(
             ENABLE_CONSOLE, "ensure_assignments"
         ) as assignments, patch.object(
             ENABLE_CONSOLE, "deploy", side_effect=fake_deploy
@@ -949,7 +1125,19 @@ class EnableConsoleScriptTests(unittest.TestCase):
         self.assertEqual(run["approverObjectIds"], f"{operator},{helper}")
         self.assertEqual(run["allowedObjectIds"], f"{operator},{viewer},{helper}")
         self.assertEqual(run["autopilotEnabled"], "true")
-        assignments.assert_called_once_with(identity, [operator, viewer, helper])
+        self.assertEqual(run["allowedMailDomains"], "mail.example.net")
+        self.assertEqual(run["teamsHosts"], "flows.example.net")
+        self.assertEqual(run["notifierPrincipalId"], identity)
+        assignments.assert_called_once_with(identity, [operator, viewer, helper], [])
+        # An approval asks Azure for the person's own access, so the
+        # registration gets the return address and one permission, and an
+        # administrator consents to it.
+        redirects, owners, arm_sign_in, permission = application.call_args.args[1:5]
+        self.assertEqual(redirects[1], "https://func-augur-console-ab12cd34.example.net/arm/return")
+        self.assertEqual(owners, {operator})
+        self.assertTrue(arm_sign_in)
+        self.assertEqual(permission, viewer)
+        consent.assert_called_once_with(identity, helper)
     def test_a_run_always_allows_its_operator_and_trims_the_roles_afterwards(
         self,
     ) -> None:
@@ -1007,7 +1195,7 @@ class EnableConsoleScriptTests(unittest.TestCase):
         # is the only person trusted to own an adopted app registration.
         people.assert_called_once_with([operator, colleague])
         self.assertEqual(application.call_args.args[2], {operator})
-        assignments.assert_called_once_with(principal, [operator, colleague])
+        assignments.assert_called_once_with(principal, [operator, colleague], [])
         console_run = [item for item in deployments if item[0] == "console.bicep"]
         self.assertEqual(len(console_run), 1)
         self.assertEqual(console_run[0][2]["allowedObjectIds"], f"{operator},{colleague}")

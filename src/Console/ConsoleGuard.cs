@@ -108,8 +108,7 @@ public sealed class ConsoleGuard(ConsoleAccessOptions options)
         if (!Guid.TryParse(
                 request.Header("x-ms-client-principal-id"),
                 out Guid principal)
-            || !options.AllowedObjectIds.Contains(
-                principal.ToString("D", CultureInfo.InvariantCulture)))
+            || !IsAllowed(principal, request))
         {
             return GuardDecision.Forbid("principal-not-allowed");
         }
@@ -117,6 +116,22 @@ public sealed class ConsoleGuard(ConsoleAccessOptions options)
         return IsSafeMethod(request.Method)
             ? GuardDecision.Allow
             : EvaluateStateChange(request);
+    }
+
+    // The list names people, and it may also name groups: a person in a
+    // group that is assigned to the console's application and listed here
+    // may sign in.
+    private bool IsAllowed(Guid principal, ConsoleRequestInfo request)
+    {
+        if (options.AllowedObjectIds.Contains(
+            principal.ToString("D", CultureInfo.InvariantCulture)))
+        {
+            return true;
+        }
+
+        (IReadOnlySet<string> groups, _) = ClientPrincipal.Groups(
+            request.Header("x-ms-client-principal"));
+        return groups.Any(options.AllowedObjectIds.Contains);
     }
 
     private static bool IsSafeMethod(string method)
