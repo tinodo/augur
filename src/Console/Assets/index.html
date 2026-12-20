@@ -37,6 +37,73 @@
       <a id="banner-action" class="button-link" href="/.auth/login/aad?post_login_redirect_uri=%2F" hidden>Sign in again</a>
     </div>
 
+    <section id="autopilot" class="panel autopilot" aria-label="Monitoring Augur proposes" hidden>
+      <div class="panel-head">
+        <h2>Monitoring Augur proposes</h2>
+        <span class="head-tools">
+          <span id="ap-budget" class="note"></span>
+          <button id="assess" type="button" class="secondary">Check resources now</button>
+        </span>
+      </div>
+      <p>Augur looks at the resources in this environment and proposes an alert rule for each one that needs watching. <strong>Nothing is created until you approve it.</strong> After you approve, Augur creates the rule in its own rules group in Azure.</p>
+      <p id="ap-status" class="note" role="status" hidden></p>
+      <p id="ap-action" class="result" role="status"></p>
+
+      <h3 id="ap-pending-title">Waiting for your approval</h3>
+      <div class="bulk" id="ap-bulk">
+        <label class="confirm">
+          <input id="ap-select-all" type="checkbox">
+          Select all
+        </label>
+        <button id="ap-approve-selected" type="button" disabled>Approve selected</button>
+        <span id="ap-bulk-note" class="note"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col"><span class="visually-hidden">Select</span></th>
+              <th scope="col">What</th>
+              <th scope="col">Alert fires when</th>
+              <th scope="col">Cost</th>
+              <th scope="col"><span class="visually-hidden">Review</span></th>
+            </tr>
+          </thead>
+          <tbody id="ap-pending-body">
+            <tr><td colspan="5" class="empty">Loading&hellip;</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Rules Augur manages</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Resource</th>
+              <th scope="col">Alert fires when</th>
+              <th scope="col">Since</th>
+              <th scope="col">Cost</th>
+              <th scope="col"><span class="visually-hidden">Open</span></th>
+            </tr>
+          </thead>
+          <tbody id="ap-rules-body">
+            <tr><td colspan="5" class="empty">Loading&hellip;</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Recent decisions</h3>
+      <ul id="ap-decisions" class="list decisions">
+        <li class="empty">Loading&hellip;</li>
+      </ul>
+
+      <p class="note">Augur only creates and removes these rules. It does not send notifications: when a rule fires, the alert shows up in Azure Monitor.
+        <a id="ap-link-alerts" href="#" target="_blank" rel="noopener noreferrer" hidden>Open fired alerts</a>
+        <a id="ap-link-rules" href="#" target="_blank" rel="noopener noreferrer" hidden>Open the rules group</a>
+      </p>
+    </section>
+
     <section class="cards" aria-label="Summary">
       <article class="card">
         <h2>Events waiting</h2>
@@ -60,7 +127,7 @@
       </article>
       <article class="card safe">
         <h2>What this console can change</h2>
-        <p class="big small">Nothing in Azure</p>
+        <p id="safe-big" class="big small">Nothing in Azure</p>
         <p id="safe-note" class="note">It only reads Augur&rsquo;s own state.</p>
       </article>
     </section>
@@ -135,14 +202,33 @@
 
     <details class="panel about">
       <summary>About this page</summary>
-      <ul>
+      <ul id="about-list">
         <li>This page is served by a small Azure Function app that only the people you list can sign in to.</li>
-        <li>It reads Augur&rsquo;s own review drafts and queue depth, refreshes every 30 seconds, and never shows secrets.</li>
-        <li>Azure Monitor changes stay disabled. A draft is a proposal only; nothing is applied from here.</li>
+        <li>It reads Augur&rsquo;s own review drafts, proposals and queue depth, refreshes every 30 seconds, and never shows secrets.</li>
+        <li id="about-change">Azure Monitor changes stay disabled. A draft is a proposal only; nothing is applied from here.</li>
         <li>For charts, failures and history, open the dashboards workbook from the panel above.</li>
       </ul>
     </details>
   </main>
+
+  <dialog id="approval-dialog" aria-labelledby="approval-title">
+    <div class="dialog-head">
+      <h2 id="approval-title">Approve</h2>
+      <button id="approval-close" type="button" class="secondary">Close</button>
+    </div>
+    <ul id="approval-items" class="approval-items"></ul>
+    <dl id="approval-facts" class="facts"></dl>
+    <p id="approval-total" class="note"></p>
+    <details id="approval-raw" class="raw">
+      <summary>The exact request Augur will carry out</summary>
+      <pre id="approval-json">Loading&hellip;</pre>
+    </details>
+    <div class="dialog-actions">
+      <button id="approval-confirm" type="button">Approve</button>
+      <button id="approval-cancel" type="button" class="secondary">Cancel</button>
+    </div>
+    <p id="approval-result" class="result" role="status"></p>
+  </dialog>
 
   <dialog id="draft-dialog" aria-labelledby="draft-title">
     <div class="dialog-head">

@@ -4,15 +4,26 @@ using Microsoft.Extensions.Logging;
 
 namespace Augur.Brain;
 
-public sealed class BrainFunction(
-    HeraldEventParser parser,
-    ILogger<BrainFunction> logger)
+public sealed record BrainOutputs
 {
-    [Function("brain-herald-v2")]
     [QueueOutput(
         "augur-monitoring-candidates",
         Connection = "AugurStorage")]
-    public string? Run(
+    public string? Candidate { get; init; }
+
+    [QueueOutput(
+        "augur-assessments",
+        Connection = "AugurStorage")]
+    public string? Assessment { get; init; }
+}
+
+public sealed class BrainFunction(
+    HeraldEventParser parser,
+    BrainOptions options,
+    ILogger<BrainFunction> logger)
+{
+    [Function("brain-herald-v2")]
+    public BrainOutputs Run(
         [QueueTrigger(
             "herald-events",
             Connection = "HeraldQueue")]
@@ -24,19 +35,32 @@ public sealed class BrainFunction(
             logger.LogWarning(
                 "Rejected Herald v2 event: {Reason}",
                 result.RejectionReason);
-            return null;
+            return new BrainOutputs();
         }
 
         if (result.Candidate is null)
         {
             logger.LogInformation(
                 "Accepted Herald v2 control event without a candidate.");
-            return null;
+            return new BrainOutputs();
         }
 
-        return JsonSerializer.Serialize(
-            result.Candidate,
-            RuntimeJsonOptions.Web);
+        // The candidate goes on to a review draft as before. The same event
+        // also asks for an assessment, which may become a proposal.
+        return new BrainOutputs
+        {
+            Candidate = JsonSerializer.Serialize(
+                result.Candidate,
+                RuntimeJsonOptions.Web),
+            Assessment = options.Configured
+                ? AssessmentMessage.For(
+                        result.Candidate.ProposedOperation,
+                        result.Candidate.AzureResourceId,
+                        "event",
+                        result.Candidate.SourceEventId)
+                    .ToJson()
+                : null,
+        };
     }
 }
 

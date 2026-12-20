@@ -1,9 +1,11 @@
 # Augur
 
 Augur turns canonical Herald resource-change events into reviewable Azure
-monitoring drafts. It validates each candidate, resolves the admitted scope
-and supporting evidence, stores a versioned draft, and exposes an
-approval-gated path for Azure Monitor operations.
+monitoring proposals. It looks at each resource, asks a model which metric is
+worth watching, tests the resulting alert rule against the resource's last day
+of metrics, and shows the proposal in its operator console. **Nothing is
+created until you approve it**; after you do, Augur creates that one alert
+rule in Azure.
 
 **Documentation:** [GitHub Pages](https://tinodo.github.io/augur/)
 
@@ -18,22 +20,70 @@ and private data endpoints.
 - Consume the pinned Herald v2 event bundle.
 - Create bounded monitoring candidates without static resource-kind rules.
 - Persist versioned review drafts for authenticated retrieval.
+- Propose one metric alert rule per resource. A model is asked once per
+  resource type and metric catalog, never per resource, and sees only the
+  resource type and the metric names Azure publishes for it.
+- Create or remove an alert rule only after the owner approves that exact
+  change in the operator console. The approval is recorded where only the
+  console can write, and the executor carries out exactly what it records.
 - Bind execution to exact scope, approval, package, operation, and artifact
-  hashes.
-- Keep Azure Monitor changes disabled until execution is explicitly enabled.
+  hashes. The executor writes only metric alert rules, only in one dedicated
+  resource group, and only for resources in the enrolled groups.
 - Show Augur's own running state in a sign-in-protected operator console and
   an Azure Monitor workbook. Both show only what belongs to Augur.
 
+## What you do
+
+1. Open the Augur operator console (Function App, then **Overview** and
+   **Default domain**) and sign in.
+2. Augur proposes monitoring on its own: when a resource changes, every six
+   hours, and when you choose **Check resources now**. Under **Waiting for
+   your approval** each proposal shows the resource, the condition in plain
+   words (for example, "Total Transactions is above 80 over 15 minutes"), why,
+   how often it would have fired in the last 24 hours, and about what it costs
+   (a rule is roughly ten US cents a month).
+3. Choose **Review** to see the exact request, then **Approve**. To approve
+   several, select them and choose **Approve selected** (at most 25 at a time).
+   The console refuses an approval that would go over the monthly allowance
+   (5 US dollars unless you set another).
+4. Within about a minute Augur creates the rule in its rules resource group.
+   **Rules Augur manages** lists it with a link, and **Recent decisions**
+   shows whether it worked, with **Try again** if Azure refused it.
+5. When a resource is deleted, Augur proposes removing its rule; you approve
+   that too. A proposal you do not approve expires after 24 hours and Augur
+   proposes it again. Each resource gets one rule, and one **Check resources
+   now** looks at up to 100 resources, those never looked at first.
+
+Rules only detect. When one fires, the alert appears in **Azure Monitor,
+Alerts**; Augur does not notify anyone. Turn the approval path on once with
+your own Azure CLI sign-in (you need Owner on the runtime resource group and on
+the subscription, because it creates the rules resource group):
+
+```text
+python iac/runtime/enable_autopilot.py --resource-group <group>
+```
+
+It applies the runtime template (the executor's own identity and its own code
+storage, the model account, the queues and settings), creates the rules
+resource group with a role that can only read, write and delete metric alert
+rules there, turns on approvals in the console, and grants the executor and
+Brain their narrow access. It is safe to run again. Add `--approver <user>` to
+let someone else approve; the people allowed to sign in but not named as
+approvers can see everything and approve nothing. Then run the `runtime`
+workflow once so the pipeline publishes the new code.
+
 ## Observe the running system
 
-Two views ship with the runtime. Neither can change Azure Monitor, scopes or
-approvals, and neither shows anything that belongs to the event feed: the feed
-has its own console and workbook.
+Two views ship with the runtime. They show what Augur is doing and, in the
+console, hold your approvals; they never show anything that belongs to the
+event feed: the feed has its own console and workbook.
 
 **Operator console.** One web page, hosted as its own Function app with its
 own managed identity. Only the people you list can sign in, through Microsoft
 Entra ID. It refreshes every 30 seconds and shows:
 
+- the proposals waiting for you, the rules Augur manages and what happened to
+  each approval (see **What you do**);
 - the depth of Augur's inbound and candidate queues, and messages that failed;
 - the newest review drafts (up to 50), with full detail one click away. Augur
   keeps a resource only as a hash, so a draft's target shows as a short hash;
@@ -97,9 +147,11 @@ To go deeper, use the standard Azure views:
    OIDC-only `runtime` deployment that follows a successful exact-`main`
    validation, and the `docs` build and Pages deployment for the same commit.
 
-Hands defaults to disabled. Until it is explicitly enabled and receives exact
-scope, approval, operation, and content bindings, a controlled denial is the
-expected execution result.
+Hands creates or removes an alert rule only for an operation you approved.
+Without exact scope, approval, operation, and content bindings, a controlled
+denial is the result, and the console shows why. Stopping the Hands Function
+app, or setting its `Hands__ExecutionEnabled` app setting to `false`, stops
+all changes at once.
 
 The runtime Storage accounts disable public network access. Browse queue and
 Blob data only from an authorized host or network path that can reach their

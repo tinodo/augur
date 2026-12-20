@@ -6,6 +6,9 @@
   const POLL_LIMIT_MS = 120000;
   const REQUESTED_WITH = 'operator-console';
   const CONFIRMATION = 'create-synthetic-draft';
+  const APPROVE = 'approve-monitoring';
+  const RETRY = 'retry-monitoring';
+  const ASSESS = 'assess-now';
   const PORTAL = 'https://portal.azure.com/';
 
   const $ = (id) => document.getElementById(id);
@@ -16,6 +19,11 @@
     known: new Set(),
     loaded: false,
     snapshot: null,
+    autopilot: null,
+    selected: new Set(),
+    dialog: null,
+    fastUntil: 0,
+    fastTimer: null,
   };
 
   const dateTime = new Intl.DateTimeFormat(undefined, {
@@ -307,9 +315,18 @@
     if (state.busy) return;
     state.busy = true;
     $('refresh').disabled = true;
+    const autopilotRead = api('/api/autopilot')
+      .then((response) => response.json())
+      .catch(() => null);
     try {
       const response = await api('/api/snapshot');
       render(await response.json());
+      const autopilot = await autopilotRead;
+      if (autopilot) {
+        renderAutopilot(autopilot);
+      } else if (state.autopilot && state.autopilot.enabled) {
+        showApStatus('The proposals could not be refreshed just now.');
+      }
       hideBanner();
       setLive(true, `Live. Updated ${clock.format(new Date())}`);
     } catch (error) {
@@ -421,8 +438,435 @@
     }
   }
 
+  const TYPE_LABELS = {
+    'microsoft.storage/storageaccounts': 'Storage account',
+    'microsoft.web/sites': 'Function or web app',
+    'microsoft.web/serverfarms': 'App Service plan',
+    'microsoft.operationalinsights/workspaces': 'Log Analytics workspace',
+    'microsoft.insights/components': 'Application Insights',
+    'microsoft.network/virtualnetworks': 'Virtual network',
+    'microsoft.network/privateendpoints': 'Private endpoint',
+    'microsoft.network/privatednszones': 'Private DNS zone',
+    'microsoft.eventgrid/systemtopics': 'Event Grid system topic',
+  };
+
+  function typeLabel(type) {
+    return TYPE_LABELS[String(type).toLowerCase()] || String(type).split('/').pop();
+  }
+
+  function money(micros) {
+    return (micros / 1000000).toLocaleString(undefined, { style: 'currency', currency: 'USD' });
+  }
+
+  function post(path, confirmation, body) {
+    return api(path, {
+      method: 'POST',
+      headers: {
+        'X-Requested-With': REQUESTED_WITH,
+        'x-ops-confirmation': confirmation,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body || {}),
+    });
+  }
+
+  async function errorMessage(error, fallback) {
+    if (error instanceof ApiError && error.response) {
+      try {
+        const body = await error.response.clone().json();
+        if (body && Array.isArray(body.results) && body.results.length > 0) {
+          return [...new Set(body.results.map((item) => item.message).filter(Boolean))].join(' ');
+        }
+        if (body && body.message) return body.message;
+      } catch (ignored) {
+        // The body is not JSON; fall back to the generic message.
+      }
+    }
+    return error instanceof ApiError ? error.message : fallback;
+  }
+
+  function startFastRefresh() {
+    state.fastUntil = Date.now() + POLL_LIMIT_MS;
+    if (state.fastTimer) return;
+    state.fastTimer = setInterval(() => {
+      if (Date.now() > state.fastUntil) {
+        clearInterval(state.fastTimer);
+        state.fastTimer = null;
+        return;
+      }
+      refresh();
+    }, POLL_MS);
+  }
+
+  function showApStatus(message) {
+    const node = $('ap-status');
+    node.textContent = message;
+    node.hidden = !message;
+  }
+
+  function setApAction(message, kind) {
+    const node = $('ap-action');
+    node.textContent = message;
+    node.className = kind ? `result ${kind}` : 'result';
+  }
+
+  function chipFor(decision) {
+    if (decision.state === 'applied') return make('span', 'chip ok', 'Done');
+    if (decision.state === 'waiting') return make('span', 'chip waiting', 'Waiting');
+    if (decision.state === 'failed') return make('span', 'chip bad', 'Failed');
+    return make('span', 'chip bad', 'Not applied');
+  }
+
+  function emptyRow(body, columns, text) {
+    const row = make('tr');
+    const cell = make('td', 'empty', text);
+    cell.colSpan = columns;
+    row.append(cell);
+    body.append(row);
+  }
+
+  function linkOrText(text, href, className) {
+    if (typeof href === 'string' && href.startsWith(PORTAL)) {
+      const link = make('a', className, text);
+      link.href = href;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      return link;
+    }
+    return make('span', className, text);
+  }
+
+  function costText(item) {
+    return item.kind === 'cleanup' ? 'Frees a rule' : `${money(item.costMicrosUsd)} a month`;
+  }
+
+  function updateBulk() {
+    const pending = state.autopilot ? state.autopilot.proposals : [];
+    const chosen = pending.filter((item) => state.selected.has(item.id));
+    const total = chosen.reduce((sum, item) => sum + (item.kind === 'cleanup' ? 0 : item.costMicrosUsd), 0);
+    $('ap-approve-selected').disabled = chosen.length === 0;
+    $('ap-select-all').disabled = pending.length === 0;
+    $('ap-select-all').checked = pending.length > 0 && chosen.length === pending.length;
+    $('ap-bulk-note').textContent = chosen.length === 0
+      ? ''
+      : `${chosen.length} selected, about ${money(total)} a month`;
+  }
+
+  function renderPending(data) {
+    const body = $('ap-pending-body');
+    clear(body);
+    const pending = data.proposals;
+    const known = new Set(pending.map((item) => item.id));
+    for (const id of [...state.selected]) {
+      if (!known.has(id)) state.selected.delete(id);
+    }
+    $('ap-pending-title').textContent = pending.length === 0
+      ? 'Waiting for your approval'
+      : `Waiting for your approval (${pending.length})`;
+    if (!data.ok) {
+      emptyRow(body, 5, 'The proposals could not be read right now.');
+    } else if (pending.length === 0) {
+      emptyRow(body, 5, 'Nothing is waiting for you. Augur proposes monitoring when it finds a resource that needs it.');
+    }
+    for (const item of pending) {
+      const row = make('tr');
+
+      const pick = make('td', 'pick');
+      if (data.canApprove) {
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.checked = state.selected.has(item.id);
+        box.setAttribute('aria-label', `Select ${item.resource}`);
+        box.addEventListener('change', () => {
+          if (box.checked) state.selected.add(item.id);
+          else state.selected.delete(item.id);
+          updateBulk();
+        });
+        pick.append(box);
+      }
+      row.append(pick);
+
+      const what = make('td');
+      what.append(linkOrText(item.resource, item.resourceLink, 'strong-link'));
+      what.append(make('span', 'sub', `${typeLabel(item.resourceType)} in ${item.resourceGroup}`));
+      row.append(what);
+
+      const condition = make('td');
+      condition.append(make('span', '', item.condition));
+      if (item.evidence) condition.append(make('span', 'sub', item.evidence));
+      row.append(condition);
+
+      row.append(make('td', 'num', costText(item)));
+
+      const go = make('td', 'go');
+      const review = make('button', 'secondary', 'Review');
+      review.type = 'button';
+      review.addEventListener('click', () => reviewProposal(item));
+      go.append(review);
+      row.append(go);
+      body.append(row);
+    }
+    updateBulk();
+  }
+
+  function renderRules(data) {
+    const body = $('ap-rules-body');
+    clear(body);
+    if (!data.ok) {
+      emptyRow(body, 5, 'The rules could not be read right now.');
+      return;
+    }
+    if (data.rules.length === 0) {
+      emptyRow(body, 5, 'Augur has not created any alert rules yet.');
+      return;
+    }
+    for (const rule of data.rules) {
+      const row = make('tr');
+      const what = make('td');
+      what.append(linkOrText(rule.resource, rule.resourceLink, 'strong-link'));
+      what.append(make('span', 'sub', `${typeLabel(rule.resourceType)} in ${rule.resourceGroup}`));
+      row.append(what);
+      row.append(make('td', '', rule.condition || 'Details are not available.'));
+      const since = make('td');
+      since.append(make('span', '', ago(rule.since)));
+      since.append(make('span', 'sub', formatTime(rule.since)));
+      row.append(since);
+      row.append(make('td', 'num', `${money(rule.costMicrosUsd)} a month`));
+      const go = make('td', 'go');
+      if (typeof rule.ruleLink === 'string' && rule.ruleLink.startsWith(PORTAL)) {
+        go.append(linkOrText('Open rule', rule.ruleLink, ''));
+      }
+      row.append(go);
+      body.append(row);
+    }
+  }
+
+  function renderDecisions(data) {
+    const list = $('ap-decisions');
+    clear(list);
+    if (data.decisions.length === 0) {
+      list.append(make('li', 'empty', 'Nothing has been approved yet.'));
+      return;
+    }
+    for (const decision of data.decisions) {
+      const row = make('li');
+      const text = make('div', 'text');
+      const head = make('span');
+      head.append(chipFor(decision));
+      head.append(make('strong', '', decision.headline));
+      text.append(head);
+      text.append(make('span', 'sub', decision.message));
+      text.append(make('span', 'when', ago(decision.at)));
+      row.append(text);
+      if (decision.canRetry && data.canApprove) {
+        const retry = make('button', 'secondary', 'Try again');
+        retry.type = 'button';
+        retry.addEventListener('click', () => retryDecision(decision, retry));
+        row.append(retry);
+      }
+      list.append(row);
+    }
+  }
+
+  function renderAutopilot(data) {
+    state.autopilot = data;
+    $('autopilot').hidden = !data.enabled;
+    if (!data.enabled) return;
+
+    $('safe-big').textContent = 'Only what you approve';
+    $('safe-note').textContent = 'Augur creates an alert rule only after you approve it, and only in its own rules group.';
+    $('about-change').textContent = 'Monitoring changes need your approval. Approving one lets Augur create or remove that one alert rule in its rules group. Nothing else in Azure is changed.';
+
+    const budget = data.budget;
+    $('ap-budget').textContent = `Rules cost about ${money(budget.committedMicrosUsd)} of ${money(budget.allowanceMicrosUsd)} a month`;
+    $('assess').hidden = !data.canApprove;
+    $('ap-bulk').hidden = !data.canApprove;
+    const notes = [];
+    if (!data.canApprove) notes.push('You can look at the proposals, but only an approver can approve them.');
+    if (!data.ok) notes.push('Some of Augur\u2019s state could not be read just now.');
+    if (data.unreadable > 0) notes.push(`${data.unreadable} proposal${data.unreadable === 1 ? '' : 's'} could not be checked and ${data.unreadable === 1 ? 'is' : 'are'} hidden.`);
+    if (data.expired > 0) notes.push(`${data.expired} expired proposal${data.expired === 1 ? ' is' : 's are'} hidden. Augur proposes them again on its next check.`);
+    showApStatus(notes.join(' '));
+
+    renderPending(data);
+    renderRules(data);
+    renderDecisions(data);
+    const links = data.links || {};
+    setLink('ap-link-alerts', links.alerts);
+    setLink('ap-link-rules', links.rulesGroup);
+  }
+
+  function addFact(list, label, value) {
+    if (value === undefined || value === null || value === '') return;
+    list.append(make('dt', '', label));
+    list.append(make('dd', '', String(value)));
+  }
+
+  function openApprovalDialog(items) {
+    state.dialog = { items };
+    fillApproval(items);
+    const single = items.length === 1;
+    $('approval-raw').hidden = !single;
+    $('approval-raw').open = false;
+    $('approval-json').textContent = single ? 'Loading...' : '';
+    $('approval-result').textContent = '';
+    $('approval-result').className = 'result';
+    $('approval-confirm').disabled = false;
+    $('approval-confirm').hidden = !(state.autopilot && state.autopilot.canApprove);
+    $('approval-confirm').textContent = single ? 'Approve' : `Approve ${items.length}`;
+    $('approval-cancel').textContent = 'Close';
+    const dialog = $('approval-dialog');
+    if (!dialog.open) dialog.showModal();
+  }
+
+  // Shows what is about to be approved. The approval carries the hash of
+  // exactly what is shown here, so the screen and the decision cannot differ.
+  function fillApproval(items) {
+    const single = items.length === 1;
+    $('approval-title').textContent = single
+      ? 'Approve this monitoring change'
+      : `Approve ${items.length} monitoring changes`;
+    const list = $('approval-items');
+    clear(list);
+    for (const item of items) {
+      const entry = make('li');
+      entry.append(make('strong', '', item.headline));
+      entry.append(make('span', 'sub', item.condition));
+      entry.append(make('span', 'sub', costText(item)));
+      list.append(entry);
+    }
+    const facts = $('approval-facts');
+    clear(facts);
+    if (single) {
+      const item = items[0];
+      addFact(facts, 'Resource', `${item.resource} (${typeLabel(item.resourceType)}, ${item.resourceGroup})`);
+      addFact(facts, 'Severity', item.severity);
+      addFact(facts, 'Why', item.rationale);
+      addFact(facts, 'Evidence', item.evidence);
+      addFact(facts, 'Proposed by', item.model);
+      addFact(facts, 'Offer ends', formatTime(item.expiresAt));
+    }
+    const total = items.reduce((sum, item) => sum + (item.kind === 'cleanup' ? 0 : item.costMicrosUsd), 0);
+    $('approval-total').textContent = total > 0
+      ? `Together about ${money(total)} a month. Augur creates the rule in its rules group and can remove it again. Nothing else in Azure changes.`
+      : 'Augur removes only the rule it created. Nothing else in Azure changes.';
+  }
+
+  async function reviewProposal(item) {
+    openApprovalDialog([item]);
+    try {
+      const response = await api(`/api/proposal/${encodeURIComponent(item.id)}`);
+      const detail = await response.json();
+      const shown = detail.proposal;
+      if (!shown || shown.id !== item.id) throw new Error('mismatch');
+      // Approve what was just loaded, not what the list showed earlier.
+      state.dialog.items = [shown];
+      fillApproval([shown]);
+      $('approval-json').textContent = `${JSON.stringify(detail.request, null, 2)}\n\nScope:\n${JSON.stringify(detail.scope, null, 2)}`;
+    } catch (error) {
+      $('approval-json').textContent = 'The request could not be loaded. Close this window and try again.';
+      $('approval-confirm').disabled = true;
+    }
+  }
+
+  function approveSelected() {
+    const pending = state.autopilot ? state.autopilot.proposals : [];
+    const chosen = pending.filter((item) => state.selected.has(item.id));
+    if (chosen.length > 0) openApprovalDialog(chosen);
+  }
+
+  async function confirmApproval() {
+    if (!state.dialog) return;
+    const items = state.dialog.items;
+    const result = $('approval-result');
+    $('approval-confirm').disabled = true;
+    result.textContent = 'Approving...';
+    result.className = 'result';
+    try {
+      const response = await post('/api/approve', APPROVE, {
+        items: items.map((item) => ({ id: item.id, hash: item.hash })),
+      });
+      const body = await response.json();
+      const results = body.results || [];
+      const accepted = results.filter((item) => item.status === 'approved' || item.status === 'already_approved').length;
+      if (accepted === results.length) {
+        const removing = items.every((item) => item.kind === 'cleanup');
+        if (items.length === 1) {
+          result.textContent = removing
+            ? 'Approved. Augur removes the rule within a minute. Its progress shows under Recent decisions.'
+            : 'Approved. Augur creates the rule within a minute. Its progress shows under Recent decisions.';
+        } else {
+          result.textContent = `Approved ${accepted} changes. Augur applies them within a minute.`;
+        }
+        result.className = 'result good';
+        $('approval-cancel').textContent = 'Close';
+        for (const item of items) state.selected.delete(item.id);
+      } else {
+        const problems = [...new Set(results.filter((item) => item.status !== 'approved' && item.status !== 'already_approved').map((item) => item.message))];
+        result.textContent = `${accepted} approved, ${results.length - accepted} not approved. ${problems.join(' ')}`;
+        result.className = 'result bad';
+      }
+      startFastRefresh();
+      refresh();
+    } catch (error) {
+      result.textContent = await errorMessage(error, 'The approval could not be recorded. Nothing was approved.');
+      result.className = 'result bad';
+      $('approval-confirm').disabled = false;
+      refresh();
+    }
+  }
+
+  async function retryDecision(decision, button) {
+    button.disabled = true;
+    setApAction('Sending it again...', '');
+    try {
+      const response = await post('/api/retry', RETRY, { operationId: decision.operationId });
+      const body = await response.json();
+      const first = (body.results || [])[0];
+      setApAction(first ? first.message : 'Sent again.', 'good');
+      startFastRefresh();
+      refresh();
+    } catch (error) {
+      setApAction(await errorMessage(error, 'It could not be sent again.'), 'bad');
+      button.disabled = false;
+    }
+  }
+
+  async function assessNow() {
+    $('assess').disabled = true;
+    setApAction('Asking Augur to check the resources...', '');
+    try {
+      const response = await post('/api/assess', ASSESS);
+      const body = await response.json();
+      setApAction(body.message || 'Augur is checking now.', 'good');
+      startFastRefresh();
+    } catch (error) {
+      if (error instanceof ApiError && error.kind === 'http' && error.response && error.response.status === 429) {
+        const wait = error.response.headers.get('Retry-After');
+        setApAction(`A check was asked for very recently. Try again in ${wait || 'a few'} seconds.`, 'bad');
+      } else {
+        setApAction(await errorMessage(error, 'The check could not be requested.'), 'bad');
+      }
+    } finally {
+      $('assess').disabled = false;
+    }
+  }
+
   function start() {
     $('refresh').addEventListener('click', refresh);
+    $('assess').addEventListener('click', assessNow);
+    $('ap-approve-selected').addEventListener('click', approveSelected);
+    $('ap-select-all').addEventListener('change', () => {
+      const pending = state.autopilot ? state.autopilot.proposals : [];
+      state.selected.clear();
+      if ($('ap-select-all').checked) {
+        for (const item of pending) state.selected.add(item.id);
+      }
+      renderPending(state.autopilot);
+    });
+    $('approval-confirm').addEventListener('click', confirmApproval);
+    $('approval-cancel').addEventListener('click', () => $('approval-dialog').close());
+    $('approval-close').addEventListener('click', () => $('approval-dialog').close());
     $('smoke-confirm').addEventListener('change', () => {
       $('smoke').disabled = !$('smoke-confirm').checked;
     });

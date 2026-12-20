@@ -40,27 +40,73 @@ It stays closed until an owner turns it on and lists the people who may use it:
   list is empty or authentication is off.
 - The app registration holds no secret. The console's managed identity is its
   only credential.
-- The managed identity can read the review draft container and the properties
-  (message counts) of four named queues, and it can send to the `herald-events`
-  queue, which is Augur's own inbound queue, only while the simulated delivery
-  is switched on. The queue read role is a custom role that grants nothing but
-  reading queue properties: it cannot peek, receive, add or delete messages.
-  It has no role on scopes, evidence, approvals, the Hands settings, any Azure
-  Monitor resource or any other product's Storage, archive or telemetry: the
-  console shows nothing that belongs to the event feed. Apart from full access
-  to its own deployment-and-state Storage account, each role assignment is
-  scoped to one container or queue, never to a Storage account. A deployment
-  only ever adds roles, so the enable script removes any other role the
-  identity holds in the resource group on every run.
-- The only state-changing call places one synthetic, clearly labelled delivery
-  in the inbound queue. It exists only when the deployment turns it on for a
-  development environment, it requires a same-origin request, a custom header
-  and an explicit confirmation header, and it is limited to one delivery every
-  30 seconds.
+- The managed identity can read the review draft and proposal containers and
+  the properties (message counts) of four named queues. When approvals are on
+  it can also send to the `augur-approved-operations` and `augur-reconcile`
+  queues, and it can send to the `herald-events` queue (Augur's own inbound
+  queue) only while the simulated delivery is switched on. The queue read role
+  is a custom role that grants nothing but reading queue properties: it cannot
+  peek, receive, add or delete messages. It has no role on the Hands settings,
+  any Azure Monitor resource or any other product's Storage, archive or
+  telemetry: the console shows nothing that belongs to the event feed. Apart
+  from full access to its own Storage account, which holds the approvals, each
+  role assignment is scoped to one container or queue, never to a Storage
+  account. A deployment only ever adds roles, so the enable script removes any
+  other role the identity holds in the resource group on every run.
+- The state-changing calls are: approve (one or up to 25 changes), try again,
+  ask for a fresh look at the resources, and, only when the deployment turns
+  it on for a development environment, one synthetic, clearly labelled
+  delivery. Each requires a same-origin request, a custom header and an
+  explicit per-action confirmation header. The simulated delivery is limited to
+  one every 30 seconds and a fresh look to one a minute.
 - Pages are served with a strict content security policy, and the console
   never reads or shows secrets or keys.
 - The Azure Monitor workbook reads Augur's own Application Insights with the
   viewer's own permissions and grants nothing to any worker.
+
+## Monitoring changes
+
+Augur creates an alert rule only after the owner approves that exact change in
+the operator console. The boundaries that make that true:
+
+- **Who can write what.** The console writes the owner's decisions (the
+  request, the scope and the approval for each change) to its own Storage
+  account, where no other identity can write them. The executor (Hands) and
+  Brain can read what they need there and nothing more; the executor alone can
+  write its outcome ledger. Brain, which proposes, holds no right to write an
+  approval, a scope or a request, so a proposal cannot authorize itself.
+- **What the owner approves is what runs.** The console re-validates the
+  proposal on approval with the same exact-key and hash checks the executor
+  applies, shows the plain-words condition built from the request itself (not
+  from text next to it), and refuses a proposal that changed after it was
+  shown, expired, is outside the enrolled resource groups, or would go over the
+  monthly allowance. The queue message carries only the operation identifier.
+- **The executor's reach.** Hands signs in as its own managed identity. Its
+  only write right is a custom role that can read, write and delete metric
+  alert rules in one dedicated resource group, and it also holds Reader on the
+  runtime resource group, which Azure requires before it accepts a rule on a
+  resource and which lets it confirm a resource is gone before deleting that
+  resource's rule. Placement is also bound in configuration: an approval for
+  another group, or for a resource outside the enrolled groups, is refused. It
+  refuses to change or delete a rule Augur did not create, and it deletes a
+  rule only after Azure itself says the resource no longer exists. The code the
+  executor runs is kept in its own blob-only Storage account that only the
+  executor's identity can write, so no other worker can swap in different code
+  and skip the approval.
+- **The model.** One answer is asked per resource type and metric catalog, and
+  the model sees only the type and the metric names, units and aggregations
+  Azure publishes for it. Its answer is checked against those facts, and the
+  proposed rule is replayed over the resource's last 24 hours before it is
+  offered. Daily calls are capped, and the model account answers through
+  Microsoft Entra only.
+
+Residual risks, stated plainly: the executor and package-deployment code are
+trusted; Brain and the other workers still share one identity that can reach
+all of Augur's own storage account (it cannot reach the console's decisions
+or the executor's code);
+that shared identity and the executor can read the runtime resource group;
+there is one rule per resource; rules only detect and notify nobody; and
+approvals are made by a person, so the system never approves on its own.
 
 Before a push, run:
 

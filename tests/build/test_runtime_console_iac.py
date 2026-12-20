@@ -39,6 +39,9 @@ def arguments_for(**overrides: object):
         "allow": [],
         "app_name": None,
         "enable_simulation": False,
+        "enable_autopilot": False,
+        "rule_allowance_usd": 5,
+        "approver": [],
     }
     values.update(overrides)
     return ENABLE_CONSOLE.argparse.Namespace(**values)
@@ -145,7 +148,15 @@ class ConsoleInfrastructureTests(unittest.TestCase):
             ["herald-events", "augur-monitoring-candidates"],
         )
         self.assertEqual(
-            profile_list("augur", "sendQueues"),
+            profile_list("augur", "approvalReadContainers"),
+            ["augur-proposals"],
+        )
+        self.assertEqual(
+            profile_list("augur", "approvalSendQueues"),
+            ["augur-approved-operations", "augur-reconcile"],
+        )
+        self.assertEqual(
+            profile_list("augur", "simulationQueues"),
             ["herald-events"],
         )
         self.assertEqual(
@@ -156,7 +167,9 @@ class ConsoleInfrastructureTests(unittest.TestCase):
             profile_list("herald", "queues"),
             ["raw-events", "herald-ingest", "herald-canonical"],
         )
-        self.assertEqual(profile_list("herald", "sendQueues"), [])
+        self.assertEqual(profile_list("herald", "approvalReadContainers"), [])
+        self.assertEqual(profile_list("herald", "approvalSendQueues"), [])
+        self.assertEqual(profile_list("herald", "simulationQueues"), [])
         for product in ("augur", "herald"):
             self.assertEqual(
                 profile_list(product, "poisonQueues"),
@@ -181,7 +194,8 @@ class ConsoleInfrastructureTests(unittest.TestCase):
     def test_product_settings_never_name_the_other_product(self) -> None:
         match = re.search(
             r"var productSettings = product == 'augur'\n"
-            r"  \? \{\n(?P<augur>.*?)\n    \}\n"
+            r"  \? union\(\n      \{\n(?P<augur>.*?)\n      \},\n"
+            r"      approvalSettings\n    \)\n"
             r"  : \{\n(?P<herald>.*?)\n    \}\n",
             CONSOLE,
             re.DOTALL,
@@ -192,6 +206,23 @@ class ConsoleInfrastructureTests(unittest.TestCase):
         self.assertIn("Console__AugurBlobServiceUri", augur)
         self.assertIn("Console__SimulationEnabled", augur)
         self.assertNotIn("Herald", augur)
+        approvals = re.search(
+            r"var approvalSettings = approvalsOn\n  \? \{\n(?P<body>.*?)\n    \}\n  : \{\}\n",
+            CONSOLE,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(approvals)
+        assert approvals is not None
+        self.assertEqual(
+            re.findall(r"^      (\w+):", approvals.group("body"), re.MULTILINE),
+            [
+                "Console__RulesResourceGroupId",
+                "Console__EnrolledResourceGroupIds",
+                "Console__RuleAllowanceMicrosUsd",
+                "Console__ApproverObjectIds",
+            ],
+        )
+        self.assertNotIn("Herald", approvals.group("body"))
         self.assertIn("Console__HeraldBlobServiceUri", herald)
         self.assertNotIn("Augur", herald)
         self.assertNotIn("Simulation", herald)
@@ -199,9 +230,43 @@ class ConsoleInfrastructureTests(unittest.TestCase):
     def test_simulation_is_off_unless_the_deployment_turns_it_on(self) -> None:
         self.assertIn("param simulationEnabled bool = false", CONSOLE)
 
-    def test_the_sender_grant_exists_only_while_simulation_is_on(self) -> None:
+    def test_approvals_are_augur_only_and_off_unless_turned_on(self) -> None:
+        self.assertIn("param autopilotEnabled bool = false", CONSOLE)
         self.assertIn(
-            "var sendQueueNames = simulationEnabled ? profile.sendQueues : []",
+            "var approvalsOn = autopilotEnabled && product == 'augur'",
+            CONSOLE,
+        )
+        self.assertIn(
+            "var readContainerNames = concat(profile.readContainers, "
+            "approvalsOn ? profile.approvalReadContainers : [])",
+            CONSOLE,
+        )
+        # The owner's decisions live in the console's own storage, and only
+        # when the feature is on.
+        self.assertIn(
+            "var decisionContainerNames = approvalsOn ? [\n"
+            "  'augur-requests'\n"
+            "  'augur-scopes'\n"
+            "  'augur-approvals'\n"
+            "  'augur-outcomes'\n"
+            "] : []",
+            CONSOLE,
+        )
+        self.assertIn(
+            "containers: concat(baseConsoleContainers, decisionContainers)",
+            CONSOLE,
+        )
+        # Nothing here grants the executor or Brain anything: that is declared
+        # in one place, autopilot-access.bicep.
+        for other in ("handsIdentity", "runtimeIdentity", "ContributorRoleId"):
+            self.assertNotIn(other, CONSOLE)
+
+    def test_the_sender_grant_exists_only_while_a_feature_that_needs_it_is_on(
+        self,
+    ) -> None:
+        self.assertIn(
+            "var sendQueueNames = concat(approvalsOn ? profile.approvalSendQueues : [], "
+            "simulationEnabled ? profile.simulationQueues : [])",
             CONSOLE,
         )
         block = re.search(
@@ -275,7 +340,7 @@ class ConsoleInfrastructureTests(unittest.TestCase):
             [
                 (
                     "containerReaderRoleIds",
-                    "profile.readContainers",
+                    "readContainerNames",
                     "containerReaderRoles",
                 ),
                 ("queueReaderRoleIds", "profile.queues", "queueReaderRoles"),
@@ -823,6 +888,68 @@ class EnableConsoleScriptTests(unittest.TestCase):
         self.assertEqual(az_json.call_count, 1)
         sleep.assert_not_called()
 
+    def test_approvers_are_named_separately_from_people_who_may_only_look(
+        self,
+    ) -> None:
+        operator = "a" * 8 + ("-" + "a" * 4) * 3 + "-" + "a" * 12
+        viewer = "b" * 8 + ("-" + "b" * 4) * 3 + "-" + "b" * 12
+        helper = "c" * 8 + ("-" + "c" * 4) * 3 + "-" + "c" * 12
+        identity = "f" * 8 + ("-" + "f" * 4) * 3 + "-" + "f" * 12
+        console = {
+            "consoleHostName": "func-augur-console-ab12cd34.example.net",
+            "consoleIdentityPrincipalId": identity,
+        }
+        deployments: list[tuple[str, dict[str, str]]] = []
+
+        def fake_deploy(group: str, template: str, name: str, parameters: dict[str, str]):
+            deployments.append((template, parameters))
+            if template != "console.bicep":
+                return {}
+            return {
+                "singleRoleIds": ["declared-role"],
+                "containerReaderRoleIds": [],
+                "queueReaderRoleIds": [],
+                "poisonQueueReaderRoleIds": [],
+                "queueSenderRoleIds": [],
+            }
+
+        arguments = arguments_for(
+            product="augur",
+            allow=[viewer],
+            approver=[helper],
+            enable_autopilot=True,
+        )
+        with patch.object(ENABLE_CONSOLE, "az", return_value=operator), patch.object(
+            ENABLE_CONSOLE, "signed_in_user", return_value=operator
+        ), patch.object(
+            ENABLE_CONSOLE, "resolve_people", side_effect=lambda people: list(dict.fromkeys(people))
+        ), patch.object(
+            ENABLE_CONSOLE, "resolve_role_parameters", return_value={}
+        ), patch.object(
+            ENABLE_CONSOLE, "runtime_suffix", return_value="ab12cd34"
+        ), patch.object(
+            ENABLE_CONSOLE, "find_console", return_value=console
+        ), patch.object(
+            ENABLE_CONSOLE, "ensure_application", return_value={"clientId": helper, "objectId": helper}
+        ), patch.object(
+            ENABLE_CONSOLE, "ensure_service_principal", return_value=identity
+        ), patch.object(
+            ENABLE_CONSOLE, "ensure_federated_credential"
+        ), patch.object(
+            ENABLE_CONSOLE, "ensure_assignments"
+        ) as assignments, patch.object(
+            ENABLE_CONSOLE, "deploy", side_effect=fake_deploy
+        ), patch.object(
+            ENABLE_CONSOLE, "reconcile_role_assignments"
+        ):
+            ENABLE_CONSOLE.enable(arguments)
+        run = [parameters for template, parameters in deployments if template == "console.bicep"][-1]
+        # The operator is always an approver; the helper is added; the viewer
+        # can open the console but is not an approver. Approvers can also sign in.
+        self.assertEqual(run["approverObjectIds"], f"{operator},{helper}")
+        self.assertEqual(run["allowedObjectIds"], f"{operator},{viewer},{helper}")
+        self.assertEqual(run["autopilotEnabled"], "true")
+        assignments.assert_called_once_with(identity, [operator, viewer, helper])
     def test_a_run_always_allows_its_operator_and_trims_the_roles_afterwards(
         self,
     ) -> None:

@@ -72,4 +72,27 @@ public sealed class PortalLinks
     {
         return links;
     }
+
+    public string? ForResource(string? resourceId)
+    {
+        return resourceId is not null && ArmIds.IsResourceId(resourceId)
+            ? $"{Portal}{resourceId}/overview"
+            : null;
+    }
+
+    public string? ForResourceGroup(string? resourceGroupId)
+    {
+        return resourceGroupId is not null
+            && ArmIds.IsResourceGroupId(resourceGroupId)
+            ? $"{Portal}{resourceGroupId.Trim()}/overview"
+            : null;
+    }
+
+    // Where fired alerts show up. Augur only creates the rules; it does not
+    // notify anyone, so this is where the owner looks.
+    public static string AlertsBlade { get; } = string.Concat(
+        Uri.UriSchemeHttps,
+        Uri.SchemeDelimiter,
+        "portal.azure.com/#view/Microsoft_Azure_Monitoring/",
+        "AzureMonitoringBrowseBlade/~/alertsV2");
 }

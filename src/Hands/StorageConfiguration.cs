@@ -1,31 +1,32 @@
 using Azure.Core;
 using Azure.Storage.Blobs;
-using Microsoft.Extensions.Configuration;
 
 namespace Augur.Hands;
 
 internal static class ManagedIdentityFactory
 {
+    // Hands signs in as its own identity and never as the shared host
+    // identity, so the right to write alert rules exists only here.
     public static TokenCredential Create(string? clientId)
     {
-        global::Azure.Identity.ManagedIdentityId identity =
-            string.IsNullOrWhiteSpace(clientId)
-                ? global::Azure.Identity.ManagedIdentityId.SystemAssigned
-                : global::Azure.Identity.ManagedIdentityId
-                    .FromUserAssignedClientId(clientId);
+        if (string.IsNullOrWhiteSpace(clientId))
+        {
+            throw new InvalidOperationException(
+                "The Hands identity is not configured.");
+        }
+
         return new global::Azure.Identity.ManagedIdentityCredential(
-            identity);
+            global::Azure.Identity.ManagedIdentityId
+                .FromUserAssignedClientId(clientId));
     }
 }
 
 internal static class BlobClientFactory
 {
     public static BlobServiceClient Create(
-        IConfiguration configuration,
+        string? endpoint,
         TokenCredential credential)
     {
-        string endpoint =
-            configuration["AugurState:BlobServiceUri"] ?? string.Empty;
         if (!Uri.TryCreate(endpoint, UriKind.Absolute, out Uri? uri)
             || uri.Scheme != Uri.UriSchemeHttps
             || !string.IsNullOrEmpty(uri.UserInfo)
@@ -59,4 +60,18 @@ internal static class BlobClientFactory
 public sealed class HandsOptions
 {
     public bool ExecutionEnabled { get; init; }
+
+    // The one resource group that holds every rule Augur creates.
+    public string RulesResourceGroupId { get; init; } = string.Empty;
+
+    // Comma-separated resource groups whose resources may be monitored.
+    public string EnrolledResourceGroupIds { get; init; } = string.Empty;
+
+    public IReadOnlyList<string> EnrolledGroups()
+    {
+        return EnrolledResourceGroupIds.Split(
+            ',',
+            StringSplitOptions.RemoveEmptyEntries
+                | StringSplitOptions.TrimEntries);
+    }
 }

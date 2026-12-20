@@ -1,0 +1,491 @@
+using System.Globalization;
+using System.Text.Json;
+using Azure;
+using Azure.Storage.Blobs;
+using Azure.Storage.Blobs.Models;
+
+namespace Augur.Brain;
+
+public static class BrainContainers
+{
+    public const string Proposals = "augur-proposals";
+    public const string Knowledge = "augur-knowledge";
+    public const string Outcomes = "augur-outcomes";
+}
+
+public sealed record ProposalPointer(
+    string ProposalId,
+    string ExpiresAt,
+    string ContentHash);
+
+public sealed record AssessmentRecord(
+    string Outcome,
+    string At,
+    string Until);
+
+public interface IProposalStore
+{
+    // Writes a proposal once. False means the same proposal already exists.
+    Task<bool> CreateAsync(
+        string proposalId,
+        ReadOnlyMemory<byte> content,
+        CancellationToken cancellationToken);
+
+    Task DeleteAsync(
+        string proposalId,
+        CancellationToken cancellationToken);
+
+    Task<ProposalPointer?> GetPointerAsync(
+        string targetKey,
+        string kind,
+        CancellationToken cancellationToken);
+
+    // Claims the one open-proposal slot for a target. False means another
+    // proposal for it is still open.
+    Task<bool> TryClaimAsync(
+        string targetKey,
+        string kind,
+        ProposalPointer pointer,
+        DateTimeOffset now,
+        CancellationToken cancellationToken);
+
+    Task<AssessmentRecord?> GetAssessmentAsync(
+        string targetKey,
+        CancellationToken cancellationToken);
+
+    Task PutAssessmentAsync(
+        string targetKey,
+        AssessmentRecord record,
+        CancellationToken cancellationToken);
+}
+
+public sealed record ActiveRule(
+    string TargetKey,
+    string AzureResourceId,
+    string AlertRuleName,
+    string OperationId,
+    string EvidenceHash);
+
+// What the executor recorded about the rules it manages. Brain only reads it,
+// to know which resources already have a rule.
+public interface IRuleLedger
+{
+    Task<ActiveRule?> GetActiveAsync(
+        string targetKey,
+        CancellationToken cancellationToken);
+
+    Task<IReadOnlyList<ActiveRule>> ListActiveAsync(
+        CancellationToken cancellationToken);
+}
+
+public sealed class BlobProposalStore(BlobContainerClient container)
+    : IProposalStore
+{
+    public async Task<bool> CreateAsync(
+        string proposalId,
+        ReadOnlyMemory<byte> content,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await container
+                .GetBlobClient($"records/{proposalId}.json")
+                .UploadAsync(
+                    BinaryData.FromBytes(content),
+                    new BlobUploadOptions
+                    {
+                        Conditions = new BlobRequestConditions
+                        {
+                            IfNoneMatch = ETag.All,
+                        },
+                    },
+                    cancellationToken);
+            return true;
+        }
+        catch (RequestFailedException exception)
+            when (exception.Status is 409 or 412)
+        {
+            return false;
+        }
+    }
+
+    public async Task DeleteAsync(
+        string proposalId,
+        CancellationToken cancellationToken)
+    {
+        await container
+            .GetBlobClient($"records/{proposalId}.json")
+            .DeleteIfExistsAsync(cancellationToken: cancellationToken);
+    }
+
+    public async Task<ProposalPointer?> GetPointerAsync(
+        string targetKey,
+        string kind,
+        CancellationToken cancellationToken)
+    {
+        (ProposalPointer? pointer, _) = await ReadPointerAsync(
+            targetKey,
+            kind,
+            cancellationToken);
+        return pointer;
+    }
+
+    public async Task<bool> TryClaimAsync(
+        string targetKey,
+        string kind,
+        ProposalPointer pointer,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        (ProposalPointer? current, ETag? etag) = await ReadPointerAsync(
+            targetKey,
+            kind,
+            cancellationToken);
+        if (current is not null
+            && TryTime(current.ExpiresAt, out DateTimeOffset expires)
+            && expires > now)
+        {
+            return false;
+        }
+
+        var conditions = new BlobRequestConditions();
+        if (etag is { } existing)
+        {
+            conditions.IfMatch = existing;
+        }
+        else
+        {
+            conditions.IfNoneMatch = ETag.All;
+        }
+
+        try
+        {
+            await container
+                .GetBlobClient(PointerName(targetKey, kind))
+                .UploadAsync(
+                    BinaryData.FromBytes(
+                        JsonSerializer.SerializeToUtf8Bytes(
+                            pointer,
+                            RuntimeJsonOptions.Web)),
+                    new BlobUploadOptions { Conditions = conditions },
+                    cancellationToken);
+            return true;
+        }
+        catch (RequestFailedException exception)
+            when (exception.Status is 409 or 412)
+        {
+            return false;
+        }
+    }
+
+    public async Task<AssessmentRecord?> GetAssessmentAsync(
+        string targetKey,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            BlobDownloadResult download = (await container
+                .GetBlobClient($"assessments/{targetKey}.json")
+                .DownloadContentAsync(cancellationToken)).Value;
+            return JsonSerializer.Deserialize<AssessmentRecord>(
+                download.Content.ToMemory().Span,
+                RuntimeJsonOptions.Web);
+        }
+        catch (RequestFailedException exception)
+            when (exception.Status == 404)
+        {
+            return null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    public Task PutAssessmentAsync(
+        string targetKey,
+        AssessmentRecord record,
+        CancellationToken cancellationToken)
+    {
+        return container
+            .GetBlobClient($"assessments/{targetKey}.json")
+            .UploadAsync(
+                BinaryData.FromBytes(
+                    JsonSerializer.SerializeToUtf8Bytes(
+                        record,
+                        RuntimeJsonOptions.Web)),
+                overwrite: true,
+                cancellationToken);
+    }
+
+    private async Task<(ProposalPointer? Pointer, ETag? ETag)> ReadPointerAsync(
+        string targetKey,
+        string kind,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            BlobDownloadResult download = (await container
+                .GetBlobClient(PointerName(targetKey, kind))
+                .DownloadContentAsync(cancellationToken)).Value;
+            ProposalPointer? pointer = null;
+            try
+            {
+                pointer = JsonSerializer.Deserialize<ProposalPointer>(
+                    download.Content.ToMemory().Span,
+                    RuntimeJsonOptions.Web);
+            }
+            catch (JsonException)
+            {
+                // A damaged pointer is replaced by the next claim.
+            }
+
+            return (pointer, download.Details.ETag);
+        }
+        catch (RequestFailedException exception)
+            when (exception.Status == 404)
+        {
+            return (null, null);
+        }
+    }
+
+    private static string PointerName(string targetKey, string kind)
+    {
+        return $"by-target/{targetKey}-{kind}.json";
+    }
+
+    private static bool TryTime(string value, out DateTimeOffset result)
+    {
+        return DateTimeOffset.TryParseExact(
+            value,
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.AssumeUniversal
+                | DateTimeStyles.AdjustToUniversal,
+            out result);
+    }
+}
+
+public sealed class BlobKnowledgeStore(
+    BlobContainerClient container,
+    BrainOptions options)
+    : IKnowledgeStore, IModelBudget
+{
+    private const int Attempts = 5;
+
+    public async Task<KnowledgeRecord?> GetAsync(
+        string id,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            BlobDownloadResult download = (await container
+                .GetBlobClient($"records/{id}.json")
+                .DownloadContentAsync(cancellationToken)).Value;
+            return JsonSerializer.Deserialize<KnowledgeRecord>(
+                download.Content.ToMemory().Span,
+                RuntimeJsonOptions.Web);
+        }
+        catch (RequestFailedException exception)
+            when (exception.Status == 404)
+        {
+            return null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    public async Task PutAsync(
+        KnowledgeRecord record,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await container
+                .GetBlobClient($"records/{record.Id}.json")
+                .UploadAsync(
+                    BinaryData.FromBytes(
+                        JsonSerializer.SerializeToUtf8Bytes(
+                            record,
+                            RuntimeJsonOptions.Web)),
+                    new BlobUploadOptions
+                    {
+                        Conditions = new BlobRequestConditions
+                        {
+                            IfNoneMatch = ETag.All,
+                        },
+                    },
+                    cancellationToken);
+        }
+        catch (RequestFailedException exception)
+            when (exception.Status is 409 or 412)
+        {
+            // Another instance learned the same thing first; keep its copy.
+        }
+    }
+
+    public async Task<bool> TryTakeAsync(
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        BlobClient blob = container.GetBlobClient(
+            $"budget/{now.UtcDateTime:yyyyMMdd}.json");
+        for (int attempt = 0; attempt < Attempts; attempt++)
+        {
+            int used = 0;
+            var conditions = new BlobRequestConditions();
+            try
+            {
+                BlobDownloadResult download =
+                    (await blob.DownloadContentAsync(cancellationToken)).Value;
+                using JsonDocument json =
+                    JsonDocument.Parse(download.Content.ToMemory());
+                used = json.RootElement.TryGetProperty(
+                        "calls",
+                        out JsonElement calls)
+                    && calls.TryGetInt32(out int parsed)
+                    ? parsed
+                    : options.ModelCallsPerDay;
+                conditions.IfMatch = download.Details.ETag;
+            }
+            catch (RequestFailedException exception)
+                when (exception.Status == 404)
+            {
+                conditions.IfNoneMatch = ETag.All;
+            }
+            catch (JsonException)
+            {
+                used = options.ModelCallsPerDay;
+                conditions.IfNoneMatch = ETag.All;
+            }
+
+            if (used >= options.ModelCallsPerDay)
+            {
+                return false;
+            }
+
+            try
+            {
+                await blob.UploadAsync(
+                    BinaryData.FromString($"{{\"calls\":{used + 1}}}"),
+                    new BlobUploadOptions { Conditions = conditions },
+                    cancellationToken);
+                return true;
+            }
+            catch (RequestFailedException exception)
+                when (exception.Status is 409 or 412)
+            {
+                // Another instance took a call at the same moment; read again.
+            }
+        }
+
+        return false;
+    }
+}
+
+public sealed class BlobRuleLedger(BlobContainerClient container) : IRuleLedger
+{
+    private const int MaximumTargets = 200;
+
+    public async Task<ActiveRule?> GetActiveAsync(
+        string targetKey,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            BlobDownloadResult download = (await container
+                .GetBlobClient($"targets/{targetKey}.json")
+                .DownloadContentAsync(cancellationToken)).Value;
+            return Parse(download.Content.ToString());
+        }
+        catch (RequestFailedException exception)
+            when (exception.Status == 404)
+        {
+            return null;
+        }
+    }
+
+    public async Task<IReadOnlyList<ActiveRule>> ListActiveAsync(
+        CancellationToken cancellationToken)
+    {
+        var names = new List<string>();
+        await foreach (BlobItem item in container.GetBlobsAsync(
+            BlobTraits.None,
+            BlobStates.None,
+            "targets/",
+            cancellationToken))
+        {
+            names.Add(item.Name);
+            if (names.Count >= MaximumTargets)
+            {
+                break;
+            }
+        }
+
+        var rules = new ActiveRule?[names.Count];
+        await Parallel.ForEachAsync(
+            Enumerable.Range(0, names.Count),
+            new ParallelOptions
+            {
+                MaxDegreeOfParallelism = 6,
+                CancellationToken = cancellationToken,
+            },
+            async (index, token) =>
+            {
+                try
+                {
+                    BlobDownloadResult download = (await container
+                        .GetBlobClient(names[index])
+                        .DownloadContentAsync(token)).Value;
+                    rules[index] = Parse(download.Content.ToString());
+                }
+                catch (RequestFailedException exception)
+                    when (exception.Status == 404)
+                {
+                    rules[index] = null;
+                }
+            });
+        return rules.OfType<ActiveRule>().ToArray();
+    }
+
+    public static ActiveRule? Parse(string json)
+    {
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(json);
+            JsonElement root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || Text(root, "kind") != "target_state"
+                || Text(root, "state") != "active"
+                || Text(root, "targetKey") is not { Length: > 0 } key
+                || Text(root, "azureResourceId") is not { } resource
+                || !ArmIdentifiers.IsResourceId(resource)
+                || Text(root, "alertRuleName") is not { Length: > 0 } rule
+                || Text(root, "operationId") is not { Length: > 0 } operation)
+            {
+                return null;
+            }
+
+            return new ActiveRule(
+                key,
+                resource,
+                rule,
+                operation,
+                CanonicalJson.Hash(json));
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static string? Text(JsonElement element, string name)
+    {
+        return element.TryGetProperty(name, out JsonElement value)
+            && value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
+    }
+}

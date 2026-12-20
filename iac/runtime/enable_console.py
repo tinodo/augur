@@ -470,10 +470,18 @@ def enable(arguments: argparse.Namespace) -> str:
     # The person running the script is always allowed, so a run can never lock
     # its own operator out; --allow adds others.
     people = resolve_people([signed_in, *arguments.allow])
+    # Being allowed to open the console is not being allowed to approve in it:
+    # only the people named here (always including you) can approve monitoring
+    # changes, and every approver must also be allowed to sign in.
+    approvers = resolve_people([signed_in, *arguments.approver]) if arguments.approver else [signed_in]
+    people = [*people, *(person for person in approvers if person not in people)]
     roles = {
         **resolve_role_parameters(),
         "product": product,
         "simulationEnabled": "true" if arguments.enable_simulation else "false",
+        "autopilotEnabled": "true" if arguments.enable_autopilot else "false",
+        "approverObjectIds": ",".join(approvers),
+        "ruleAllowanceMicrosUsd": str(arguments.rule_allowance_usd * 1_000_000),
     }
 
     suffix = runtime_suffix(arguments.resource_group)
@@ -551,9 +559,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Augur only: let the console place one simulated delivery in its inbound queue. "
         "Leave it off outside development; turning it off again removes the grant.",
     )
+    parser.add_argument(
+        "--approver",
+        action="append",
+        default=[],
+        metavar="USER",
+        type=argument(PERSON, "The user"),
+        help="Augur only: user principal name or object ID allowed to approve monitoring changes, in addition to "
+        "you; repeat for more people. They are also allowed to sign in. Everyone else on the --allow list can look "
+        "but not approve.",
+    )
+    parser.add_argument(
+        "--enable-autopilot",
+        action="store_true",
+        help="Augur only: let the console record your approvals of monitoring changes and hand them to the "
+        "executor. Run enable_autopilot.py, which calls this, so the rest of the setup exists; leaving this off "
+        "keeps the console read-only.",
+    )
+    parser.add_argument(
+        "--rule-allowance-usd",
+        type=int,
+        default=5,
+        choices=range(1, 1001),
+        metavar="USD",
+        help="Augur only: monthly allowance, in US dollars, for the alert rules you approve (default 5). "
+        "The console refuses an approval that would go over it.",
+    )
     arguments = parser.parse_args(argv)
     if arguments.enable_simulation and arguments.product != "augur":
         parser.error("--enable-simulation only applies to the Augur console; Herald's console is read-only.")
+    if arguments.enable_autopilot and arguments.product != "augur":
+        parser.error("--enable-autopilot only applies to the Augur console; Herald's console is read-only.")
     try:
         host = enable(arguments)
     except EnableError as error:

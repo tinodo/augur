@@ -43,10 +43,17 @@ public static class StorageClients
         TokenCredential credential,
         string containerName)
     {
-        return new BlobServiceClient(
-                Parse(endpoint, "blob"),
-                credential)
+        return BlobService(endpoint, credential)
             .GetBlobContainerClient(containerName);
+    }
+
+    public static BlobServiceClient BlobService(
+        string? endpoint,
+        TokenCredential credential)
+    {
+        return new BlobServiceClient(
+            Parse(endpoint, "blob"),
+            credential);
     }
 
     // The Functions queue binding writes and reads Base64 by default, so a

@@ -108,9 +108,13 @@ public interface IThrottleStore
         CancellationToken cancellationToken);
 }
 
-public sealed class SmokeThrottle(IThrottleStore store) : ISmokeThrottle
+public sealed class SmokeThrottle(
+    IThrottleStore store,
+    TimeSpan? minimumInterval = null) : ISmokeThrottle
 {
     public static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
+
+    private readonly TimeSpan interval = minimumInterval ?? Interval;
 
     public async Task<ThrottleDecision> TryAcquireAsync(
         DateTimeOffset now,
@@ -121,9 +125,9 @@ public sealed class SmokeThrottle(IThrottleStore store) : ISmokeThrottle
         if (current is not null)
         {
             TimeSpan elapsed = now - current.Last;
-            if (elapsed >= TimeSpan.Zero && elapsed < Interval)
+            if (elapsed >= TimeSpan.Zero && elapsed < interval)
             {
-                return Denied(Interval - elapsed);
+                return Denied(interval - elapsed);
             }
         }
 
@@ -132,7 +136,7 @@ public sealed class SmokeThrottle(IThrottleStore store) : ISmokeThrottle
                 current?.ETag,
                 cancellationToken)
             ? new ThrottleDecision(true, 0)
-            : Denied(Interval);
+            : Denied(interval);
     }
 
     private static ThrottleDecision Denied(TimeSpan remaining)
@@ -145,18 +149,17 @@ public sealed class SmokeThrottle(IThrottleStore store) : ISmokeThrottle
 
 // One blob with an ETag precondition gives every instance the same view of
 // the last accepted request, so scaling out cannot multiply the allowance.
-public sealed class BlobThrottleStore(BlobContainerClient container)
-    : IThrottleStore
+public sealed class BlobThrottleStore(
+    BlobContainerClient container,
+    string blobName = "smoke-throttle.json") : IThrottleStore
 {
-    private const string BlobName = "smoke-throttle.json";
-
     public async Task<ThrottleRecord?> ReadAsync(
         CancellationToken cancellationToken)
     {
         try
         {
             BlobDownloadResult result = (await container
-                .GetBlobClient(BlobName)
+                .GetBlobClient(blobName)
                 .DownloadContentAsync(cancellationToken)).Value;
             return new ThrottleRecord(
                 ReadLast(result.Content),
@@ -187,7 +190,7 @@ public sealed class BlobThrottleStore(BlobContainerClient container)
         try
         {
             await container
-                .GetBlobClient(BlobName)
+                .GetBlobClient(blobName)
                 .UploadAsync(
                     BinaryData.FromString(
                         JsonSerializer.Serialize(new { lastUtc = now })),

@@ -9,21 +9,30 @@ Host.CreateDefaultBuilder(args)
     .ConfigureServices((context, services) =>
     {
         TokenCredential credential = ManagedIdentityFactory.Create(
-            context.Configuration["AugurIdentity:ClientId"]);
-        BlobServiceClient blobService = BlobClientFactory.Create(
-            context.Configuration,
+            context.Configuration["HandsIdentity:ClientId"]);
+        // Approvals, scopes, requests and the ledger live in the console's
+        // own storage: only the console can write what Hands trusts.
+        BlobServiceClient decisions = BlobClientFactory.Create(
+            context.Configuration["HandsDecisions:BlobServiceUri"],
             credential);
 
         services.AddSingleton(credential);
-        services.AddSingleton(blobService);
         services.AddSingleton(TimeProvider.System);
         services.Configure<HandsOptions>(
             context.Configuration.GetSection("Hands"));
         services.AddSingleton<HandsExecutionParser>();
-        services.AddSingleton<IExecutionScopeStore, BlobExecutionScopeStore>();
-        services.AddSingleton<IApprovalStore, BlobApprovalStore>();
+        services.AddSingleton<IExecutionScopeStore>(
+            new BlobExecutionScopeStore(decisions));
+        services.AddSingleton<IApprovalStore>(
+            new BlobApprovalStore(decisions));
+        services.AddSingleton<IExecutionRequestStore>(
+            new BlobExecutionRequestStore(decisions));
+        services.AddSingleton<IOutcomeLedger>(
+            new BlobOutcomeLedger(decisions));
         services.AddSingleton<IMetricAlertClient, AzureMetricAlertClient>();
+        services.AddSingleton<IResourceProbe, AzureResourceProbe>();
         services.AddSingleton<HandsOperationService>();
+        services.AddSingleton<ApprovedOperationRunner>();
     })
     .Build()
     .Run();

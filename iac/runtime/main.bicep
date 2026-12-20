@@ -11,8 +11,17 @@ param monitoringMetricsPublisherRoleId string
 var suffix = take(uniqueString(subscription().subscriptionId, resourceGroup().id, 'monitoring-autopilot-runtime'), 8)
 var heraldStorageName = 'stherald${suffix}'
 var augurStorageName = 'staugur${suffix}'
+// Hands runs with the right to write alert rules, so the code it runs is kept
+// where no other Augur worker can write it: its own blob-only storage account,
+// reachable only by Hands' own identity.
+var handsPackageStorageName = 'sthandspkg${suffix}'
+var handsPackageContainerName = 'deploy-hands'
 var heraldIdentityName = 'id-herald-runtime-${suffix}'
 var augurIdentityName = 'id-augur-runtime-${suffix}'
+var handsIdentityName = 'id-augur-hands-${suffix}'
+var aiAccountName = 'aif-augur-${suffix}'
+var aiDeploymentName = 'gpt-6-luna'
+var rulesResourceGroupName = 'rg-augur-rules-${suffix}'
 var logAnalyticsName = 'log-monitoring-autopilot-${suffix}'
 var heraldApplicationInsightsName = 'appi-herald-${suffix}'
 var augurApplicationInsightsName = 'appi-augur-${suffix}'
@@ -28,12 +37,15 @@ var heraldQueueEndpoint = 'https://${heraldStorageName}.queue.${environment().su
 var augurQueueEndpoint = 'https://${augurStorageName}.queue.${environment().suffixes.storage}/'
 var heraldTableEndpoint = 'https://${heraldStorageName}.table.${environment().suffixes.storage}/'
 var augurTableEndpoint = 'https://${augurStorageName}.table.${environment().suffixes.storage}/'
+var aiEndpoint = 'https://${aiAccountName}.cognitiveservices.azure.com/'
+var rulesResourceGroupId = subscriptionResourceId('Microsoft.Resources/resourceGroups', rulesResourceGroupName)
+// The decisions the owner makes live in the console's own storage, so only the console can write them.
+var consoleBlobEndpoint = 'https://stconsole${suffix}.blob.${environment().suffixes.storage}/'
 var deploymentContainers = [
   'deploy-feed-controller'
   'deploy-sanitizer'
   'deploy-archive'
   'deploy-brain'
-  'deploy-hands'
   'deploy-scope-controller'
   'deploy-librarian'
   'deploy-registrar'
@@ -46,6 +58,8 @@ var runtimeContainers = [
   'augur-scopes'
   'augur-evidence'
   'augur-approvals'
+  'augur-knowledge'
+  'augur-proposals'
 ]
 var heraldContainers = concat(take(deploymentContainers, 3), take(runtimeContainers, 3))
 var augurContainers = concat(skip(deploymentContainers, 3), skip(runtimeContainers, 3))
@@ -79,7 +93,7 @@ var augurApps = [
   {
     name: 'func-augur-hands-${suffix}'
     worker: 'Hands'
-    container: 'deploy-hands'
+    container: handsPackageContainerName
     plan: 'asp-augur-runtime-${suffix}'
   }
   {
@@ -229,6 +243,56 @@ resource augurIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01
   tags: union(commonTags, {
     product: 'augur'
   })
+}
+
+// Only Hands signs in as this identity, and only to write alert rules in the
+// rules group and to read the owner's decisions. The shared identity above
+// never gets either right.
+resource handsIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: handsIdentityName
+  location: location
+  tags: union(commonTags, {
+    product: 'augur'
+    worker: 'Hands'
+  })
+}
+
+// The model that drafts what to watch. It sees only a resource type and the
+// metric names Azure publishes for it, answers through Microsoft Entra only,
+// and is limited to a small daily number of calls by Brain.
+resource aiAccount 'Microsoft.CognitiveServices/accounts@2025-06-01' = {
+  name: aiAccountName
+  location: location
+  kind: 'AIServices'
+  sku: {
+    name: 'S0'
+  }
+  properties: {
+    customSubDomainName: aiAccountName
+    publicNetworkAccess: 'Enabled'
+    disableLocalAuth: true
+  }
+  tags: union(commonTags, {
+    product: 'augur'
+  })
+}
+
+resource aiDeployment 'Microsoft.CognitiveServices/accounts/deployments@2025-06-01' = {
+  parent: aiAccount
+  name: aiDeploymentName
+  sku: {
+    name: 'GlobalStandard'
+    capacity: 20
+  }
+  properties: {
+    model: {
+      format: 'OpenAI'
+      name: aiDeploymentName
+      version: '2026-09-22'
+    }
+    versionUpgradeOption: 'NoAutoUpgrade'
+    raiPolicyName: 'Microsoft.DefaultV2'
+  }
 }
 
 resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
@@ -413,11 +477,72 @@ module augurStorage 'br/public:avm/res/storage/storage-account:0.8.3' = {
         {
           name: 'augur-monitoring-candidates'
         }
+        {
+          name: 'augur-approved-operations'
+        }
+        {
+          name: 'augur-approved-operations-poison'
+        }
+        {
+          name: 'augur-assessments'
+        }
+        {
+          name: 'augur-assessments-poison'
+        }
+        {
+          name: 'augur-reconcile'
+        }
+        {
+          name: 'augur-reconcile-poison'
+        }
       ]
     }
     enableTelemetry: false
     tags: union(commonTags, {
       product: 'augur'
+    })
+  }
+}
+
+module handsPackageStorage 'br/public:avm/res/storage/storage-account:0.8.3' = {
+  name: 'hands-package-storage'
+  params: {
+    name: handsPackageStorageName
+    location: location
+    kind: 'StorageV2'
+    skuName: 'Standard_LRS'
+    allowSharedKeyAccess: false
+    defaultToOAuthAuthentication: true
+    allowBlobPublicAccess: false
+    publicNetworkAccess: 'Disabled'
+    networkAcls: {
+      bypass: 'None'
+      defaultAction: 'Deny'
+    }
+    minimumTlsVersion: 'TLS1_2'
+    requireInfrastructureEncryption: true
+    privateEndpoints: [
+      {
+        name: 'pep-augur-handspkg-blob-${suffix}'
+        service: 'blob'
+        subnetResourceId: '${virtualNetwork.id}/subnets/${privateEndpointSubnetName}'
+        privateDnsZoneGroupName: 'default'
+        privateDnsZoneResourceIds: [
+          blobPrivateDnsZone.id
+        ]
+      }
+    ]
+    blobServices: {
+      containers: [
+        {
+          name: handsPackageContainerName
+        }
+      ]
+    }
+    enableTelemetry: false
+    tags: union(commonTags, {
+      product: 'augur'
+      worker: 'Hands'
     })
   }
 }
@@ -550,6 +675,35 @@ resource augurStorageTableRole 'Microsoft.Authorization/roleAssignments@2022-04-
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageTableDataContributorRoleId)
     principalId: augurIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource handsPackageStorageAccount 'Microsoft.Storage/storageAccounts@2023-05-01' existing = {
+  name: handsPackageStorageName
+}
+
+resource handsPackageBlobService 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' existing = {
+  parent: handsPackageStorageAccount
+  name: 'default'
+}
+
+resource handsPackageContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' existing = {
+  parent: handsPackageBlobService
+  name: handsPackageContainerName
+}
+
+// The one identity that can read and write Hands' code. The shared worker
+// identity has no role on this account, so another worker cannot replace it.
+resource handsPackageRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(handsPackageContainer.id, handsIdentity.id, storageBlobDataOwnerRoleId)
+  scope: handsPackageContainer
+  dependsOn: [
+    handsPackageStorage
+  ]
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageBlobDataOwnerRoleId)
+    principalId: handsIdentity.properties.principalId
     principalType: 'ServicePrincipal'
   }
 }
@@ -706,6 +860,57 @@ module heraldFunctions 'br/public:avm/res/web/site:0.15.1' = [
   }
 ]
 
+// Settings every Augur worker gets. The ones below it belong to one worker
+// each, so a worker is never handed a setting for something it does not do.
+var augurAppSettings = {
+  AzureWebJobsStorage__credential: 'managedidentity'
+  AzureWebJobsStorage__clientId: augurIdentity.properties.clientId
+  AzureWebJobsStorage__blobServiceUri: augurStorage.outputs.primaryBlobEndpoint
+  AzureWebJobsStorage__queueServiceUri: augurQueueEndpoint
+  AzureWebJobsStorage__tableServiceUri: augurTableEndpoint
+  APPLICATIONINSIGHTS_AUTHENTICATION_STRING: 'ClientId=${augurIdentity.properties.clientId};Authorization=AAD'
+  APPLICATIONINSIGHTS_CONNECTION_STRING: augurApplicationInsights.outputs.connectionString
+  Runtime__Product: 'Augur'
+  AugurState__BlobServiceUri: augurStorage.outputs.primaryBlobEndpoint
+  AugurIdentity__ClientId: augurIdentity.properties.clientId
+  AugurStorage__credential: 'managedidentity'
+  AugurStorage__clientId: augurIdentity.properties.clientId
+  AugurStorage__queueServiceUri: augurQueueEndpoint
+  HeraldQueue__credential: 'managedidentity'
+  HeraldQueue__clientId: augurIdentity.properties.clientId
+  HeraldQueue__queueServiceUri: augurQueueEndpoint
+}
+
+// Brain looks at resources and drafts proposals. It reads Azure and calls the
+// model; it can write nothing the executor trusts.
+var brainAppSettings = {
+  Brain__ArmEndpoint: environment().resourceManager
+  Brain__ArmScope: '${environment().resourceManager}/.default'
+  Brain__ModelEndpoint: aiEndpoint
+  Brain__ModelScope: 'https://cognitiveservices.azure.com/.default'
+  Brain__ModelDeployment: aiDeploymentName
+  Brain__ModelApiVersion: '2025-04-01-preview'
+  Brain__ModelCallsPerDay: '60'
+  Brain__EnrolledResourceGroupIds: resourceGroup().id
+  Brain__RulesResourceGroupId: rulesResourceGroupId
+  Brain__DecisionsBlobServiceUri: consoleBlobEndpoint
+  Brain__ProposalHours: '24'
+}
+
+// Hands carries out what the owner approved. It signs in as its own identity,
+// reads the decisions from the console's storage, and writes alert rules only
+// into the rules group.
+var handsAppSettings = {
+  Hands__ExecutionEnabled: 'true'
+  Hands__RulesResourceGroupId: rulesResourceGroupId
+  Hands__EnrolledResourceGroupIds: resourceGroup().id
+  HandsIdentity__ClientId: handsIdentity.properties.clientId
+  HandsDecisions__BlobServiceUri: consoleBlobEndpoint
+  HandsQueue__credential: 'managedidentity'
+  HandsQueue__clientId: handsIdentity.properties.clientId
+  HandsQueue__queueServiceUri: augurQueueEndpoint
+}
+
 module augurFunctions 'br/public:avm/res/web/site:0.15.1' = [
   for (app, index) in augurApps: {
     name: '${app.worker}-runtime-function'
@@ -714,6 +919,7 @@ module augurFunctions 'br/public:avm/res/web/site:0.15.1' = [
       augurStorageQueueRole
       augurStorageTableRole
       augurApplicationInsightsRole
+      handsPackageRole
     ]
     params: {
       name: app.name
@@ -722,7 +928,10 @@ module augurFunctions 'br/public:avm/res/web/site:0.15.1' = [
       serverFarmResourceId: augurPlans[index].id
       virtualNetworkSubnetId: '${virtualNetwork.id}/subnets/${flexSubnetName}'
       managedIdentities: {
-        userAssignedResourceIds: [
+        userAssignedResourceIds: app.worker == 'Hands' ? [
+          augurIdentity.id
+          handsIdentity.id
+        ] : [
           augurIdentity.id
         ]
       }
@@ -730,10 +939,12 @@ module augurFunctions 'br/public:avm/res/web/site:0.15.1' = [
         deployment: {
           storage: {
             type: 'blobContainer'
-            value: '${augurStorage.outputs.primaryBlobEndpoint}${app.container}'
+            value: app.worker == 'Hands'
+              ? '${handsPackageStorage.outputs.primaryBlobEndpoint}${handsPackageContainerName}'
+              : '${augurStorage.outputs.primaryBlobEndpoint}${app.container}'
             authentication: {
               type: 'UserAssignedIdentity'
-              userAssignedIdentityResourceId: augurIdentity.id
+              userAssignedIdentityResourceId: app.worker == 'Hands' ? handsIdentity.id : augurIdentity.id
             }
           }
         }
@@ -746,26 +957,14 @@ module augurFunctions 'br/public:avm/res/web/site:0.15.1' = [
           version: '10.0'
         }
       }
-      appSettingsKeyValuePairs: {
-        AzureWebJobsStorage__credential: 'managedidentity'
-        AzureWebJobsStorage__clientId: augurIdentity.properties.clientId
-        AzureWebJobsStorage__blobServiceUri: augurStorage.outputs.primaryBlobEndpoint
-        AzureWebJobsStorage__queueServiceUri: augurQueueEndpoint
-        AzureWebJobsStorage__tableServiceUri: augurTableEndpoint
-        APPLICATIONINSIGHTS_AUTHENTICATION_STRING: 'ClientId=${augurIdentity.properties.clientId};Authorization=AAD'
-        APPLICATIONINSIGHTS_CONNECTION_STRING: augurApplicationInsights.outputs.connectionString
-        Runtime__Product: 'Augur'
-        Runtime__Worker: app.worker
-        AugurState__BlobServiceUri: augurStorage.outputs.primaryBlobEndpoint
-        AugurIdentity__ClientId: augurIdentity.properties.clientId
-        AugurStorage__credential: 'managedidentity'
-        AugurStorage__clientId: augurIdentity.properties.clientId
-        AugurStorage__queueServiceUri: augurQueueEndpoint
-        HeraldQueue__credential: 'managedidentity'
-        HeraldQueue__clientId: augurIdentity.properties.clientId
-        HeraldQueue__queueServiceUri: augurQueueEndpoint
-        Hands__ExecutionEnabled: 'false'
-      }
+      appSettingsKeyValuePairs: union(
+        augurAppSettings,
+        {
+          Runtime__Worker: app.worker
+        },
+        app.worker == 'Brain' ? brainAppSettings : {},
+        app.worker == 'Hands' ? handsAppSettings : {}
+      )
       httpsOnly: true
       clientAffinityEnabled: false
       publicNetworkAccess: 'Enabled'
@@ -808,11 +1007,15 @@ resource resourceGroupTopic 'Microsoft.EventGrid/systemTopics@2025-02-15' = {
 }
 
 output heraldStorageAccountName string = heraldStorageName
-output augurStorageAccountName string = augurStorageName
+output augurStorageAccountName string = augurStorageName
+output handsPackageStorageAccountName string = handsPackageStorageName
 output heraldFunctionApps array = [for app in heraldApps: app.name]
 output augurFunctionApps array = [for app in augurApps: app.name]
 output heraldIdentityResourceId string = heraldIdentity.id
 output augurIdentityResourceId string = augurIdentity.id
+output handsIdentityResourceId string = handsIdentity.id
+output aiAccountName string = aiAccount.name
+output rulesResourceGroupName string = rulesResourceGroupName
 output logAnalyticsResourceId string = logAnalytics.id
 output resourceGroupTopicName string = resourceGroupTopic.name
 output virtualNetworkResourceId string = virtualNetwork.id
