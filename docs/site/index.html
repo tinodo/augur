@@ -520,8 +520,9 @@ html[data-theme="dark"] {
           <h1>Monitoring proposals, ready for review.</h1>
           <p class="lede">
             Augur consumes canonical resource changes from Herald, creates
-            versioned monitoring drafts, resolves the supporting scope and
-            evidence, and exposes an approval-gated execution path.
+            versioned monitoring drafts, proposes an alert rule for each
+            resource that needs one, and creates it in Azure only after you
+            approve it in the operator console.
           </p>
           <div class="actions">
             <a class="button primary" href="https://github.com/tinodo/augur"
@@ -545,7 +546,7 @@ html[data-theme="dark"] {
             </li>
             <li>
               <strong>Execution</strong>
-              <span>Exact approval, scope and hash binding</span>
+              <span>Only after you approve, bound to exact scope and hashes</span>
             </li>
           </ul>
         </aside>
@@ -582,11 +583,13 @@ html[data-theme="dark"] {
             </article>
             <article class="card">
               <span class="card-number">3</span>
-              <h3>Review and execute</h3>
+              <h3>Propose, approve, create</h3>
               <p>
-                Operators retrieve the draft, decide whether it should proceed,
-                and can enable Hands for an exact, approved operation. Invalid
-                or incomplete authority is rejected.
+                Brain asks a model once per resource type which metric is worth
+                watching, tests the rule against the resource's last day of
+                metrics and writes a proposal. You approve it in the console,
+                and Hands creates exactly that alert rule. Invalid or
+                incomplete authority is rejected.
               </p>
             </article>
           </div>
@@ -597,7 +600,7 @@ html[data-theme="dark"] {
         <div class="shell">
           <div class="section-head">
             <p class="section-kicker">Runtime controls</p>
-            <h2>Drafts are available; actions remain controlled.</h2>
+            <h2>Proposals are available; changes need your approval.</h2>
           </div>
           <div class="split">
             <div class="notice success">
@@ -612,10 +615,10 @@ html[data-theme="dark"] {
             <div class="notice">
               <h3>Approval-gated execution</h3>
               <ul class="feature-list">
-                <li>Hands fails closed while execution is disabled.</li>
-                <li>Exact scope and approval records are required.</li>
-                <li>Operation, package, evidence and artifact hashes are bound.</li>
-                <li>Only admitted upsert or cleanup operations can run.</li>
+                <li>Nothing is created until you approve it in the console.</li>
+                <li>Your approval is recorded where only the console can write; Hands reads it.</li>
+                <li>Exact scope and approval records are required, and operation, card and metric plan hashes are bound.</li>
+                <li>Only metric alert rules, only in the rules resource group, only for enrolled resources.</li>
               </ul>
             </div>
           </div>
@@ -642,6 +645,7 @@ html[data-theme="dark"] {
               <ul class="feature-list">
                 <li>One page, signed in with Microsoft Entra ID; only the people you list can open it.</li>
                 <li>Live queue depth, failed messages and the newest review drafts, refreshed every 30 seconds. Augur keeps a resource only as a hash, so drafts show a short hash, not a name.</li>
+                <li>The proposals waiting for you, with Approve, Approve selected and a plain-words condition; the rules Augur manages; and what happened to each approval, with Try again.</li>
                 <li>An optional, development-only button places one clearly labelled simulated delivery in the Augur inbound queue. It enters at that queue, not at the feed, and changes nothing in Azure.</li>
               </ul>
             </div>
@@ -697,7 +701,7 @@ html[data-theme="dark"] {
                 <tr>
                   <td><strong>Operator console</strong></td>
                   <td>Function App → Overview → Default domain</td>
-                  <td>Live queues, failed messages, review drafts and, in development, the simulated delivery</td>
+                  <td>Proposals to approve, managed rules, decisions, live queues, failed messages, review drafts and, in development, the simulated delivery</td>
                 </tr>
                 <tr>
                   <td><strong>Azure Monitor workbook</strong></td>
@@ -718,16 +722,22 @@ html[data-theme="dark"] {
                   <td><strong>Augur Storage queues</strong></td>
                   <td>Data storage → Queues</td>
                   <td>
-                    <code>herald-events</code> and
-                    <code>augur-monitoring-candidates</code>
+                    <code>herald-events</code>,
+                    <code>augur-monitoring-candidates</code>,
+                    <code>augur-assessments</code>,
+                    <code>augur-reconcile</code> and
+                    <code>augur-approved-operations</code>
                   </td>
                 </tr>
                 <tr>
                   <td><strong>Augur Storage containers</strong></td>
                   <td>Data storage → Containers</td>
                   <td>
-                    <code>augur-drafts</code>, <code>augur-scopes</code>,
-                    <code>augur-evidence</code>, and <code>augur-approvals</code>
+                    <code>augur-drafts</code>, <code>augur-proposals</code>,
+                    <code>augur-knowledge</code>, <code>augur-scopes</code>,
+                    <code>augur-evidence</code>, and <code>augur-approvals</code>.
+                    The console's own storage holds your approvals and the
+                    executor's outcomes.
                   </td>
                 </tr>
                 <tr>
@@ -758,10 +768,12 @@ html[data-theme="dark"] {
 | project timestamp, cloud_RoleName, operation_Name, type, outerMessage
 | order by timestamp desc</code></pre>
           <div class="notice warning" style="margin-top: 1rem">
-            <strong>Execution is disabled.</strong> An approved draft can be
-            visible while Hands still returns a controlled denial. Azure
-            Monitor changes appear only after execution is enabled and exact
-            scope, approval, operation and content bindings pass.
+            <strong>Nothing is created until you approve it.</strong> A
+            proposal can wait in the console without any Azure Monitor
+            resource being changed. A rule appears in the rules resource group
+            only after you approve it and exact scope, approval, operation and
+            content bindings pass. Rules only detect: fired alerts show up in
+            Azure Monitor, Alerts.
           </div>
           <div class="notice" style="margin-top: 1rem">
             <strong>Private Storage.</strong> Runtime Storage accounts disable
@@ -793,13 +805,13 @@ html[data-theme="dark"] {
               <tbody>
                 <tr>
                   <td><strong>Brain</strong></td>
-                  <td>Validate Herald events and create monitoring candidates</td>
-                  <td><code>herald-events</code> to <code>augur-monitoring-candidates</code></td>
+                  <td>Validate Herald events, create candidates, and draft monitoring proposals</td>
+                  <td><code>herald-events</code> to <code>augur-monitoring-candidates</code> and <code>augur-assessments</code></td>
                 </tr>
                 <tr>
                   <td><strong>Hands</strong></td>
-                  <td>Run an exact operation after explicit admission and approval</td>
-                  <td>Function-authenticated <code>POST /operations</code></td>
+                  <td>Create or remove one alert rule after you approved it</td>
+                  <td>Queue <code>augur-approved-operations</code>, its own identity</td>
                 </tr>
                 <tr>
                   <td><strong>ScopeController</strong></td>
@@ -820,11 +832,12 @@ html[data-theme="dark"] {
             </table>
           </div>
           <p class="muted" style="margin-top: 1rem">
-            A sixth app, the operator console, sits outside this path. It has
-            its own managed identity, reads the Augur drafts and queue depth,
-            and can optionally place one clearly labelled simulated delivery
-            in the Augur inbound queue. It holds no role on scopes, evidence,
-            approvals, Azure Monitor or the data of any other product.
+            A sixth app, the operator console, is where you decide. It has its
+            own managed identity, reads the proposals, drafts and queue depth,
+            records your approvals in its own storage, and can optionally
+            place one clearly labelled simulated delivery in the Augur inbound
+            queue. It holds no role on Azure Monitor or on the data of any
+            other product.
           </p>
         </div>
       </section>
@@ -913,18 +926,19 @@ html[data-theme="dark"] {
             <article class="card">
               <h3>Execution path</h3>
               <ul class="boundary-list">
-                <li>requires explicit enablement;</li>
-                <li>requires current scope and owner approval records;</li>
+                <li>starts only from an operation you approved;</li>
+                <li>requires current scope and owner approval records written by the console;</li>
                 <li>compares operation, card, metric plan and artifact hashes;</li>
                 <li>uses managed identity for the Azure Monitor operation.</li>
               </ul>
             </article>
           </div>
           <div class="notice" style="margin-top: 1rem">
-            <strong>Execution defaults to disabled.</strong> Enabling Hands
-            changes behavior only after exact scope, approval and operation
-            bindings are available; otherwise the endpoint returns a
-            controlled denial.
+            <strong>No approval, no change.</strong> Hands acts only on an
+            operation whose exact scope, approval and operation bindings the
+            console recorded; otherwise it returns a controlled denial. It
+            signs in as its own managed identity, which can only read, write
+            and delete metric alert rules in the rules resource group.
           </div>
         </div>
       </section>

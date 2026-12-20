@@ -19,6 +19,27 @@ public interface IExecutionScopeStore
         CancellationToken cancellationToken);
 }
 
+public interface IExecutionRequestStore
+{
+    Task<ReadOnlyMemory<byte>?> GetAsync(
+        string operationId,
+        CancellationToken cancellationToken);
+}
+
+public sealed class BlobExecutionRequestStore(
+    BlobServiceClient service) : IExecutionRequestStore
+{
+    public Task<ReadOnlyMemory<byte>?> GetAsync(
+        string operationId,
+        CancellationToken cancellationToken)
+    {
+        return BlobStateReader.ReadAsync(
+            service.GetBlobContainerClient("augur-requests"),
+            operationId,
+            cancellationToken);
+    }
+}
+
 public sealed class BlobApprovalStore(
     BlobServiceClient service) : IApprovalStore
 {

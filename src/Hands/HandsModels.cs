@@ -89,23 +89,37 @@ public enum ExecutionStatus
     Invalid,
     NotFound,
     Bound,
+    Unverified,
 }
+
+// What a successful operation changed, so the ledger can say what is now in
+// place without re-reading the request.
+public sealed record ExecutionDetails(
+    string TargetKey,
+    string AzureResourceId,
+    string AlertRuleName,
+    string? PlanHash,
+    long CostMicrosUsd,
+    bool Removed);
 
 public sealed record ExecutionResult(
     ExecutionStatus Status,
     string OperationId,
     string? AlertRuleId,
-    string? Reason)
+    string? Reason,
+    ExecutionDetails? Details = null)
 {
     public static ExecutionResult Applied(
         string operationId,
-        string alertRuleId)
+        string alertRuleId,
+        ExecutionDetails? details = null)
     {
         return new(
             ExecutionStatus.Applied,
             operationId,
             alertRuleId,
-            null);
+            null,
+            details);
     }
 
     public static ExecutionResult Denied(

@@ -7,9 +7,15 @@ public sealed class HandsOperationService(
     IApprovalStore approvalStore,
     IExecutionScopeStore scopeStore,
     IMetricAlertClient alertClient,
+    IResourceProbe resourceProbe,
     IOptions<HandsOptions> options,
     TimeProvider timeProvider)
 {
+    // The console that records an approval and the executor that reads it run
+    // on different machines, so a few seconds of clock difference must not
+    // turn a valid approval into a permanent refusal.
+    public static readonly TimeSpan ClockSkew = TimeSpan.FromMinutes(2);
+
     public async Task<ExecutionResult> ExecuteAsync(
         ReadOnlyMemory<byte> requestBytes,
         CancellationToken cancellationToken)
@@ -36,7 +42,7 @@ public sealed class HandsOperationService(
 
         RuleOperation operation = request.Operation;
         DateTimeOffset now = timeProvider.GetUtcNow();
-        if (now < operation.ObservedAt
+        if (now + ClockSkew < operation.ObservedAt
             || now >= operation.ExpiresAt)
         {
             return ExecutionResult.Denied(
@@ -66,7 +72,7 @@ public sealed class HandsOperationService(
             || scope is null
             || !parser.TryParseApproval(
                 approvalBytes.Value,
-                now,
+                now + ClockSkew,
                 out OperationApproval? approval)
             || approval is null)
         {
@@ -89,16 +95,24 @@ public sealed class HandsOperationService(
                 "scope or owner approval binding does not match");
         }
 
-        string alertRuleName =
-            ExpectedAlertRuleName(operation);
+        if (!PlacementAllowed(scope))
+        {
+            return ExecutionResult.Denied(
+                ExecutionStatus.Bound,
+                operation.Id,
+                "target or rules group is not enrolled");
+        }
+
+        string targetKey = TargetKey(operation);
+        string alertRuleName = ExpectedAlertRuleName(operation);
         if (operation.Operation == "cleanup")
         {
-            string resourceId = await alertClient.DeleteAsync(
+            return await CleanupAsync(
                 operation,
                 scope,
+                targetKey,
                 alertRuleName,
                 cancellationToken);
-            return ExecutionResult.Applied(operation.Id, resourceId);
         }
 
         RuleCard card = request.Card!;
@@ -131,15 +145,111 @@ public sealed class HandsOperationService(
                 "approved card and metric plan are not exact");
         }
 
-        string alertResourceId = await alertClient.UpsertAsync(
-            operation,
-            scope,
-            plan,
-            alertRuleName,
-            cancellationToken);
+        string alertResourceId;
+        try
+        {
+            alertResourceId = await alertClient.UpsertAsync(
+                operation,
+                scope,
+                plan,
+                alertRuleName,
+                cancellationToken);
+        }
+        catch (RuleNotOwnedException)
+        {
+            return ExecutionResult.Denied(
+                ExecutionStatus.Bound,
+                operation.Id,
+                "a rule with this name exists and is not managed by Augur");
+        }
+
         return ExecutionResult.Applied(
             operation.Id,
-            alertResourceId);
+            alertResourceId,
+            new ExecutionDetails(
+                targetKey,
+                scope.AzureResourceId,
+                alertRuleName,
+                plan.ContentHash,
+                operation.ProposedCostMicrosUsd ?? 0,
+                false));
+    }
+
+    private async Task<ExecutionResult> CleanupAsync(
+        RuleOperation operation,
+        ExecutionScope scope,
+        string targetKey,
+        string alertRuleName,
+        CancellationToken cancellationToken)
+    {
+        // Deleting a rule needs Azure's own word that the target is gone;
+        // an event, a listing or a denied read is not evidence of absence.
+        ProbeResult probe = await resourceProbe.CheckAsync(
+            scope.AzureResourceId,
+            cancellationToken);
+        switch (probe)
+        {
+            case ProbeResult.Present:
+                return ExecutionResult.Denied(
+                    ExecutionStatus.Bound,
+                    operation.Id,
+                    "the target still exists");
+            case ProbeResult.Forbidden:
+                return ExecutionResult.Denied(
+                    ExecutionStatus.Unverified,
+                    operation.Id,
+                    "absence of the target cannot be verified");
+            case ProbeResult.Unknown:
+                throw new TransientExecutionException(
+                    "the state of the target could not be read");
+        }
+
+        string resourceId;
+        try
+        {
+            resourceId = await alertClient.DeleteAsync(
+                operation,
+                scope,
+                alertRuleName,
+                cancellationToken);
+        }
+        catch (RuleNotOwnedException)
+        {
+            return ExecutionResult.Denied(
+                ExecutionStatus.Bound,
+                operation.Id,
+                "the rule is not managed by Augur");
+        }
+
+        return ExecutionResult.Applied(
+            operation.Id,
+            resourceId,
+            new ExecutionDetails(
+                targetKey,
+                scope.AzureResourceId,
+                alertRuleName,
+                null,
+                0,
+                true));
+    }
+
+    // Execution is limited by the owner's configuration, not only by data in
+    // storage: rules go to one resource group and only for targets in the
+    // enrolled groups.
+    private bool PlacementAllowed(ExecutionScope scope)
+    {
+        HandsOptions settings = options.Value;
+        if (string.IsNullOrWhiteSpace(settings.RulesResourceGroupId)
+            || !SameId(
+                scope.AlertResourceGroupId,
+                settings.RulesResourceGroupId))
+        {
+            return false;
+        }
+
+        string targetGroup = ResourceGroupOf(scope.AzureResourceId);
+        return settings.EnrolledGroups().Any(
+            enrolled => SameId(enrolled, targetGroup));
     }
 
     private static bool ValidateCoreBinding(
@@ -170,13 +280,32 @@ public sealed class HandsOperationService(
                 && approval.ArtifactHash == operation.ContentHash;
     }
 
-    public static string ExpectedAlertRuleName(
-        RuleOperation operation)
+    public static string TargetKey(RuleOperation operation)
     {
         string identity = CanonicalJson.Hash(
             $"{operation.Target.ResourceId}|" +
             operation.Target.Incarnation);
-        return $"augur-{identity[..32]}";
+        return identity[..32];
+    }
+
+    public static string ExpectedAlertRuleName(
+        RuleOperation operation)
+    {
+        return $"augur-{TargetKey(operation)}";
+    }
+
+    private static bool SameId(string left, string right)
+    {
+        return string.Equals(
+            left.TrimEnd('/'),
+            right.TrimEnd('/'),
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string ResourceGroupOf(string resourceId)
+    {
+        string[] segments = resourceId[1..].Split('/');
+        return "/" + string.Join('/', segments.Take(4));
     }
 
     private static string GetSubscriptionId(string resourceId)

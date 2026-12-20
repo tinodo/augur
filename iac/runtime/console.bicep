@@ -30,11 +30,21 @@ param entraClientId string = ''
 @description('Lets the Augur console place one simulated delivery in its inbound queue. Leave off outside development. Ignored by the Herald console, which is read-only.')
 param simulationEnabled bool = false
 
+@description('Augur only: lets the console record approvals from the owner and tell the executor to carry them out. Off keeps the console read-only. Ignored by the Herald console.')
+param autopilotEnabled bool = false
+
+@description('Monthly allowance, in millionths of a US dollar, for the alert rules the owner approves. The console refuses an approval that would go over it.')
+param ruleAllowanceMicrosUsd int = 5000000
+
+@description('Augur only: comma-separated Entra object IDs that may approve changes. Everyone else on the allow list can look but not approve. Empty means nobody can approve.')
+param approverObjectIds string = ''
+
 var suffix = take(uniqueString(subscription().subscriptionId, resourceGroup().id, 'monitoring-autopilot-runtime'), 8)
 var virtualNetworkName = 'vnet-monitoring-runtime-${suffix}'
 var flexSubnetName = 'snet-flex-runtime'
 var privateEndpointSubnetName = 'snet-private-endpoints'
 var blobPrivateDnsZoneName = 'privatelink.blob.${environment().suffixes.storage}'
+var rulesResourceGroupName = 'rg-augur-rules-${suffix}'
 
 // Exactly what each console may touch. The role assignments below are built
 // from these lists and from nothing else, so widening a console is a visible
@@ -50,6 +60,9 @@ var profiles = {
     readContainers: [
       'augur-drafts'
     ]
+    approvalReadContainers: [
+      'augur-proposals'
+    ]
     queues: [
       'herald-events'
       'augur-monitoring-candidates'
@@ -58,7 +71,11 @@ var profiles = {
       'herald-events-poison'
       'augur-monitoring-candidates-poison'
     ]
-    sendQueues: [
+    approvalSendQueues: [
+      'augur-approved-operations'
+      'augur-reconcile'
+    ]
+    simulationQueues: [
       'herald-events'
     ]
   }
@@ -73,6 +90,7 @@ var profiles = {
       'herald-archive'
       'herald-registry'
     ]
+    approvalReadContainers: []
     queues: [
       'raw-events'
       'herald-ingest'
@@ -83,10 +101,41 @@ var profiles = {
       'herald-ingest-poison'
       'herald-canonical-poison'
     ]
-    sendQueues: []
+    approvalSendQueues: []
+    simulationQueues: []
   }
 }
 var profile = profiles[product]
+
+// Approving and carrying out monitoring changes is an Augur-only feature that
+// the owner turns on. Everything it adds is listed here and in the profile
+// above, so the console is read-only again the moment it is left off.
+var approvalsOn = autopilotEnabled && product == 'augur'
+var readContainerNames = concat(profile.readContainers, approvalsOn ? profile.approvalReadContainers : [])
+// The owner's decisions are written to, and kept in, the console's own storage.
+// Only the console identity can write there. The executor and Brain are granted
+// their narrow access to these containers in autopilot-access.bicep.
+var decisionContainerNames = approvalsOn ? [
+  'augur-requests'
+  'augur-scopes'
+  'augur-approvals'
+  'augur-outcomes'
+] : []
+// Sending is always off for the console unless a feature below turns it on.
+var baseConsoleContainers = [
+  {
+    name: 'deploy-console'
+  }
+  {
+    name: 'console-state'
+  }
+]
+var decisionContainers = [
+  for name in decisionContainerNames: {
+    name: name
+  }
+]
+var sendQueueNames = concat(approvalsOn ? profile.approvalSendQueues : [], simulationEnabled ? profile.simulationQueues : [])
 
 var consoleIdentityName = 'id-${product}-console-${suffix}'
 var consolePlanName = 'asp-${product}-console-${suffix}'
@@ -127,7 +176,7 @@ resource productQueueService 'Microsoft.Storage/storageAccounts/queueServices@20
 }
 
 resource readContainers 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' existing = [
-  for name in profile.readContainers: {
+  for name in readContainerNames: {
     parent: productBlobService
     name: name
   }
@@ -141,7 +190,7 @@ resource productQueues 'Microsoft.Storage/storageAccounts/queueServices/queues@2
 ]
 
 resource sendQueues 'Microsoft.Storage/storageAccounts/queueServices/queues@2023-05-01' existing = [
-  for name in profile.sendQueues: {
+  for name in sendQueueNames: {
     parent: productQueueService
     name: name
   }
@@ -196,14 +245,7 @@ module consoleStorage 'br/public:avm/res/storage/storage-account:0.8.3' = {
       }
     ]
     blobServices: {
-      containers: [
-        {
-          name: 'deploy-console'
-        }
-        {
-          name: 'console-state'
-        }
-      ]
+      containers: concat(baseConsoleContainers, decisionContainers)
     }
     enableTelemetry: false
     tags: consoleTags
@@ -260,7 +302,7 @@ resource consoleStorageBlobRole 'Microsoft.Authorization/roleAssignments@2022-04
 }
 
 resource containerReaderRoles 'Microsoft.Authorization/roleAssignments@2022-04-01' = [
-  for index in range(0, length(profile.readContainers)): {
+  for index in range(0, length(readContainerNames)): {
     name: guid(readContainers[index].id, consoleIdentity.id, storageBlobDataReaderRoleId)
     scope: readContainers[index]
     properties: {
@@ -295,11 +337,11 @@ resource poisonQueueReaderRoles 'Microsoft.Authorization/roleAssignments@2022-04
   }
 ]
 
-// Only the Augur console can send, and only while the simulated delivery is
-// switched on. Turning it off again drops the grant on the next run of the
-// enable script, which removes every role the template no longer declares.
-var sendQueueNames = simulationEnabled ? profile.sendQueues : []
-
+// Only the Augur console can send: to hand an approved change to the executor,
+// to ask for a fresh look at the resources, and (only while the simulated
+// delivery is switched on) to place a test event. Turning a feature off again
+// drops its grant on the next run of the enable script, which removes every
+// role the template no longer declares.
 resource queueSenderRoles 'Microsoft.Authorization/roleAssignments@2022-04-01' = [
   for index in range(0, length(sendQueueNames)): {
     name: guid(sendQueues[index].id, consoleIdentity.id, storageQueueDataMessageSenderRoleId)
@@ -350,12 +392,23 @@ var commonSettings = {
   Console__WorkbookResourceId: workbookResourceId
   OVERRIDE_USE_MI_FIC_ASSERTION_CLIENTID: consoleIdentity.properties.clientId
 }
-var productSettings = product == 'augur'
+var approvalSettings = approvalsOn
   ? {
-      Console__AugurBlobServiceUri: productBlobEndpoint
-      Console__AugurQueueServiceUri: productQueueEndpoint
-      Console__SimulationEnabled: string(simulationEnabled)
+      Console__RulesResourceGroupId: subscriptionResourceId('Microsoft.Resources/resourceGroups', rulesResourceGroupName)
+      Console__EnrolledResourceGroupIds: resourceGroup().id
+      Console__RuleAllowanceMicrosUsd: string(ruleAllowanceMicrosUsd)
+      Console__ApproverObjectIds: approverObjectIds
     }
+  : {}
+var productSettings = product == 'augur'
+  ? union(
+      {
+        Console__AugurBlobServiceUri: productBlobEndpoint
+        Console__AugurQueueServiceUri: productQueueEndpoint
+        Console__SimulationEnabled: string(simulationEnabled)
+      },
+      approvalSettings
+    )
   : {
       Console__HeraldBlobServiceUri: productBlobEndpoint
       Console__HeraldQueueServiceUri: productQueueEndpoint
@@ -515,7 +568,8 @@ output singleRoleIds array = [
   consoleStorageBlobRole.id
   consoleTelemetryRole.id
 ]
-output containerReaderRoleIds array = [for index in range(0, length(profile.readContainers)): containerReaderRoles[index].id]
+output containerReaderRoleIds array = [for index in range(0, length(readContainerNames)): containerReaderRoles[index].id]
 output queueReaderRoleIds array = [for index in range(0, length(profile.queues)): queueReaderRoles[index].id]
 output poisonQueueReaderRoleIds array = [for index in range(0, length(profile.poisonQueues)): poisonQueueReaderRoles[index].id]
 output queueSenderRoleIds array = [for index in range(0, length(sendQueueNames)): queueSenderRoles[index].id]
+

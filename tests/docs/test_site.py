@@ -100,7 +100,7 @@ class AugurDocumentationTests(unittest.TestCase):
             "herald-events",
             "augur-monitoring-candidates",
             "augur-drafts",
-            "execution is disabled",
+            "nothing is created until you approve it",
             "github actions",
             "protected main runtime deployment",
             "workload federation",

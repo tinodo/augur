@@ -1,0 +1,993 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Azure;
+using Microsoft.Extensions.Logging;
+
+namespace Augur.OperatorConsole;
+
+public sealed record Approver(string ObjectId, string? Name);
+
+public sealed record ProposalItem(
+    string Id,
+    string Hash,
+    string Kind,
+    string Headline,
+    string Resource,
+    string ResourceType,
+    string ResourceGroup,
+    string? ResourceLink,
+    string Condition,
+    string Severity,
+    long CostMicrosUsd,
+    string Rationale,
+    string Evidence,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset ExpiresAt,
+    string Model);
+
+public sealed record RuleItem(
+    string Resource,
+    string ResourceType,
+    string ResourceGroup,
+    string? ResourceLink,
+    string RuleName,
+    string? RuleLink,
+    string Condition,
+    long CostMicrosUsd,
+    DateTimeOffset Since);
+
+public sealed record DecisionItem(
+    string OperationId,
+    string ProposalId,
+    string Kind,
+    string Headline,
+    string State,
+    string Message,
+    DateTimeOffset At,
+    bool CanRetry);
+
+public sealed record AutopilotBudget(
+    long AllowanceMicrosUsd,
+    long CommittedMicrosUsd);
+
+public sealed record AutopilotLinks(
+    string? RulesGroup,
+    string Alerts);
+
+public sealed record AutopilotSnapshot(
+    DateTimeOffset GeneratedAt,
+    bool Enabled,
+    bool Ok,
+    AutopilotBudget Budget,
+    IReadOnlyList<ProposalItem> Proposals,
+    IReadOnlyList<RuleItem> Rules,
+    IReadOnlyList<DecisionItem> Decisions,
+    int Expired,
+    int Unreadable,
+    AutopilotLinks Links);
+
+public sealed record ProposalDetail(
+    ProposalItem Proposal,
+    JsonElement Request,
+    JsonElement Scope);
+
+public sealed record DecisionResult(
+    string Status,
+    string Message,
+    string? OperationId = null)
+{
+    public bool Accepted =>
+        Status is "approved" or "already_approved" or "retried";
+}
+
+public sealed record ApprovalItem(string Id, string? Hash);
+
+public sealed record AssessmentRequestResult(
+    bool Accepted,
+    int RetryAfterSeconds,
+    bool Forbidden = false);
+
+public interface IAssessmentThrottle
+{
+    Task<ThrottleDecision> TryAcquireAsync(
+        DateTimeOffset now,
+        CancellationToken cancellationToken);
+}
+
+public sealed class AssessmentThrottle(IThrottleStore store)
+    : IAssessmentThrottle
+{
+    public static readonly TimeSpan Interval = TimeSpan.FromMinutes(1);
+
+    private readonly SmokeThrottle inner = new(store, Interval);
+
+    public Task<ThrottleDecision> TryAcquireAsync(
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        return inner.TryAcquireAsync(now, cancellationToken);
+    }
+}
+
+// The owner's side of the apply path: shows what Augur proposes, records the
+// owner's decision where only this console can write, and tells the executor
+// to carry out exactly what was approved.
+public sealed class AutopilotService(
+    IProposalReader proposals,
+    IDecisionStore decisions,
+    IOutcomeReader outcomes,
+    IOperationDispatcher dispatcher,
+    IAssessmentThrottle assessmentThrottle,
+    ProposalValidator validator,
+    AutopilotOptions options,
+    PortalLinks portal,
+    TimeProvider timeProvider,
+    ILogger<AutopilotService> logger)
+{
+    public const int ProposalLimit = 100;
+    public const int BulkLimit = 25;
+    public const int RecentDecisions = 25;
+
+    private static readonly TimeSpan CacheLifetime =
+        TimeSpan.FromSeconds(10);
+
+    private static readonly TimeSpan StaleApproval =
+        TimeSpan.FromMinutes(2);
+
+    private static readonly Regex OperationId =
+        new("^operation-[0-9a-f]{32}$", RegexOptions.CultureInvariant);
+
+    private static readonly Regex ProposalId =
+        new("^proposal-[0-9a-f]{32}$", RegexOptions.CultureInvariant);
+
+    private static readonly IReadOnlyDictionary<string, string> Reasons =
+        new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["operation is not current"] =
+                "The approval window ended before the change could be applied.",
+            ["exact scope and approval records are required"] =
+                "The approval could not be found.",
+            ["scope or owner approval binding does not match"] =
+                "The approval no longer matches what was proposed.",
+            ["target or rules group is not enrolled"] =
+                "The resource or the rules group is not enrolled for Augur.",
+            ["approved card and metric plan are not exact"] =
+                "The approved change and the alert plan do not match.",
+            ["a rule with this name exists and is not managed by Augur"] =
+                "A rule with this name already exists and Augur did not " +
+                "create it, so it was left alone.",
+            ["the target still exists"] =
+                "The resource still exists, so its rule was kept.",
+            ["absence of the target cannot be verified"] =
+                "Augur could not confirm that the resource is gone.",
+            ["the rule is not managed by Augur"] =
+                "The rule was not created by Augur, so it was left alone.",
+        };
+
+    private readonly SemaphoreSlim gate = new(1, 1);
+    private readonly ConcurrentDictionary<string, string> conditions =
+        new(StringComparer.Ordinal);
+
+    private (DateTimeOffset At, AutopilotSnapshot Snapshot)? cache;
+
+    public bool Enabled => options.Configured;
+
+    public bool CanApprove(string? objectId)
+    {
+        return options.Configured && options.IsApprover(objectId);
+    }
+
+    public async Task<AutopilotSnapshot> GetSnapshotAsync(
+        CancellationToken cancellationToken)
+    {
+        if (!options.Configured)
+        {
+            return Empty(timeProvider.GetUtcNow(), false, false);
+        }
+
+        if (TryGetCached(out AutopilotSnapshot? hit))
+        {
+            return hit!;
+        }
+
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (TryGetCached(out hit))
+            {
+                return hit!;
+            }
+
+            DateTimeOffset now = timeProvider.GetUtcNow();
+            AutopilotSnapshot snapshot;
+            try
+            {
+                snapshot = await BuildAsync(now, cancellationToken);
+            }
+            catch (Exception exception)
+                when (exception is RequestFailedException
+                    or InvalidOperationException)
+            {
+                logger.LogWarning(exception, "Autopilot read failed.");
+                snapshot = Empty(now, true, false);
+            }
+
+            cache = (now, snapshot);
+            return snapshot;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    public async Task<ProposalDetail?> GetProposalAsync(
+        string proposalId,
+        CancellationToken cancellationToken)
+    {
+        if (!options.Configured || !ProposalId.IsMatch(proposalId))
+        {
+            return null;
+        }
+
+        byte[]? raw = await proposals.GetRawAsync(
+            proposalId,
+            cancellationToken);
+        if (raw is null)
+        {
+            return null;
+        }
+
+        ProposalCheck check = validator.Check(
+            raw,
+            timeProvider.GetUtcNow());
+        if (check.Proposal is not { } proposal)
+        {
+            return null;
+        }
+
+        using JsonDocument request = JsonDocument.Parse(
+            proposal.RequestBytes);
+        using JsonDocument scope = JsonDocument.Parse(proposal.ScopeBytes);
+        return new ProposalDetail(
+            ToItem(proposal.View),
+            request.RootElement.Clone(),
+            scope.RootElement.Clone());
+    }
+
+    public async Task<IReadOnlyList<DecisionResult>> ApproveAsync(
+        IReadOnlyList<ApprovalItem> items,
+        Approver approver,
+        CancellationToken cancellationToken)
+    {
+        if (!options.Configured)
+        {
+            return [Unavailable()];
+        }
+
+        if (!options.IsApprover(approver.ObjectId))
+        {
+            return [NotApprover()];
+        }
+
+        if (items.Count is 0 or > BulkLimit)
+        {
+            return
+            [
+                new DecisionResult(
+                    "invalid",
+                    $"Approve between 1 and {BulkLimit} changes at a time."),
+            ];
+        }
+
+        Dictionary<string, long> committed = await LoadCommittedAsync(
+            cancellationToken);
+        var results = new List<DecisionResult>(items.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (ApprovalItem item in items)
+        {
+            results.Add(
+                seen.Add(item.Id)
+                    ? await ApproveOneAsync(
+                        item,
+                        approver,
+                        committed,
+                        cancellationToken)
+                    : new DecisionResult(
+                        "invalid",
+                        "The same change was listed twice."));
+        }
+
+        cache = null;
+        return results;
+    }
+
+    public async Task<DecisionResult> RetryAsync(
+        string operationId,
+        Approver approver,
+        CancellationToken cancellationToken)
+    {
+        if (!options.Configured)
+        {
+            return Unavailable();
+        }
+
+        if (!options.IsApprover(approver.ObjectId))
+        {
+            return NotApprover();
+        }
+
+        if (!OperationId.IsMatch(operationId))
+        {
+            return new DecisionResult(
+                "invalid",
+                "That is not an operation.");
+        }
+
+        byte[]? request = await decisions.GetRequestAsync(
+            operationId,
+            cancellationToken);
+        if (request is null)
+        {
+            return new DecisionResult(
+                "not_found",
+                "No approved change was found for that operation.");
+        }
+
+        if (!TryReadExpiry(request, out DateTimeOffset expires)
+            || timeProvider.GetUtcNow() >= expires)
+        {
+            return new DecisionResult(
+                "expired",
+                "The approval window has ended. Augur will propose the " +
+                "change again.");
+        }
+
+        OutcomeEntry? outcome = await outcomes.GetOutcomeAsync(
+            operationId,
+            cancellationToken);
+        if (outcome is not null)
+        {
+            if (outcome.Status != "failed")
+            {
+                return new DecisionResult(
+                    "conflict",
+                    "That change has already finished.");
+            }
+
+            await decisions.DeleteOutcomeAsync(
+                operationId,
+                cancellationToken);
+        }
+
+        await dispatcher.EnqueueOperationAsync(
+            operationId,
+            cancellationToken);
+        cache = null;
+        logger.LogInformation(
+            "Operation {OperationId} was sent again.",
+            operationId);
+        return new DecisionResult(
+            "retried",
+            "Sent again. It should finish within a minute.",
+            operationId);
+    }
+
+    public async Task<AssessmentRequestResult> RequestAssessmentAsync(
+        Approver approver,
+        CancellationToken cancellationToken)
+    {
+        if (!options.Configured)
+        {
+            throw new InvalidOperationException(
+                "Autopilot is not configured.");
+        }
+
+        if (!options.IsApprover(approver.ObjectId))
+        {
+            return new AssessmentRequestResult(false, 0, true);
+        }
+
+        ThrottleDecision decision = await assessmentThrottle
+            .TryAcquireAsync(
+                timeProvider.GetUtcNow(),
+                cancellationToken);
+        if (!decision.Allowed)
+        {
+            return new AssessmentRequestResult(false, decision.RetryAfterSeconds);
+        }
+
+        await dispatcher.EnqueueAssessmentAsync(cancellationToken);
+        cache = null;
+        return new AssessmentRequestResult(true, 0);
+    }
+
+    private async Task<DecisionResult> ApproveOneAsync(
+        ApprovalItem item,
+        Approver approver,
+        Dictionary<string, long> committed,
+        CancellationToken cancellationToken)
+    {
+        if (!ProposalId.IsMatch(item.Id))
+        {
+            return new DecisionResult(
+                "invalid",
+                "That is not a proposal.");
+        }
+
+        byte[]? raw = await proposals.GetRawAsync(
+            item.Id,
+            cancellationToken);
+        if (raw is null)
+        {
+            return new DecisionResult(
+                "not_found",
+                "That proposal no longer exists.");
+        }
+
+        DateTimeOffset now = timeProvider.GetUtcNow();
+        ProposalCheck check = validator.Check(raw, now);
+        if (check.Proposal is not { } proposal)
+        {
+            logger.LogWarning(
+                "Proposal {ProposalId} failed validation: {Reason}.",
+                item.Id,
+                check.Reason);
+            return new DecisionResult(
+                "invalid",
+                "That proposal is not valid and cannot be approved.");
+        }
+
+        ProposalView view = proposal.View;
+        if (string.IsNullOrEmpty(item.Hash))
+        {
+            return new DecisionResult(
+                "invalid",
+                "An approval must name the exact proposal that was shown.");
+        }
+
+        if (!string.Equals(
+            item.Hash,
+            view.Hash,
+            StringComparison.Ordinal))
+        {
+            return new DecisionResult(
+                "changed",
+                "The proposal changed after it was shown. Review it again.");
+        }
+
+        if (now >= view.ExpiresAt)
+        {
+            return new DecisionResult(
+                "expired",
+                "This proposal has expired. Augur will propose it again.");
+        }
+
+        string? recordedHash = await decisions.GetApprovalOperationHashAsync(
+            view.ApprovalId,
+            cancellationToken);
+        bool recorded = recordedHash is not null;
+        if (recorded)
+        {
+            if (!string.Equals(
+                recordedHash,
+                proposal.OperationHash,
+                StringComparison.Ordinal))
+            {
+                return new DecisionResult(
+                    "conflict",
+                    "A different decision is already recorded for this " +
+                    "change.");
+            }
+
+            OutcomeEntry? finished = await outcomes.GetOutcomeAsync(
+                view.OperationId,
+                cancellationToken);
+            if (finished is not null)
+            {
+                return new DecisionResult(
+                    "already_approved",
+                    "This change was already approved and has finished.",
+                    view.OperationId);
+            }
+        }
+        else
+        {
+            long before = committed.GetValueOrDefault(proposal.TargetKey);
+            long after = view.Kind == "upsert" ? view.CostMicrosUsd : 0;
+            long total = committed.Values.Sum() - before + after;
+            if (view.Kind == "upsert"
+                && total > options.RuleAllowanceMicrosUsd)
+            {
+                return new DecisionResult(
+                    "over_budget",
+                    "Approving this would go over the monthly allowance " +
+                    "for monitoring rules.");
+            }
+
+            try
+            {
+                await WriteDecisionAsync(
+                    proposal,
+                    approver,
+                    now,
+                    cancellationToken);
+            }
+            catch (DecisionConflictException exception)
+            {
+                logger.LogWarning(
+                    exception,
+                    "Approval for {ProposalId} conflicts with a record.",
+                    item.Id);
+                return new DecisionResult(
+                    "conflict",
+                    "A different decision is already recorded for this " +
+                    "change.");
+            }
+
+            if (view.Kind == "upsert")
+            {
+                committed[proposal.TargetKey] = view.CostMicrosUsd;
+            }
+        }
+
+        await dispatcher.EnqueueOperationAsync(
+            view.OperationId,
+            cancellationToken);
+        logger.LogInformation(
+            "Proposal {ProposalId} was approved for operation {OperationId}.",
+            item.Id,
+            view.OperationId);
+        return new DecisionResult(
+            recorded ? "already_approved" : "approved",
+            recorded
+                ? "Already approved. It was sent again."
+                : "Approved. Augur will apply it within a minute.",
+            view.OperationId);
+    }
+
+    // The request is stored first, then the scope, then the approval, so an
+    // approval never exists without the request and scope it refers to.
+    private async Task WriteDecisionAsync(
+        ValidProposal proposal,
+        Approver approver,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        ProposalView view = proposal.View;
+        string approvedAt = Format(Floor(now));
+        string expiresAt = Format(view.ExpiresAt);
+        byte[] approval = JsonSerializer.SerializeToUtf8Bytes(
+            new
+            {
+                schemaVersion = 1,
+                kind = "approval",
+                id = view.ApprovalId,
+                generation = proposal.Generation,
+                scopeId = proposal.ScopeId,
+                artifactKind = proposal.ArtifactKind,
+                artifactHash = proposal.ArtifactHash,
+                operationHash = proposal.OperationHash,
+                operation = view.Kind,
+                reviewer = "owner",
+                approvedAt,
+                expiresAt,
+                revokedAt = (string?)null,
+            });
+        byte[] audit = JsonSerializer.SerializeToUtf8Bytes(
+            new
+            {
+                schemaVersion = 1,
+                kind = "approval_audit",
+                approvalId = view.ApprovalId,
+                proposalId = view.Id,
+                proposalHash = view.Hash,
+                operationId = view.OperationId,
+                operation = view.Kind,
+                resource = view.AzureResourceId,
+                approvedBy = approver.ObjectId,
+                approvedByName = approver.Name,
+                approvedAt,
+            });
+        await decisions.PutRequestAsync(
+            view.OperationId,
+            proposal.RequestBytes,
+            cancellationToken);
+        await decisions.PutScopeAsync(
+            proposal.ScopeId,
+            proposal.ScopeBytes,
+            cancellationToken);
+        await decisions.PutApprovalAsync(
+            view.ApprovalId,
+            approval,
+            proposal.OperationHash,
+            cancellationToken);
+        await decisions.PutAuditAsync(
+            view.ApprovalId,
+            audit,
+            cancellationToken);
+    }
+
+    private async Task<Dictionary<string, long>> LoadCommittedAsync(
+        CancellationToken cancellationToken)
+    {
+        Model model = await LoadAsync(
+            timeProvider.GetUtcNow(),
+            cancellationToken);
+        return model.Committed;
+    }
+
+    private async Task<AutopilotSnapshot> BuildAsync(
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        Model model = await LoadAsync(now, cancellationToken);
+        ProposalItem[] pending = model.Proposals
+            .Where(item => item.State == "pending")
+            .OrderByDescending(item => item.Proposal.View.CreatedAt)
+            .Select(item => ToItem(item.Proposal.View))
+            .ToArray();
+        DecisionItem[] recent = model.Proposals
+            .Where(item => item.State is not ("pending" or "expired"))
+            .Select(item => ToDecision(item, now))
+            .OrderByDescending(item => item.At)
+            .Take(RecentDecisions)
+            .ToArray();
+        RuleItem[] rules = await ReadRulesAsync(
+            model.Targets,
+            cancellationToken);
+        return new AutopilotSnapshot(
+            now,
+            true,
+            true,
+            new AutopilotBudget(
+                options.RuleAllowanceMicrosUsd,
+                model.Committed.Values.Sum()),
+            pending,
+            rules,
+            recent,
+            model.Expired,
+            model.Unreadable,
+            new AutopilotLinks(
+                portal.ForResourceGroup(options.RulesResourceGroupId),
+                PortalLinks.AlertsBlade));
+    }
+
+    private async Task<Model> LoadAsync(
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        Task<IReadOnlyList<ProposalBlob>> proposalTask =
+            proposals.ListAsync(ProposalLimit, cancellationToken);
+        Task<ISet<string>> approvalTask =
+            decisions.ListApprovalIdsAsync(cancellationToken);
+        Task<IReadOnlyList<OutcomeEntry>> outcomeTask =
+            outcomes.ListOutcomesAsync(cancellationToken);
+        Task<IReadOnlyList<TargetEntry>> targetTask =
+            outcomes.ListTargetsAsync(cancellationToken);
+        await Task.WhenAll(
+            proposalTask,
+            approvalTask,
+            outcomeTask,
+            targetTask);
+
+        ISet<string> approvals = approvalTask.Result;
+        Dictionary<string, OutcomeEntry> byOperation = outcomeTask.Result
+            .GroupBy(entry => entry.OperationId, StringComparer.Ordinal)
+            .ToDictionary(
+                group => group.Key,
+                group => group
+                    .OrderByDescending(entry => entry.Completed)
+                    .First(),
+                StringComparer.Ordinal);
+        TargetEntry[] targets = targetTask.Result
+            .Where(target => target.State == "active")
+            .ToArray();
+
+        var states = new List<ProposalState>();
+        int expired = 0;
+        int unreadable = 0;
+        foreach (ProposalBlob blob in proposalTask.Result)
+        {
+            ProposalCheck check = validator.Check(blob.Content, now);
+            if (check.Proposal is not { } proposal)
+            {
+                unreadable++;
+                continue;
+            }
+
+            bool approved = approvals.Contains(proposal.View.ApprovalId);
+            byOperation.TryGetValue(
+                proposal.View.OperationId,
+                out OutcomeEntry? outcome);
+            string state = StateOf(
+                proposal.View,
+                approved,
+                outcome,
+                now);
+            if (state == "expired")
+            {
+                expired++;
+            }
+
+            states.Add(new ProposalState(proposal, state, outcome));
+        }
+
+        var committed = new Dictionary<string, long>(StringComparer.Ordinal);
+        foreach (TargetEntry target in targets)
+        {
+            committed[target.TargetKey] = target.CostMicrosUsd;
+        }
+
+        foreach (ProposalState item in states.Where(
+            item => item.State == "waiting"
+                && item.Proposal.View.Kind == "upsert"))
+        {
+            committed[item.Proposal.TargetKey] =
+                item.Proposal.View.CostMicrosUsd;
+        }
+
+        return new Model(states, targets, expired, unreadable, committed);
+    }
+
+    private async Task<RuleItem[]> ReadRulesAsync(
+        IReadOnlyList<TargetEntry> targets,
+        CancellationToken cancellationToken)
+    {
+        var rules = new RuleItem?[targets.Count];
+        await Parallel.ForEachAsync(
+            Enumerable.Range(0, targets.Count),
+            new ParallelOptions
+            {
+                MaxDegreeOfParallelism = 6,
+                CancellationToken = cancellationToken,
+            },
+            async (index, token) =>
+            {
+                TargetEntry target = targets[index];
+                string condition = await ConditionOfAsync(
+                    target.OperationId,
+                    token);
+                rules[index] = new RuleItem(
+                    ArmIds.NameOf(target.AzureResourceId),
+                    ArmIds.TypeOf(target.AzureResourceId),
+                    ArmIds.GroupNameOf(target.AzureResourceId),
+                    portal.ForResource(target.AzureResourceId),
+                    target.AlertRuleName,
+                    portal.ForResource(target.AlertRuleId),
+                    condition,
+                    target.CostMicrosUsd,
+                    target.UpdatedAt);
+            });
+        return rules
+            .OfType<RuleItem>()
+            .OrderBy(rule => rule.Resource, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
+
+    private async Task<string> ConditionOfAsync(
+        string operationId,
+        CancellationToken cancellationToken)
+    {
+        if (conditions.TryGetValue(operationId, out string? known))
+        {
+            return known;
+        }
+
+        byte[]? request = await decisions.GetRequestAsync(
+            operationId,
+            cancellationToken);
+        string text = request is null
+            ? string.Empty
+            : ProposalValidator.DescribeRequest(request);
+        conditions[operationId] = text;
+        return text;
+    }
+
+    private static string StateOf(
+        ProposalView view,
+        bool approved,
+        OutcomeEntry? outcome,
+        DateTimeOffset now)
+    {
+        if (outcome is not null)
+        {
+            return outcome.Status switch
+            {
+                "applied" => "applied",
+                "failed" => "failed",
+                "invalid" => "invalid",
+                _ => "denied",
+            };
+        }
+
+        if (approved)
+        {
+            return "waiting";
+        }
+
+        return now >= view.ExpiresAt ? "expired" : "pending";
+    }
+
+    private static DecisionItem ToDecision(
+        ProposalState item,
+        DateTimeOffset now)
+    {
+        ProposalView view = item.Proposal.View;
+        DateTimeOffset at = item.Outcome?.Completed ?? view.CreatedAt;
+        bool open = now < view.ExpiresAt;
+        bool canRetry = item.State == "failed" && open
+            || item.State == "waiting"
+                && open
+                && now - view.CreatedAt > StaleApproval;
+        return new DecisionItem(
+            view.OperationId,
+            view.Id,
+            view.Kind,
+            view.Headline,
+            item.State,
+            MessageFor(item),
+            at,
+            canRetry);
+    }
+
+    private static string MessageFor(ProposalState item)
+    {
+        switch (item.State)
+        {
+            case "applied":
+                return item.Proposal.View.Kind == "cleanup"
+                    ? "Done. The alert rule was removed."
+                    : "Done. The alert rule is in Azure.";
+            case "waiting":
+                return "Approved. Waiting for Augur to apply it.";
+            case "failed":
+                return "Azure did not accept the change"
+                    + Detail(item.Outcome?.Reason)
+                    + ". You can try again.";
+            default:
+                string reason = item.Outcome?.Reason ?? string.Empty;
+                return Reasons.TryGetValue(reason, out string? friendly)
+                    ? friendly
+                    : "Not applied" + Detail(reason) + ".";
+        }
+    }
+
+    private static string Detail(string? reason)
+    {
+        return string.IsNullOrWhiteSpace(reason)
+            ? string.Empty
+            : $" ({reason})";
+    }
+
+    private ProposalItem ToItem(ProposalView view)
+    {
+        return new ProposalItem(
+            view.Id,
+            view.Hash,
+            view.Kind,
+            view.Headline,
+            view.ResourceName,
+            view.ResourceType,
+            view.ResourceGroup,
+            portal.ForResource(view.AzureResourceId),
+            view.Condition,
+            view.Severity,
+            view.CostMicrosUsd,
+            view.Rationale,
+            view.Evidence,
+            view.CreatedAt,
+            view.ExpiresAt,
+            view.Model);
+    }
+
+    private AutopilotSnapshot Empty(
+        DateTimeOffset now,
+        bool enabled,
+        bool ok)
+    {
+        return new AutopilotSnapshot(
+            now,
+            enabled,
+            ok,
+            new AutopilotBudget(options.RuleAllowanceMicrosUsd, 0),
+            [],
+            [],
+            [],
+            0,
+            0,
+            new AutopilotLinks(
+                portal.ForResourceGroup(options.RulesResourceGroupId),
+                PortalLinks.AlertsBlade));
+    }
+
+    private bool TryGetCached(out AutopilotSnapshot? snapshot)
+    {
+        (DateTimeOffset At, AutopilotSnapshot Snapshot)? current = cache;
+        if (current is { } value
+            && timeProvider.GetUtcNow() - value.At < CacheLifetime)
+        {
+            snapshot = value.Snapshot;
+            return true;
+        }
+
+        snapshot = null;
+        return false;
+    }
+
+    private static DecisionResult NotApprover()
+    {
+        return new DecisionResult(
+            "forbidden",
+            "Only an approver can approve changes in this console.");
+    }
+
+    private static DecisionResult Unavailable()
+    {
+        return new DecisionResult(
+            "unavailable",
+            "Monitoring changes are not set up for this console.");
+    }
+
+    private static bool TryReadExpiry(
+        byte[] request,
+        out DateTimeOffset expires)
+    {
+        expires = default;
+        try
+        {
+            using JsonDocument json = JsonDocument.Parse(request);
+            return json.RootElement.TryGetProperty(
+                    "operation",
+                    out JsonElement operation)
+                && operation.TryGetProperty(
+                    "expiresAt",
+                    out JsonElement value)
+                && value.ValueKind == JsonValueKind.String
+                && DateTimeOffset.TryParseExact(
+                    value.GetString(),
+                    "yyyy-MM-dd'T'HH:mm:ss'Z'",
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal
+                        | DateTimeStyles.AdjustToUniversal,
+                    out expires);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static DateTimeOffset Floor(DateTimeOffset value)
+    {
+        return new DateTimeOffset(
+            value.Year,
+            value.Month,
+            value.Day,
+            value.Hour,
+            value.Minute,
+            value.Second,
+            TimeSpan.Zero);
+    }
+
+    private static string Format(DateTimeOffset value)
+    {
+        return value.UtcDateTime.ToString(
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            CultureInfo.InvariantCulture);
+    }
+
+    private sealed record ProposalState(
+        ValidProposal Proposal,
+        string State,
+        OutcomeEntry? Outcome);
+
+    private sealed record Model(
+        IReadOnlyList<ProposalState> Proposals,
+        IReadOnlyList<TargetEntry> Targets,
+        int Expired,
+        int Unreadable,
+        Dictionary<string, long> Committed);
+}

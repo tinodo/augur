@@ -21,6 +21,34 @@ internal static class CanonicalJson
             .ToLowerInvariant();
     }
 
+    // Hash of a JSON object as if one property were absent, which is how a
+    // document carries a hash of itself.
+    public static string HashWithout(
+        JsonElement value,
+        string omittedProperty)
+    {
+        using var buffer = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            foreach (JsonProperty property in value
+                .EnumerateObject()
+                .Where(property => property.Name != omittedProperty)
+                .OrderBy(
+                    property => property.Name,
+                    StringComparer.Ordinal))
+            {
+                writer.WritePropertyName(property.Name);
+                WriteCanonicalValue(writer, property.Value);
+            }
+
+            writer.WriteEndObject();
+        }
+
+        return Convert.ToHexString(
+            SHA256.HashData(buffer.ToArray())).ToLowerInvariant();
+    }
+
     private static void WriteCanonicalValue(
         JsonElement value,
         Stream destination)

@@ -151,6 +151,15 @@
           "Microsoft.Azure.Functions.Worker.Extensions.Abstractions": "1.3.0"
         }
       },
+      "Microsoft.Azure.Functions.Worker.Extensions.Timer": {
+        "type": "Transitive",
+        "resolved": "4.3.1",
+        "contentHash": "uNKWSuelJi2SG2e6Dc+s7l3yBkXZCkYnF/OcssXlONY+vM+AP+rm/wPR7iJ5xeDgOp5sOCKHEu5XYsbhZsfCRg==",
+        "dependencies": {
+          "Microsoft.Azure.Functions.Worker.Core": "1.18.0",
+          "Microsoft.Azure.Functions.Worker.Extensions.Abstractions": "1.3.0"
+        }
+      },
       "Microsoft.Azure.Functions.Worker.Grpc": {
         "type": "Transitive",
         "resolved": "2.52.0",
@@ -572,8 +581,11 @@
       "Augur.Brain": {
         "type": "Project",
         "dependencies": {
+          "Azure.Identity": "[1.21.0, )",
+          "Azure.Storage.Blobs": "[12.29.1, )",
           "Microsoft.Azure.Functions.Worker": "[2.52.0, )",
           "Microsoft.Azure.Functions.Worker.Extensions.Storage.Queues": "[5.5.6, )",
+          "Microsoft.Azure.Functions.Worker.Extensions.Timer": "[4.3.1, )",
           "Microsoft.Extensions.Hosting": "[11.0.1, )"
         }
       },
@@ -596,7 +608,6 @@
           "Azure.ResourceManager": "[1.13.2, )",
           "Azure.Storage.Blobs": "[12.29.1, )",
           "Microsoft.Azure.Functions.Worker": "[2.52.0, )",
-          "Microsoft.Azure.Functions.Worker.Extensions.Http": "[3.3.0, )",
           "Microsoft.Azure.Functions.Worker.Extensions.Storage.Queues": "[5.5.6, )",
           "Microsoft.Extensions.Hosting": "[11.0.1, )"
         }
@@ -617,7 +628,6 @@
         "dependencies": {
           "Azure.Identity": "[1.21.0, )",
           "Azure.Storage.Blobs": "[12.29.1, )",
-          "Azure.Storage.Queues": "[12.21.0, )",
           "Microsoft.Azure.Functions.Worker": "[2.52.0, )",
           "Microsoft.Azure.Functions.Worker.Extensions.Http": "[3.3.0, )",
           "Microsoft.Azure.Functions.Worker.Extensions.Storage.Queues": "[5.5.6, )",

@@ -1,5 +1,6 @@
 using Augur.OperatorConsole;
 using Azure.Core;
+using Azure.Storage.Blobs;
 using Microsoft.Azure.Functions.Worker;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -47,6 +48,61 @@ Host.CreateDefaultBuilder(args)
         services.AddSingleton(
             PortalLinks.FromConfiguration(configuration));
         services.AddSingleton<ConsoleService>();
+        AddAutopilot(services, configuration, credential);
     })
     .Build()
     .Run();
+
+static void AddAutopilot(
+    IServiceCollection services,
+    IConfiguration configuration,
+    TokenCredential credential)
+{
+    AutopilotOptions options = AutopilotOptions.FromSettings(
+        configuration["Console:RulesResourceGroupId"],
+        configuration["Console:EnrolledResourceGroupIds"],
+        configuration["Console:RuleAllowanceMicrosUsd"],
+        configuration["Console:ApproverObjectIds"]);
+    services.AddSingleton(options);
+    services.AddSingleton<ProposalValidator>();
+    if (options.Configured)
+    {
+        BlobServiceClient state = StorageClients.BlobService(
+            configuration["Console:StateBlobServiceUri"],
+            credential);
+        services.AddSingleton<IProposalReader>(
+            new BlobProposalReader(
+                StorageClients.Container(
+                    configuration["Console:AugurBlobServiceUri"],
+                    credential,
+                    AutopilotContainers.Proposals)));
+        services.AddSingleton<IDecisionStore>(
+            new BlobDecisionStore(state));
+        services.AddSingleton<IOutcomeReader>(
+            new BlobOutcomeReader(
+                state.GetBlobContainerClient(
+                    AutopilotContainers.Outcomes)));
+        services.AddSingleton<IOperationDispatcher>(
+            new QueueOperationDispatcher(
+                StorageClients.QueueService(
+                    configuration["Console:AugurQueueServiceUri"],
+                    credential)));
+        services.AddSingleton<IAssessmentThrottle>(
+            new AssessmentThrottle(
+                new BlobThrottleStore(
+                    state.GetBlobContainerClient(
+                        ConsoleContainers.State),
+                    "assess-throttle.json")));
+    }
+    else
+    {
+        var unavailable = new UnavailableAutopilot();
+        services.AddSingleton<IProposalReader>(unavailable);
+        services.AddSingleton<IDecisionStore>(unavailable);
+        services.AddSingleton<IOutcomeReader>(unavailable);
+        services.AddSingleton<IOperationDispatcher>(unavailable);
+        services.AddSingleton<IAssessmentThrottle>(unavailable);
+    }
+
+    services.AddSingleton<AutopilotService>();
+}
