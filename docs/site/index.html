@@ -628,10 +628,30 @@ html[data-theme="dark"] {
             <p class="section-kicker">Operational visibility</p>
             <h2>See worker health, draft results and controlled denials.</h2>
             <p>
-              There is no packaged Grafana dashboard or Azure Workbook. The
-              deployed reference uses Application Insights and Log Analytics
-              as its monitoring surface.
+              The deployed reference ships two read-only views: a sign-in
+              protected operator console and an Azure Monitor workbook. The
+              console reads the same queues and Blob containers the workers
+              use. The workbook reads Application Insights and Log Analytics.
+              Both show what the workers actually did.
             </p>
+          </div>
+          <div class="split" style="margin-bottom: 1rem">
+            <div class="notice success">
+              <h3>Operator console</h3>
+              <ul class="feature-list">
+                <li>One page, signed in with Microsoft Entra ID; only the people you list can open it.</li>
+                <li>Live queue depth, failed messages, the latest Herald events and the newest review drafts, refreshed every 30 seconds.</li>
+                <li>A test-event button sends one clearly labelled event through the pipeline and shows the draft it produces. It changes nothing in Azure.</li>
+              </ul>
+            </div>
+            <div class="notice">
+              <h3>Azure Monitor workbook</h3>
+              <ul class="feature-list">
+                <li>A funnel from Azure change to review draft, with runs and failures for each stage.</li>
+                <li>Throughput over time, failed runs, exceptions and messages moved to failed queues.</li>
+                <li>Event Grid delivery metrics and the Function App inventory.</li>
+              </ul>
+            </div>
           </div>
           <div class="grid">
             <article class="card">
@@ -673,6 +693,16 @@ html[data-theme="dark"] {
                 </tr>
               </thead>
               <tbody>
+                <tr>
+                  <td><strong>Operator console</strong></td>
+                  <td>Function App → Overview → Default domain</td>
+                  <td>Live queues, failed messages, Herald events, review drafts and the test event</td>
+                </tr>
+                <tr>
+                  <td><strong>Azure Monitor workbook</strong></td>
+                  <td>Resource group → Herald and Augur operations, or Monitor → Workbooks</td>
+                  <td>Pipeline funnel, throughput, failures, exceptions and Event Grid delivery</td>
+                </tr>
                 <tr>
                   <td><strong>Augur Function Apps</strong></td>
                   <td>Resource group → Function App → Functions, Monitor, Log stream</td>
@@ -788,6 +818,12 @@ html[data-theme="dark"] {
               </tbody>
             </table>
           </div>
+          <p class="muted" style="margin-top: 1rem">
+            A sixth app, the operator console, sits outside this path. It has
+            its own managed identity, reads drafts, queue depth and the Herald
+            archive, and can send one clearly labelled test event. It holds no
+            role on scopes, evidence, approvals or Azure Monitor.
+          </p>
         </div>
       </section>
 

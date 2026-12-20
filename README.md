@@ -9,8 +9,9 @@ approval-gated path for Azure Monitor operations.
 
 **Runtime:** five .NET Azure Function workers provide Herald ingestion,
 candidate registration, scope and evidence reads, draft retrieval, and
-fail-closed execution. The reference development deployment uses managed
-identities and private data endpoints.
+fail-closed execution. A sixth Function app, the operator console, shows what
+they are doing. The reference development deployment uses managed identities
+and private data endpoints.
 
 ## Capabilities
 
@@ -20,18 +21,52 @@ identities and private data endpoints.
 - Bind execution to exact scope, approval, package, operation, and artifact
   hashes.
 - Keep Azure Monitor changes disabled until execution is explicitly enabled.
+- Show the running system in a sign-in-protected operator console and an Azure
+  Monitor workbook. Both are read-only.
 
 ## Observe the running system
 
-There is no packaged Grafana dashboard or Azure Workbook. The deployed
-reference sends worker telemetry to workspace-based Application Insights,
-then uses Azure Monitor and Log Analytics for health and diagnostics.
+Two read-only views ship with the runtime. Neither can change Azure Monitor,
+scopes or approvals.
+
+**Operator console.** One web page, hosted as its own Function app with its
+own managed identity. Only the people you list can sign in, through Microsoft
+Entra ID. It refreshes every 30 seconds and shows:
+
+- queue depth for the Herald and candidate queues, and messages that failed;
+- the latest Herald events and whether Augur turned each into a draft;
+- the newest review drafts (up to 50), with full detail one click away;
+- a **Send test event** button. It sends one clearly labelled synthetic event
+  through the whole pipeline so you can watch a draft appear. It changes
+  nothing in Azure and is limited to one event every 30 seconds.
+
+**Azure Monitor workbook.** *Herald and Augur operations*, in the deployment
+resource group (also under **Monitor → Workbooks**). It shows a funnel from
+Azure change to review draft with runs and failures for each stage,
+throughput over time, failed runs, exceptions, messages moved to failed
+queues, Event Grid delivery metrics and the Function App inventory. The
+console links to it.
+
+Turn both on once with your own Azure CLI sign-in. The script is safe to run
+again and stores nothing in the repository:
+
+```text
+python iac/runtime/enable_console.py --resource-group <group>
+```
+
+It creates the console app and a secretless Microsoft Entra app registration,
+allows only you (add `--allow <user>` for others), and publishes the
+workbook. The `runtime` workflow expects the console app, so run the script
+before the first deployment that includes it. Then run the workflow once so
+the pipeline publishes the console code with the other workers.
+
+To go deeper, use the standard Azure views:
 
 1. Open the deployment resource group in the Azure portal and locate the
    Augur Function App workers and Application Insights resource.
 2. Filter to **Function App** resources to see `Brain`, `Hands`,
-   `ScopeController`, `Librarian`, and `Registrar`. Each app provides
-   **Functions**, **Monitor**, and **Log stream**.
+   `ScopeController`, `Librarian`, `Registrar`, and the console. Each app
+   provides **Functions**, **Monitor**, and **Log stream**.
 3. Open the Augur Application Insights resource for **Live metrics**,
    **Failures**, and **Logs**. This query summarizes worker invocations:
 
