@@ -495,6 +495,12 @@ module augurStorage 'br/public:avm/res/storage/storage-account:0.8.3' = {
         {
           name: 'augur-reconcile-poison'
         }
+        {
+          name: 'augur-notifier-requests'
+        }
+        {
+          name: 'augur-notifier-requests-poison'
+        }
       ]
     }
     enableTelemetry: false

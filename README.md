@@ -106,6 +106,53 @@ script, so its direct members can sign in. A route can only name a group that
 the console admits this way, and a group that is taken off the list stops
 nominating at once.
 
+## Who is told
+
+A message tells the people a route names that a change waits for them. It is
+only a pointer to the console: it says how many changes wait and links to the
+page, and never names a resource or carries a decision. The approval happens
+in the console with your own sign-in.
+
+The **Notifier**, an app of its own with its own identity, sends them. It looks
+every five minutes and sends:
+
+- a message to the team's destinations when changes wait: the first one when
+  work appears, then at most one per period the route sets;
+- a reminder to the team's backup when nobody has answered within the
+  escalation period;
+- a notice when a change expires without a decision (nothing was created) and
+  when an approved change was carried out;
+- to the team named `operators`, a message about work that no team owns and
+  about messages that could not be delivered.
+
+Every message is recorded and shown in the console under **Who is told and who
+approves**, in **Messages sent**. Press **Test** next to a destination to send
+a test message. A channel that answers "accepted" has taken the message, which
+is not proof that anyone read it.
+
+**Email** goes out through Microsoft Graph from one shared mailbox. A person
+who may administer Exchange Online sets it up once:
+
+```text
+python iac/runtime/enable_mail.py apply --resource-group <group> --mail-domain <domain> --apply
+```
+
+That creates the mailbox, gives the Notifier the one Exchange right to send as
+it (`Application Mail.Send`, limited to that mailbox) and adds a mail-flow rule
+that rejects mail from the mailbox to any domain you did not list. Then run
+`enable_autopilot.py` again with the `--mail-sender` it prints and the same
+`--mail-domain` values.
+
+**Teams** needs no app and no bot. An ordinary Teams user creates a Workflows
+webhook for a channel or chat (the template that posts a message when a
+webhook request is received) and sets who can start it to the Notifier as a
+specific user, never to anyone in the tenant. An operator adds the flow's
+exact host with `--teams-host`, pastes the address into the route without any
+`sig=` part, and presses **Test**. The test first proves that the flow refuses
+a caller with no token, and only then sends the Notifier's own token. A
+webhook card cannot be updated or withdrawn, and the flow belongs to the person
+who created it, so give it a co-owner.
+
 ## Observe the running system
 
 Two views ship with the runtime. They show what Augur is doing and, in the

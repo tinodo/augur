@@ -1,5 +1,6 @@
 using System.Buffers.Text;
 using System.Net;
+using System.Net.Mail;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -475,8 +476,25 @@ public sealed class DelegatedSignIn(
             $"&state={state}" +
             $"&nonce={nonce}" +
             $"&code_challenge={challenge}" +
-            "&code_challenge_method=S256";
+            "&code_challenge_method=S256" +
+            Hint(request.Approver.Name);
         return new SignInStart(url, state, binding);
+    }
+
+    // The name the person signed in with, so that Microsoft Entra does not
+    // ask a person who has several accounts in the browser which one to use.
+    // It only picks a tile: the token that comes back is checked against the
+    // person's object id, whatever is hinted.
+    private static string Hint(string? name)
+    {
+        return name is { Length: > 0 and <= 254 }
+            && MailAddress.TryCreate(name, out MailAddress? parsed)
+            && string.Equals(
+                parsed.Address,
+                name,
+                StringComparison.OrdinalIgnoreCase)
+                ? "&login_hint=" + Uri.EscapeDataString(name)
+                : string.Empty;
     }
 
     public async Task<SignInTake> TakeAsync(

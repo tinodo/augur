@@ -618,6 +618,7 @@ html[data-theme="dark"] {
                 <li>Nothing is created until you approve it in the console.</li>
                 <li>Approving uses your own Azure rights: you must be named for the resource, and Azure must say you may write monitoring rules there.</li>
                 <li>Your approval is recorded where only the console can write; Hands reads it.</li>
+                <li>The team that owns a resource is told by email or Teams that a change waits. A message only points to the console and never carries a decision.</li>
                 <li>Exact scope and approval records are required, and operation, card and metric plan hashes are bound.</li>
                 <li>Only metric alert rules, only in the rules resource group, only for enrolled resources.</li>
               </ul>
@@ -788,7 +789,7 @@ html[data-theme="dark"] {
         <div class="shell">
           <div class="section-head">
             <p class="section-kicker">Responsibility map</p>
-            <h2>Five workers, from event to approved operation.</h2>
+            <h2>Six workers, from event to approved operation.</h2>
             <p>
               Each worker owns a single review or execution stage. Storage
               records and queues are the explicit handoffs between them.
@@ -829,11 +830,16 @@ html[data-theme="dark"] {
                   <td>Persist and retrieve versioned review drafts</td>
                   <td>Candidate queue and <code>GET /draft/{id}/{version}</code></td>
                 </tr>
+                <tr>
+                  <td><strong>Notifier</strong></td>
+                  <td>Tell the team that owns a resource that a change waits for approval, by email or a Teams webhook, and record what it sent</td>
+                  <td>A five-minute timer and queue <code>augur-notifier-requests</code>, its own identity</td>
+                </tr>
               </tbody>
             </table>
           </div>
           <p class="muted" style="margin-top: 1rem">
-            A sixth app, the operator console, is where you decide. It has its
+            A seventh app, the operator console, is where you decide. It has its
             own managed identity, reads the proposals, drafts and queue depth,
             records your approvals in its own storage, and can optionally
             place one clearly labelled simulated delivery in the Augur inbound

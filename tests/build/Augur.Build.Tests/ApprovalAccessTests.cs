@@ -655,6 +655,37 @@ public sealed class DelegatedSignInTests
             "https://management.azure.com");
 
     [Fact]
+    public async Task ThePersonsSignInNameIsOnlyAHintAndOnlyWhenItIsAnAddress()
+    {
+        var store = new MemorySignInStore();
+        DelegatedSignIn signIn = Harness.SignIn(store, out _);
+        string address = "someone" + "@" + "example.net";
+
+        SignInStart named = await signIn.StartAsync(
+            new SignInRequest(
+                new Approver(ProposalFixture.OwnerId, address),
+                [new SignInItem("proposal-" + new string('1', 32), "hash")],
+                []),
+            default);
+        SignInStart plain = await signIn.StartAsync(
+            Harness.Request(ProposalFixture.OwnerId),
+            default);
+        SignInStart odd = await signIn.StartAsync(
+            new SignInRequest(
+                new Approver(ProposalFixture.OwnerId, "a b&c=d" + "@" + "example.net"),
+                [new SignInItem("proposal-" + new string('1', 32), "hash")],
+                []),
+            default);
+
+        Assert.Equal(
+            address,
+            System.Web.HttpUtility.ParseQueryString(
+                new Uri(named.AuthorizeUrl).Query)["login_hint"]);
+        Assert.DoesNotContain("login_hint", plain.AuthorizeUrl);
+        Assert.DoesNotContain("login_hint", odd.AuthorizeUrl);
+    }
+
+    [Fact]
     public async Task TheAuthorizeAddressCarriesPkceStateAndTheFixedRedirect()
     {
         var store = new MemorySignInStore();

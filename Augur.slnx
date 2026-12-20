@@ -3,6 +3,7 @@
   <Project Path="src/Console/Console.csproj" />
   <Project Path="src/Hands/Hands.csproj" />
   <Project Path="src/Librarian/Librarian.csproj" />
+  <Project Path="src/Notifier/Notifier.csproj" />
   <Project Path="src/Registrar/Registrar.csproj" />
   <Project Path="src/ScopeController/ScopeController.csproj" />
   <Project Path="tests/build/Augur.Build.Tests/Augur.Build.Tests.csproj" />

@@ -127,6 +127,26 @@ the operator console. The boundaries that make that true:
   are checked against the domains and exact hosts the deployment names, and a
   Teams address that carries a signature is refused because a signature would
   make the address itself a credential.
+- **Messages to the people who decide.** The Notifier is an app of its own
+  with its own managed identity and its own container for its code, which only
+  that identity can write. It holds no Azure Resource Manager role and no right
+  to write an approval, a scope or an alert rule. It can read what was
+  proposed, decided and done and the routes, and write one container of its own
+  record of what it sent. A message is generic: a count and a link to the
+  console, never a resource name or a decision, and it is never sent with an
+  approve action, because the decision needs the approver's own sign-in. Email
+  goes through Microsoft Graph from one mailbox: the identity holds no mail
+  permission in Microsoft Entra, only the Exchange role `Application Mail.Send`
+  limited to that mailbox, and the Notifier mails only the domains the
+  deployment names while an Exchange mail-flow rule rejects mail from the
+  mailbox to every other domain. A Teams destination is a Workflows webhook:
+  the Notifier sends its own token only to an exact host the deployment names,
+  on the documented path, without a signature in the address, over a connection
+  that follows no redirect and refuses a name that resolves to a private
+  address, and only after a test request with no token was rejected. Each
+  message is reserved in storage before it is sent, so two runs never send the
+  same one and an uncertain send is never repeated; a destination gets a bounded
+  number of messages a day.
 - **The executor's reach.** Hands signs in as its own managed identity. Its
   only write right is a custom role that can read, write and delete metric
   alert rules in one dedicated resource group, and it also holds Reader on the

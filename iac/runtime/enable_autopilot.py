@@ -10,7 +10,10 @@ What this sets up, in order, in your own subscription:
      else.
   3. The console's approval feature (it records what you approve in the
      console's own storage, where only the console can write).
-  4. The narrow access the executor and Brain need to that storage, the queues
+  4. The Notifier: its own app and identity, which tells the people a route
+     names that a change waits for them, and records what it sent. It can read
+     what was proposed and decided and write nothing else that matters.
+  5. The narrow access the executor and Brain need to that storage, the queues
      and the model.
 
 Run it with your own Azure CLI sign-in. You need Owner on the runtime resource
@@ -19,12 +22,17 @@ safe to run again and stores nothing in the repository. The runtime pipeline
 publishes the code, so run the runtime workflow once after this script.
 
     python iac/runtime/enable_autopilot.py --resource-group <group>
+
+Email needs one more run, by a person who may administer Exchange Online:
+iac/runtime/enable_mail.py creates the sender mailbox and the one right to send
+as it, and prints the --mail-sender to give this script.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Sequence
@@ -49,6 +57,13 @@ ACCESS_ROLES = {
     "storageBlobDataReaderRoleId": "Storage Blob Data Reader",
     "storageBlobDataContributorRoleId": "Storage Blob Data Contributor",
 }
+NOTIFIER_ROLES = {
+    "storageBlobDataOwnerRoleId": "Storage Blob Data Owner",
+    "storageBlobDataReaderRoleId": "Storage Blob Data Reader",
+    "storageBlobDataContributorRoleId": "Storage Blob Data Contributor",
+    "storageQueueDataContributorRoleId": "Storage Queue Data Contributor",
+}
+MAIL_ADDRESS = re.compile(r"[A-Za-z0-9._+-]{1,64}@[A-Za-z0-9.-]{1,253}")
 ALLOWED_CHANGES = {"Create", "Modify", "Ignore", "NoChange", "Deploy"}
 
 
@@ -158,6 +173,21 @@ def enable(arguments: argparse.Namespace) -> str:
         )
     )
 
+    print("Setting up the Notifier, its identity and its access (a few minutes)...")
+    notifier = console.deploy(
+        resource_group,
+        "notifier.bicep",
+        "augur-notifier",
+        {
+            **resolve_roles(NOTIFIER_ROLES),
+            "mailSender": arguments.mail_sender or "",
+            "allowedMailDomains": ",".join(arguments.mail_domain),
+            "teamsHosts": ",".join(arguments.teams_host),
+        },
+    )
+    if not isinstance(notifier.get("notifierAppName"), str):
+        raise console.EnableError("The deployment did not report the Notifier.")
+
     print("Granting the executor and Brain their narrow access...")
     console.deploy(resource_group, "autopilot-access.bicep", "autopilot-access", resolve_roles(ACCESS_ROLES))
     print(json.dumps({"rulesResourceGroup": rules_group, "console": host}))
@@ -205,6 +235,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar="DOMAIN",
         type=console.argument(console.HOST, "The mail domain"),
         help="A mail domain an operator may route messages to. Without one, email destinations are off.",
+    )
+    parser.add_argument(
+        "--mail-sender",
+        default=None,
+        metavar="ADDRESS",
+        type=console.argument(MAIL_ADDRESS, "The mail address"),
+        help="The mailbox the Notifier sends from. Create it with enable_mail.py, which prints this value. "
+        "Without one, no email is sent.",
     )
     parser.add_argument(
         "--teams-host",

@@ -212,6 +212,7 @@ class EnableAutopilotScriptTests(unittest.TestCase):
             "allow": [],
             "allow_group": [],
             "mail_domain": [],
+            "mail_sender": None,
             "teams_host": [],
             "notifier_principal_id": None,
             "rule_allowance_usd": 5,
@@ -234,6 +235,9 @@ class EnableAutopilotScriptTests(unittest.TestCase):
 
         def deploy(group: str, template: str, name: str, parameters: dict[str, str]):
             calls.append(template)
+            if template == "notifier.bicep":
+                self.assertEqual(parameters["mailSender"], "")
+                return {"notifierAppName": "func-augur-notifier-abcd1234"}
             return {}
 
         def enable_console(arguments: argparse.Namespace) -> str:
@@ -261,6 +265,7 @@ class EnableAutopilotScriptTests(unittest.TestCase):
                 "main.bicep",
                 "rules-group",
                 "console",
+                "notifier.bicep",
                 "autopilot-access.bicep",
             ],
         )
@@ -285,6 +290,11 @@ class EnableAutopilotScriptTests(unittest.TestCase):
         with patch.object(ENABLE_AUTOPILOT.console, "az", return_value="not found"):
             with self.assertRaises(ENABLE_AUTOPILOT.console.EnableError):
                 ENABLE_AUTOPILOT.resolve_roles(ENABLE_AUTOPILOT.ACCESS_ROLES)
+
+    def test_the_notifier_roles_match_the_notifier_template(self) -> None:
+        template = (IAC / "notifier.bicep").read_text(encoding="utf-8")
+        declared = set(re.findall(r"^param (\w+RoleId) string$", template, re.MULTILINE))
+        self.assertEqual(declared, set(ENABLE_AUTOPILOT.NOTIFIER_ROLES))
 
     def test_runtime_role_parameters_match_the_runtime_template(self) -> None:
         template = (IAC / "main.bicep").read_text(encoding="utf-8")

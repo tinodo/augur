@@ -86,6 +86,7 @@ var profiles = {
     approvalSendQueues: [
       'augur-approved-operations'
       'augur-reconcile'
+      'augur-notifier-requests'
     ]
     simulationQueues: [
       'herald-events'
@@ -133,6 +134,7 @@ var decisionContainerNames = approvalsOn ? [
   'augur-approvals'
   'augur-outcomes'
   'augur-routes'
+  'augur-notifications'
 ] : []
 // Sending is always off for the console unless a feature below turns it on.
 var baseConsoleContainers = [

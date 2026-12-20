@@ -157,7 +157,7 @@ class ConsoleInfrastructureTests(unittest.TestCase):
         )
         self.assertEqual(
             profile_list("augur", "approvalSendQueues"),
-            ["augur-approved-operations", "augur-reconcile"],
+            ["augur-approved-operations", "augur-reconcile", "augur-notifier-requests"],
         )
         self.assertEqual(
             profile_list("augur", "simulationQueues"),
@@ -262,6 +262,7 @@ class ConsoleInfrastructureTests(unittest.TestCase):
             "  'augur-approvals'\n"
             "  'augur-outcomes'\n"
             "  'augur-routes'\n"
+            "  'augur-notifications'\n"
             "] : []",
             CONSOLE,
         )
