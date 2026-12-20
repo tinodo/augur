@@ -339,6 +339,16 @@ def verify_registration(
     owners = az_json("ad", "app", "owner", "list", "--id", checked_guid(app["id"], "The app registration")) or []
     if any(str(owner.get("id", "")).lower() not in trusted_owners for owner in owners):
         problems.append("it has other owners")
+    # A group claim that carries names instead of object ids would never match
+    # a route, and a name is not an identity.
+    optional = app.get("optionalClaims") or {}
+    for kind in ("idToken", "accessToken", "saml2Token"):
+        if any(
+            claim.get("name") == "groups" and claim.get("additionalProperties")
+            for claim in optional.get(kind) or []
+        ):
+            problems.append("it asks for group names instead of group object ids")
+            break
     if problems:
         raise EnableError(
             f"The existing app registration '{app['displayName']}' is not one this script created ("
@@ -442,7 +452,10 @@ def ensure_arm_consent(client_principal: str, arm_principal: str) -> None:
         scopes = set(str(mine[0].get("scope") or "").split())
         if ARM_PERMISSION in scopes:
             return
-        identifier = checked_guid(mine[0].get("id"), "The consent")
+        identifier = str(mine[0].get("id", ""))
+        # Microsoft Graph names a consent with an opaque string, not a GUID.
+        if not ASSIGNMENT_ID.fullmatch(identifier):
+            raise EnableError("The consent has an unexpected identifier.")
         graph("PATCH", f"/oauth2PermissionGrants/{identifier}", {"scope": " ".join(sorted(scopes | {ARM_PERMISSION}))})
     else:
         graph(
@@ -535,24 +548,23 @@ def ensure_assignments(principal: str, people: Sequence[str], groups: Sequence[s
                 },
             )
             print("Allowed one more person or group to sign in.")
-    # The list is complete: a user who is no longer on it loses access. Only
-    # user assignments are removed; anything else is reported, never touched.
-    # A group that is dropped from the list stops working anyway, because the
-    # console's own allow list and its sign-in rule no longer name it.
+    # The list is complete: a person or group that is no longer on it loses
+    # access, so a group that was taken off cannot go on handing out its
+    # claim. Assignments of a different kind are reported, never touched.
     for item in existing:
         if item not in managed:
             print("Left an assignment for a different app role in place; review it in Microsoft Entra ID.")
             continue
         if str(item.get("principalId", "")).lower() in wanted:
             continue
-        if item.get("principalType") != "User":
-            print("Left an assignment to something other than a user in place; review it in Microsoft Entra ID.")
+        if item.get("principalType") not in ("User", "Group"):
+            print("Left an assignment to something other than a user or group in place; review it in Microsoft Entra ID.")
             continue
         identifier = str(item.get("id", ""))
         if not ASSIGNMENT_ID.fullmatch(identifier):
             raise EnableError("An access assignment has an unexpected identifier.")
         graph("DELETE", f"/servicePrincipals/{principal}/appRoleAssignedTo/{identifier}")
-        print("Removed one person who is no longer on the list.")
+        print("Removed one person or group that is no longer on the list.")
 
 
 def enable(arguments: argparse.Namespace) -> str:

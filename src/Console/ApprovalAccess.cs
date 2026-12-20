@@ -43,6 +43,43 @@ public sealed class ApprovalNominations(AutopilotOptions options)
         return options.Configured && options.IsApprover(objectId);
     }
 
+    // Whether the person is named on the route that covers the resource, by
+    // object id or through a group. Only groups the console admits count, so
+    // taking a group off the allowed list ends what it nominated at once,
+    // even while Microsoft Entra still lists it in a person's claims.
+    public bool IsNamed(RouteRecord route, ApproverIdentity who)
+    {
+        string id = who.ObjectId.ToLower(CultureInfo.InvariantCulture);
+        return route.ApproverObjectIds.Contains(id)
+            || (!who.GroupsOverflow
+                && route.ApproverGroupIds.Any(
+                    group => who.Groups.Contains(group)
+                        && options.Destinations?.AdmitsGroup(group) == true));
+    }
+
+    // What a person may see of a proposal, a rule or a decision: operators
+    // see everything, and a person named on the route that covers the
+    // resource sees that route's items. Nobody else sees anything, so a team
+    // never reads another team's resources.
+    public bool Sees(
+        RouteDocument document,
+        string resourceId,
+        ApproverIdentity? who)
+    {
+        if (who is null)
+        {
+            return false;
+        }
+
+        if (IsOperator(who.ObjectId))
+        {
+            return true;
+        }
+
+        (RouteRecord? route, _) = RouteResolver.Resolve(document, resourceId);
+        return route is not null && IsNamed(route, who);
+    }
+
     public Nomination Nominate(
         RouteDocument document,
         string resourceId,
@@ -88,10 +125,7 @@ public sealed class ApprovalNominations(AutopilotOptions options)
                 team);
         }
 
-        string id = who.ObjectId.ToLower(CultureInfo.InvariantCulture);
-        if (route.ApproverObjectIds.Contains(id)
-            || (!who.GroupsOverflow
-                && route.ApproverGroupIds.Any(who.Groups.Contains)))
+        if (IsNamed(route, who))
         {
             return new Nomination(
                 true,

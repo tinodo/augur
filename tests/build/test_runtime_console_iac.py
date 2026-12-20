@@ -672,6 +672,8 @@ class EnableConsoleScriptTests(unittest.TestCase):
                 {"publicClient": {"redirectUris": ["native-address"]}},
                 {"requiredResourceAccess": [{"resourceAppId": "some-other-api"}]},
                 {"requiredResourceAccess": [{"resourceAppId": ENABLE_CONSOLE.ARM_APPLICATION}]},
+                # A group claim that carries names would never match a route.
+                {"optionalClaims": {"idToken": [{"name": "groups", "additionalProperties": ["sam_account_name"]}]}},
             ):
                 with self.assertRaises(ENABLE_CONSOLE.EnableError):
                     ENABLE_CONSOLE.verify_registration(
@@ -680,6 +682,12 @@ class EnableConsoleScriptTests(unittest.TestCase):
                         {owner},
                         False,
                     )
+            ENABLE_CONSOLE.verify_registration(
+                {**app, "optionalClaims": {"idToken": [{"name": "groups"}]}},
+                [redirect],
+                {owner},
+                False,
+            )
             with self.assertRaises(ENABLE_CONSOLE.EnableError):
                 ENABLE_CONSOLE.verify_registration(app, [redirect], set(), False)
             # An approval-capable registration may carry the one return
@@ -791,6 +799,20 @@ class EnableConsoleScriptTests(unittest.TestCase):
         with patch.object(ENABLE_CONSOLE, "graph", side_effect=graph_with([elsewhere])):
             ENABLE_CONSOLE.ensure_arm_consent(client, arm)
         self.assertEqual(calls[-1][0], "POST")
+        # Microsoft Graph names a consent with an opaque string, which is
+        # used as it is, and an identifier that could carry more is refused.
+        calls.clear()
+        opaque = {**present, "id": "Y29uc2VudC1ncmFudC1pZA", "scope": "other_scope"}
+        with patch.object(ENABLE_CONSOLE, "graph", side_effect=graph_with([opaque])):
+            ENABLE_CONSOLE.ensure_arm_consent(client, arm)
+        self.assertEqual(
+            calls[-1],
+            ("PATCH", "/oauth2PermissionGrants/Y29uc2VudC1ncmFudC1pZA", {"scope": "other_scope user_impersonation"}),
+        )
+        unsafe = {**present, "id": "bad id; calc", "scope": "other_scope"}
+        with patch.object(ENABLE_CONSOLE, "graph", side_effect=graph_with([unsafe])):
+            with self.assertRaises(ENABLE_CONSOLE.EnableError):
+                ENABLE_CONSOLE.ensure_arm_consent(client, arm)
 
     def test_the_runtime_suffix_comes_from_exactly_one_runtime_network(
         self,
@@ -916,8 +938,27 @@ class EnableConsoleScriptTests(unittest.TestCase):
 
         with patch.object(ENABLE_CONSOLE, "graph", side_effect=fake_graph):
             ENABLE_CONSOLE.ensure_assignments(principal, [keep])
-        # Only a user holding the default access role is removed: groups and
-        # assignments to other app roles are reported and left alone.
+        # A person or group holding the default access role that is no longer
+        # on the list loses it, so a dropped group cannot go on handing out its
+        # claim. Assignments to other app roles are reported and left alone.
+        self.assertEqual(
+            [call for call in calls if call[0] != "GET"],
+            [
+                (
+                    "DELETE",
+                    f"/servicePrincipals/{principal}/appRoleAssignedTo/drop-assignment-0000",
+                ),
+                (
+                    "DELETE",
+                    f"/servicePrincipals/{principal}/appRoleAssignedTo/group-assignment-000",
+                ),
+            ],
+        )
+        self.assertIn("$top=999", calls[0][1])
+
+        calls.clear()
+        with patch.object(ENABLE_CONSOLE, "graph", side_effect=fake_graph):
+            ENABLE_CONSOLE.ensure_assignments(principal, [keep], [group])
         self.assertEqual(
             [call for call in calls if call[0] != "GET"],
             [
@@ -927,7 +968,6 @@ class EnableConsoleScriptTests(unittest.TestCase):
                 )
             ],
         )
-        self.assertIn("$top=999", calls[0][1])
 
         existing[1]["id"] = "bad id; calc"
         with patch.object(ENABLE_CONSOLE, "graph", side_effect=fake_graph):

@@ -129,7 +129,7 @@ public static class PermissionEvaluator
             }
 
             return AccessResult.Deny(
-                "A deny assignment at that resource may block the change.");
+                $"A deny assignment at {denial.Scope} may block the change.");
         }
 
         return AccessResult.Allow;
@@ -265,25 +265,28 @@ public sealed class ArmAccessClient(
             cancellationToken))
         {
             if (!item.TryGetProperty("properties", out JsonElement body)
-                || body.ValueKind != JsonValueKind.Object)
+                || body.ValueKind != JsonValueKind.Object
+                || !body.TryGetProperty(
+                    "permissions",
+                    out JsonElement list)
+                || list.ValueKind != JsonValueKind.Array)
             {
                 throw new AccessUnavailableException(
                     "A deny assignment could not be read.");
             }
 
             var permissions = new List<DenyPermission>();
-            if (body.TryGetProperty(
-                    "permissions",
-                    out JsonElement list)
-                && list.ValueKind == JsonValueKind.Array)
+            foreach (JsonElement permission in list.EnumerateArray())
             {
-                foreach (JsonElement permission in list.EnumerateArray())
+                if (permission.ValueKind != JsonValueKind.Object)
                 {
-                    permissions.Add(
-                        new DenyPermission(
-                            Strings(permission, "actions"),
-                            Strings(permission, "notActions")));
+                    throw Malformed();
                 }
+
+                permissions.Add(
+                    new DenyPermission(
+                        Strings(permission, "actions"),
+                        Strings(permission, "notActions")));
             }
 
             entries.Add(
@@ -293,8 +296,8 @@ public sealed class ArmAccessClient(
                         "doNotApplyToChildScopes",
                         out JsonElement child)
                         && child.ValueKind == JsonValueKind.True,
-                    Principals(body, "principals"),
-                    Principals(body, "excludePrincipals"),
+                    Principals(body, "principals", true),
+                    Principals(body, "excludePrincipals", false),
                     permissions));
         }
 
@@ -375,13 +378,32 @@ public sealed class ArmAccessClient(
 
             foreach (JsonElement item in value.EnumerateArray())
             {
+                if (item.ValueKind != JsonValueKind.Object)
+                {
+                    throw new AccessUnavailableException(
+                        "Azure answered in a shape Augur does not know.");
+                }
+
                 yield return item.Clone();
             }
 
-            next = root.TryGetProperty("nextLink", out JsonElement link)
-                && link.ValueKind == JsonValueKind.String
-                    ? link.GetString()
-                    : null;
+            // A missing or null link is the documented end of the list. A
+            // link of any other kind is a malformed answer, never the end,
+            // because stopping there would act on a partial list.
+            if (!root.TryGetProperty("nextLink", out JsonElement link)
+                || link.ValueKind == JsonValueKind.Null)
+            {
+                next = null;
+            }
+            else if (link.ValueKind == JsonValueKind.String)
+            {
+                next = link.GetString();
+            }
+            else
+            {
+                throw new AccessUnavailableException(
+                    "Azure answered in a shape Augur does not know.");
+            }
         }
     }
 
@@ -486,18 +508,34 @@ public sealed class ArmAccessClient(
         }
     }
 
+    // An absent or null list means none. Anything else that is not a list of
+    // text is a malformed answer, and a malformed answer is a refusal, never
+    // an empty list that lets a change through.
     private static string[] Strings(JsonElement element, string name)
     {
         if (!element.TryGetProperty(name, out JsonElement list)
-            || list.ValueKind != JsonValueKind.Array)
+            || list.ValueKind == JsonValueKind.Null)
         {
             return [];
         }
 
-        return list.EnumerateArray()
-            .Where(item => item.ValueKind == JsonValueKind.String)
-            .Select(item => item.GetString()!)
-            .ToArray();
+        if (list.ValueKind != JsonValueKind.Array)
+        {
+            throw Malformed();
+        }
+
+        var values = new List<string>();
+        foreach (JsonElement item in list.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String)
+            {
+                throw Malformed();
+            }
+
+            values.Add(item.GetString()!);
+        }
+
+        return [.. values];
     }
 
     private static string? Text(JsonElement element, string name)
@@ -510,21 +548,40 @@ public sealed class ArmAccessClient(
 
     private static DenyPrincipal[] Principals(
         JsonElement element,
-        string name)
+        string name,
+        bool required)
     {
         if (!element.TryGetProperty(name, out JsonElement list)
-            || list.ValueKind != JsonValueKind.Array)
+            || list.ValueKind == JsonValueKind.Null)
         {
-            return [];
+            return required ? throw Malformed() : [];
         }
 
-        return list.EnumerateArray()
-            .Where(item => item.ValueKind == JsonValueKind.Object)
-            .Select(
-                item => new DenyPrincipal(
-                    Text(item, "id") ?? string.Empty,
-                    Text(item, "type") ?? string.Empty))
-            .ToArray();
+        if (list.ValueKind != JsonValueKind.Array)
+        {
+            throw Malformed();
+        }
+
+        var principals = new List<DenyPrincipal>();
+        foreach (JsonElement item in list.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object
+                || Text(item, "id") is not { Length: > 0 } id
+                || Text(item, "type") is not { Length: > 0 } type)
+            {
+                throw Malformed();
+            }
+
+            principals.Add(new DenyPrincipal(id, type));
+        }
+
+        return [.. principals];
+    }
+
+    private static AccessUnavailableException Malformed()
+    {
+        return new AccessUnavailableException(
+            "Azure answered in a shape Augur does not know.");
     }
 }
 
@@ -575,6 +632,12 @@ public sealed class EntitlementChecker(IArmAccess arm)
             if (!denial.IsAllowed)
             {
                 return denial;
+            }
+
+            // The target of a cleanup is gone, so it has no metrics to read.
+            if (operationKind != "upsert")
+            {
+                return AccessResult.Allow;
             }
 
             return await arm.CanReadMetricsAsync(

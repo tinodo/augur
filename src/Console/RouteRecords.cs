@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net.Mail;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Azure;
 using Azure.Storage.Blobs;
@@ -69,18 +70,34 @@ public sealed record RouteDocument(
 // What a deployment allows an operator to register. The same lists are given
 // to the Notifier, which checks again before it sends anything. Mail goes
 // only to listed domains, and a Teams address must be on one of the exact
-// hosts of the deployment.
+// hosts of the deployment. AdmittedIds are the people and groups the console
+// admits: an approver group that is not among them could never sign in, so
+// it is refused when the route is saved and ignored in a person's claims.
 public sealed record DestinationRules(
     IReadOnlyList<string> MailDomains,
-    IReadOnlyList<string> TeamsHosts)
+    IReadOnlyList<string> TeamsHosts,
+    [property: JsonIgnore] IReadOnlySet<string>? AdmittedIds = null)
 {
+    public bool AdmitsGroup(string id)
+    {
+        return AdmittedIds?.Contains(id) == true;
+    }
+
     public static DestinationRules FromSettings(
         string? mailDomains,
-        string? teamsHosts)
+        string? teamsHosts,
+        string? admittedIds = null)
     {
         return new DestinationRules(
             Split(mailDomains),
-            Split(teamsHosts));
+            Split(teamsHosts),
+            Split(admittedIds)
+                .Where(item => Guid.TryParse(item, out _))
+                .Select(
+                    item => Guid.Parse(item).ToString(
+                        "D",
+                        CultureInfo.InvariantCulture))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase));
     }
 
     private static string[] Split(string? value)
@@ -351,6 +368,18 @@ public static class RouteValidator
             return (null, groupProblem);
         }
 
+        foreach (string group in groups)
+        {
+            if (!rules.AdmitsGroup(group))
+            {
+                return (null,
+                    $"Route '{route.Key}': the group {group} is not one " +
+                    "this console admits, so its members could not sign " +
+                    "in. An operator adds it to the console setup first. " +
+                    "Only direct members of an admitted group count.");
+            }
+        }
+
         var ids = new HashSet<string>(StringComparer.Ordinal);
         (RouteDestination[]? primary, string primaryProblem) =
             Destinations(route.Destinations, ids, rules, route.Key);
@@ -597,6 +626,9 @@ public interface IRouteStore
 {
     Task<RouteDocument> GetAsync(CancellationToken cancellationToken);
 
+    // Reads storage, never a copy kept for speed. A decision uses this.
+    Task<RouteDocument> GetFreshAsync(CancellationToken cancellationToken);
+
     Task<RouteWriteResult> PutAsync(
         RouteDocument next,
         int expectedVersion,
@@ -630,8 +662,14 @@ public sealed class BlobRouteStore(
             return hit.Document;
         }
 
+        return await GetFreshAsync(cancellationToken);
+    }
+
+    public async Task<RouteDocument> GetFreshAsync(
+        CancellationToken cancellationToken)
+    {
         (RouteDocument document, _) = await ReadAsync(cancellationToken);
-        cache = (now, document);
+        cache = (timeProvider.GetUtcNow(), document);
         return document;
     }
 
@@ -661,28 +699,22 @@ public sealed class BlobRouteStore(
             throw new InvalidOperationException("The routes are too large.");
         }
 
-        // History is written first and never replaced, so every version that
-        // was ever current can be read back.
+        // The history copy has a key of its own, so a save that fails before
+        // it publishes leaves a harmless unused copy and never blocks the
+        // next save. Publishing current.json, guarded by its ETag, is the
+        // one step that makes a version real.
         BlobClient history = container.GetBlobClient(
-            $"history/v{stored.Version}.json");
-        try
-        {
-            await history.UploadAsync(
-                new BinaryData(bytes),
-                new BlobUploadOptions
+            $"history/v{stored.Version}-{Guid.NewGuid():N}.json");
+        await history.UploadAsync(
+            new BinaryData(bytes),
+            new BlobUploadOptions
+            {
+                Conditions = new BlobRequestConditions
                 {
-                    Conditions = new BlobRequestConditions
-                    {
-                        IfNoneMatch = ETag.All,
-                    },
+                    IfNoneMatch = ETag.All,
                 },
-                cancellationToken);
-        }
-        catch (RequestFailedException exception)
-            when (exception.Status == 409)
-        {
-            return new RouteWriteResult(false, current);
-        }
+            },
+            cancellationToken);
 
         try
         {

@@ -89,17 +89,22 @@ Two things decide whether you can approve a change, and both must say yes.
    metric alert rules (a Contributor on its resource group does). Augur does
    not guess this from a list of roles. When you press **Approve** it asks
    Azure with your own sign-in, in your name, and it stores nothing of that
-   sign-in. If Azure cannot tell, because of a condition, a deny assignment or
-   an error, nothing is approved and the console says why.
+   sign-in. If Azure cannot tell, because of a deny assignment that might
+   apply or an error, nothing is approved and the console says why.
 
 A Reader can see everything and approve nothing. The approval needs a one-time
 administrator consent so that the console may ask Azure about each person; the
 setup script records it when an administrator runs it and says so when it could
 not.
 
+**What you see.** Operators see every proposal, rule and decision. Anyone else
+sees only those of the teams whose route names them, so one team never reads
+another team's resources. A person who is in no route sees nothing.
+
 Add a team's group with `--allow-group <object id>` when you run the setup
-script, so its direct members can sign in; the group must be one you want
-named in routes.
+script, so its direct members can sign in. A route can only name a group that
+the console admits this way, and a group that is taken off the list stops
+nominating at once.
 
 ## Observe the running system
 

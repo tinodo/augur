@@ -37,7 +37,8 @@ public sealed record RuleItem(
     string? RuleLink,
     string Condition,
     long CostMicrosUsd,
-    DateTimeOffset Since);
+    DateTimeOffset Since,
+    string ResourceId);
 
 public sealed record DecisionItem(
     string OperationId,
@@ -47,7 +48,8 @@ public sealed record DecisionItem(
     string State,
     string Message,
     DateTimeOffset At,
-    bool CanRetry);
+    bool CanRetry,
+    string ResourceId);
 
 public sealed record AutopilotBudget(
     long AllowanceMicrosUsd,
@@ -102,6 +104,7 @@ public sealed record ProposalRouting(
 public sealed record ApprovalStart(
     IReadOnlyList<DecisionResult> Results,
     string? SignInUrl,
+    string? State,
     string? Binding);
 
 // What the approval record says about how access was proven.
@@ -109,7 +112,8 @@ public sealed record ApprovalEvidence(
     string Action,
     string Policy,
     string? RouteKey,
-    string Via);
+    string Via,
+    int RouteVersion);
 
 public sealed record ReturnRequest(
     string? State,
@@ -232,6 +236,16 @@ public sealed class AutopilotService(
             : await routes.GetAsync(cancellationToken);
     }
 
+    // For a decision: who may approve is read from storage now and never from
+    // the short-lived copy that keeps the pages fast.
+    public async Task<RouteDocument> GetFreshRoutesAsync(
+        CancellationToken cancellationToken)
+    {
+        return routes is null
+            ? RouteDocument.Empty
+            : await routes.GetFreshAsync(cancellationToken);
+    }
+
     public async Task<RouteSaveResult> SaveRoutesAsync(
         RouteDocument? candidate,
         int expectedVersion,
@@ -279,6 +293,53 @@ public sealed class AutopilotService(
                 "Someone else changed the routes while you were editing. " +
                 "Review the current routes and try again.",
                 written.Document);
+    }
+
+    // What this person may see: operators everything, a person named on a
+    // route what that route covers, and anyone else nothing. The pages are
+    // built from one shared copy, so the filter runs for every request.
+    public async Task<AutopilotSnapshot> VisibleAsync(
+        AutopilotSnapshot snapshot,
+        ApproverIdentity? who,
+        CancellationToken cancellationToken)
+    {
+        if (!snapshot.Enabled
+            || (who is not null && nominations.IsOperator(who.ObjectId)))
+        {
+            return snapshot;
+        }
+
+        RouteDocument document = await ReadableRoutesAsync(cancellationToken);
+        return snapshot with
+        {
+            Proposals = snapshot.Proposals
+                .Where(item => nominations.Sees(document, item.ResourceId, who))
+                .ToArray(),
+            Rules = snapshot.Rules
+                .Where(item => nominations.Sees(document, item.ResourceId, who))
+                .ToArray(),
+            Decisions = snapshot.Decisions
+                .Where(item => nominations.Sees(document, item.ResourceId, who))
+                .ToArray(),
+        };
+    }
+
+    // A route that cannot be read shows nothing to anyone who is not an
+    // operator, because who is named cannot be known.
+    private async Task<RouteDocument> ReadableRoutesAsync(
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await GetRoutesAsync(cancellationToken);
+        }
+        catch (Exception exception)
+            when (exception is RequestFailedException
+                or InvalidOperationException)
+        {
+            logger.LogWarning(exception, "The routes could not be read.");
+            return RouteDocument.Empty;
+        }
     }
 
     public async Task<IReadOnlyList<ProposalRouting>> RoutingAsync(
@@ -378,13 +439,17 @@ public sealed class AutopilotService(
 
         if (accepted.Count == 0)
         {
-            return new ApprovalStart(refused, null, null);
+            return new ApprovalStart(refused, null, null, null);
         }
 
         SignInStart start = await signIn!.StartAsync(
             new SignInRequest(who.ToApprover(), accepted, refused),
             cancellationToken);
-        return new ApprovalStart([], start.AuthorizeUrl, start.Binding);
+        return new ApprovalStart(
+            [],
+            start.AuthorizeUrl,
+            start.State,
+            start.Binding);
     }
 
     // The second step, when Microsoft Entra sends the person back. It
@@ -438,21 +503,12 @@ public sealed class AutopilotService(
         string principalId,
         CancellationToken cancellationToken)
     {
-        if (signIn is null)
-        {
-            return null;
-        }
-
-        SignInResult? result = await signIn.TakeResultAsync(
-            resultId,
-            cancellationToken);
-        return result is not null
-            && string.Equals(
-                result.ObjectId,
+        return signIn is null
+            ? null
+            : await signIn.TakeResultAsync(
+                resultId,
                 principalId,
-                StringComparison.OrdinalIgnoreCase)
-                ? result
-                : null;
+                cancellationToken);
     }
 
     private async Task<IReadOnlyList<DecisionResult>> CompleteAsync(
@@ -464,39 +520,34 @@ public sealed class AutopilotService(
             return [Expired()];
         }
 
-        SignInRecord? record = await signIn!.TakeAsync(
+        SignInTake taken = await signIn!.TakeAsync(
             returned.State,
-            cancellationToken);
-        if (record is null)
-        {
-            return [Expired()];
-        }
-
-        if (!string.Equals(
-            record.ObjectId,
             returned.PrincipalId,
-            StringComparison.OrdinalIgnoreCase))
+            returned.Binding,
+            cancellationToken);
+        switch (taken.Status)
         {
-            return
-            [
-                new DecisionResult(
-                    "forbidden",
-                    "That sign-in was started by someone else. Nothing " +
-                    "was approved."),
-            ];
+            case SignInTakeStatus.WrongPerson:
+                return
+                [
+                    new DecisionResult(
+                        "forbidden",
+                        "That sign-in was started by someone else. " +
+                        "Nothing was approved."),
+                ];
+            case SignInTakeStatus.WrongBrowser:
+                return
+                [
+                    new DecisionResult(
+                        "forbidden",
+                        "That sign-in was not started in this browser. " +
+                        "Nothing was approved."),
+                ];
+            case SignInTakeStatus.Missing:
+                return [Expired()];
         }
 
-        if (!signIn.BindingMatches(record, returned.Binding))
-        {
-            return
-            [
-                new DecisionResult(
-                    "forbidden",
-                    "That sign-in was not started in this browser. " +
-                    "Nothing was approved."),
-            ];
-        }
-
+        SignInRecord record = taken.Record!;
         if (!string.IsNullOrEmpty(returned.Error) || string.IsNullOrEmpty(returned.Code))
         {
             return
@@ -517,12 +568,15 @@ public sealed class AutopilotService(
             record.Name,
             grant.Groups,
             grant.GroupsOverflow);
-        RouteDocument document = await GetRoutesAsync(cancellationToken);
+
+        // Authorization never uses the cached routes, and the version that
+        // was used is checked again just before anything is written.
+        RouteDocument document = await GetFreshRoutesAsync(cancellationToken);
 
         // Every change is checked with the one token before any record is
         // written, and the token is dropped before the first write.
         var results = new List<DecisionResult>(record.Refused);
-        var entitled = new List<(ApprovalItem Item, ApprovalEvidence Evidence)>();
+        var entitled = new List<EntitledChange>();
         var verdicts = new Dictionary<string, AccessResult>(
             StringComparer.OrdinalIgnoreCase);
         foreach (SignInItem item in record.Items)
@@ -572,31 +626,67 @@ public sealed class AutopilotService(
                 continue;
             }
 
-            entitled.Add(
-                (
-                    approval,
-                    new ApprovalEvidence(
-                        action,
-                        nomination.Policy,
-                        nomination.RouteKey,
-                        "delegated")));
+            entitled.Add(new EntitledChange(approval, view.AzureResourceId, action));
         }
 
+        RouteDocument latest = await GetFreshRoutesAsync(cancellationToken);
         Dictionary<string, long> committed = await LoadCommittedAsync(
             cancellationToken);
-        foreach ((ApprovalItem item, ApprovalEvidence evidence) in entitled)
+        foreach (EntitledChange change in entitled)
         {
-            results.Add(
-                await ApproveOneAsync(
-                    item,
-                    who.ToApprover(),
-                    committed,
-                    evidence,
-                    cancellationToken));
+            Nomination nomination = nominations.Nominate(
+                latest,
+                change.ResourceId,
+                who);
+            if (!nomination.Allowed)
+            {
+                results.Add(
+                    new DecisionResult(
+                        "forbidden",
+                        "The routes were changed while you were signing " +
+                        "in and no longer name you for this change. " +
+                        "Nothing was approved for it."));
+                continue;
+            }
+
+            // A failure on one change must not hide the ones already
+            // recorded, so each is reported for itself.
+            try
+            {
+                results.Add(
+                    await ApproveOneAsync(
+                        change.Item,
+                        who.ToApprover(),
+                        committed,
+                        new ApprovalEvidence(
+                            change.Action,
+                            nomination.Policy,
+                            nomination.RouteKey,
+                            "delegated",
+                            latest.Version),
+                        cancellationToken));
+            }
+            catch (RequestFailedException exception)
+            {
+                logger.LogWarning(
+                    exception,
+                    "Approval for {ProposalId} could not be recorded.",
+                    change.Item.Id);
+                results.Add(
+                    new DecisionResult(
+                        "unavailable",
+                        "The decision store could not be reached for this " +
+                        "change. It was not approved."));
+            }
         }
 
         return results;
     }
+
+    private sealed record EntitledChange(
+        ApprovalItem Item,
+        string ResourceId,
+        string Action);
 
     private static string ReasonForError(string? error)
     {
@@ -615,7 +705,7 @@ public sealed class AutopilotService(
 
     private static ApprovalStart Refused(DecisionResult result)
     {
-        return new ApprovalStart([result], null, null);
+        return new ApprovalStart([result], null, null, null);
     }
 
     private static DecisionResult Expired()
@@ -733,6 +823,7 @@ public sealed class AutopilotService(
 
     public async Task<ProposalDetail?> GetProposalAsync(
         string proposalId,
+        ApproverIdentity? who,
         CancellationToken cancellationToken)
     {
         if (!options.Configured || !ProposalId.IsMatch(proposalId))
@@ -752,6 +843,15 @@ public sealed class AutopilotService(
             raw,
             timeProvider.GetUtcNow());
         if (check.Proposal is not { } proposal)
+        {
+            return null;
+        }
+
+        if (!nominations.IsOperator(who?.ObjectId)
+            && !nominations.Sees(
+                await ReadableRoutesAsync(cancellationToken),
+                proposal.View.AzureResourceId,
+                who))
         {
             return null;
         }
@@ -1066,6 +1166,7 @@ public sealed class AutopilotService(
                         action = evidence.Action,
                         policy = evidence.Policy,
                         routeKey = evidence.RouteKey,
+                        routeVersion = evidence.RouteVersion,
                         via = evidence.Via,
                     },
             });
@@ -1077,14 +1178,18 @@ public sealed class AutopilotService(
             proposal.ScopeId,
             proposal.ScopeBytes,
             cancellationToken);
+
+        // The evidence is durable before the approval exists, so nothing is
+        // ever dispatched without it. An audit left by an attempt that did
+        // not finish is replaced by the next attempt.
+        await decisions.PutAuditAsync(
+            view.ApprovalId,
+            audit,
+            cancellationToken);
         await decisions.PutApprovalAsync(
             view.ApprovalId,
             approval,
             proposal.OperationHash,
-            cancellationToken);
-        await decisions.PutAuditAsync(
-            view.ApprovalId,
-            audit,
             cancellationToken);
     }
 
@@ -1237,7 +1342,8 @@ public sealed class AutopilotService(
                     portal.ForResource(target.AlertRuleId),
                     condition,
                     target.CostMicrosUsd,
-                    target.UpdatedAt);
+                    target.UpdatedAt,
+                    target.AzureResourceId);
             });
         return rules
             .OfType<RuleItem>()
@@ -1308,7 +1414,8 @@ public sealed class AutopilotService(
             item.State,
             MessageFor(item),
             at,
-            canRetry);
+            canRetry,
+            view.AzureResourceId);
     }
 
     private static string MessageFor(ProposalState item)

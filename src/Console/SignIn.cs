@@ -87,8 +87,9 @@ public sealed record SignInOptions(
 public sealed record SignInItem(string Id, string Hash);
 
 // What the console remembers between sending the person to Microsoft Entra
-// and the return. It is read and deleted in one step, so a return can use it
-// once.
+// and the return. It is deleted only when the person and the browser that
+// started the flow come back, so a return can use it once and nobody else's
+// request can burn it.
 public sealed record SignInRecord(
     string State,
     string Nonce,
@@ -112,7 +113,40 @@ public sealed record SignInRequest(
     IReadOnlyList<SignInItem> Items,
     IReadOnlyList<DecisionResult> Refused);
 
-public sealed record SignInStart(string AuthorizeUrl, string Binding);
+public sealed record SignInStart(
+    string AuthorizeUrl,
+    string State,
+    string Binding);
+
+// One cookie per sign-in, named after the start of its state, so two
+// sign-ins that are open in the same browser never overwrite or clear each
+// other's. The cookie only has to reach the return address.
+public static partial class SignInCookie
+{
+    public const string ReturnPath = "/arm/return";
+
+    [GeneratedRegex("^[A-Za-z0-9_-]{16,128}$")]
+    private static partial Regex State();
+
+    public static string? Name(string? state)
+    {
+        return state is not null && State().IsMatch(state)
+            ? "augur-signin-" + state[..16]
+            : null;
+    }
+
+    public static string Set(string state, string binding)
+    {
+        return $"{Name(state)}={binding}; Path={ReturnPath}; " +
+            "Max-Age=600; Secure; HttpOnly; SameSite=Lax";
+    }
+
+    public static string Clear(string name)
+    {
+        return $"{name}=; Path={ReturnPath}; Max-Age=0; Secure; " +
+            "HttpOnly; SameSite=Lax";
+    }
+}
 
 // What came back from Microsoft Entra: the person's own Azure token, held in
 // memory for the one request that uses it, and what the ID token says about
@@ -125,6 +159,23 @@ public sealed record SignInGrant(
 
 public sealed class SignInException(string message) : Exception(message);
 
+public enum SignInTakeStatus
+{
+    Taken,
+    Missing,
+    WrongPerson,
+    WrongBrowser,
+}
+
+public sealed record SignInTake(
+    SignInTakeStatus Status,
+    SignInRecord? Record = null);
+
+// A stored item and the version it was read at, so that deleting it can
+// insist that nobody changed or removed it in between.
+public sealed record Stored<T>(T Value, string Version)
+    where T : class;
+
 public interface IApprovalSignIn
 {
     bool Configured { get; }
@@ -133,11 +184,14 @@ public interface IApprovalSignIn
         SignInRequest request,
         CancellationToken cancellationToken);
 
-    Task<SignInRecord?> TakeAsync(
+    // Checks that the person and the browser are the ones that started the
+    // sign-in before it uses the record up. A request from anyone else leaves
+    // the record for its owner.
+    Task<SignInTake> TakeAsync(
         string state,
+        string principalId,
+        string? binding,
         CancellationToken cancellationToken);
-
-    bool BindingMatches(SignInRecord record, string? binding);
 
     Task<SignInGrant> RedeemAsync(
         SignInRecord record,
@@ -150,6 +204,7 @@ public interface IApprovalSignIn
 
     Task<SignInResult?> TakeResultAsync(
         string id,
+        string principalId,
         CancellationToken cancellationToken);
 }
 
@@ -159,16 +214,26 @@ public interface ISignInStore
         SignInRecord record,
         CancellationToken cancellationToken);
 
-    Task<SignInRecord?> TakeAsync(
+    Task<Stored<SignInRecord>?> ReadAsync(
         string state,
+        CancellationToken cancellationToken);
+
+    Task<bool> ConsumeAsync(
+        string state,
+        string version,
         CancellationToken cancellationToken);
 
     Task PutResultAsync(
         SignInResult result,
         CancellationToken cancellationToken);
 
-    Task<SignInResult?> TakeResultAsync(
+    Task<Stored<SignInResult>?> ReadResultAsync(
         string id,
+        CancellationToken cancellationToken);
+
+    Task<bool> ConsumeResultAsync(
+        string id,
+        string version,
         CancellationToken cancellationToken);
 }
 
@@ -200,13 +265,25 @@ public sealed partial class BlobSignInStore(BlobContainerClient container)
                 cancellationToken);
     }
 
-    public Task<SignInRecord?> TakeAsync(
+    public Task<Stored<SignInRecord>?> ReadAsync(
         string state,
         CancellationToken cancellationToken)
     {
-        return TakeAsync<SignInRecord>(
+        return ReadAsync<SignInRecord>(
             $"signin/{state}.json",
             state,
+            cancellationToken);
+    }
+
+    public Task<bool> ConsumeAsync(
+        string state,
+        string version,
+        CancellationToken cancellationToken)
+    {
+        return ConsumeAsync(
+            $"signin/{state}.json",
+            state,
+            version,
             cancellationToken);
     }
 
@@ -222,19 +299,29 @@ public sealed partial class BlobSignInStore(BlobContainerClient container)
                 cancellationToken);
     }
 
-    public Task<SignInResult?> TakeResultAsync(
+    public Task<Stored<SignInResult>?> ReadResultAsync(
         string id,
         CancellationToken cancellationToken)
     {
-        return TakeAsync<SignInResult>(
+        return ReadAsync<SignInResult>(
             $"result/{id}.json",
             id,
             cancellationToken);
     }
 
-    // Read, then delete only if nobody else did in between: the one caller
-    // whose delete succeeds is the one that gets the record.
-    private async Task<T?> TakeAsync<T>(
+    public Task<bool> ConsumeResultAsync(
+        string id,
+        string version,
+        CancellationToken cancellationToken)
+    {
+        return ConsumeAsync(
+            $"result/{id}.json",
+            id,
+            version,
+            cancellationToken);
+    }
+
+    private async Task<Stored<T>?> ReadAsync<T>(
         string name,
         string key,
         CancellationToken cancellationToken)
@@ -245,30 +332,56 @@ public sealed partial class BlobSignInStore(BlobContainerClient container)
             return null;
         }
 
-        BlobClient blob = container.GetBlobClient(name);
         try
         {
-            Response<BlobDownloadResult> response =
-                await blob.DownloadContentAsync(cancellationToken);
-            await blob.DeleteAsync(
-                DeleteSnapshotsOption.None,
-                new BlobRequestConditions
-                {
-                    IfMatch = response.Value.Details.ETag,
-                },
-                cancellationToken);
-            return JsonSerializer.Deserialize<T>(
+            Response<BlobDownloadResult> response = await container
+                .GetBlobClient(name)
+                .DownloadContentAsync(cancellationToken);
+            T? value = JsonSerializer.Deserialize<T>(
                 response.Value.Content.ToMemory().Span,
                 Json);
+            return value is null
+                ? null
+                : new Stored<T>(
+                    value,
+                    response.Value.Details.ETag.ToString());
         }
         catch (RequestFailedException exception)
-            when (exception.Status is 404 or 409 or 412)
+            when (exception.Status == 404)
         {
             return null;
         }
         catch (JsonException)
         {
             return null;
+        }
+    }
+
+    // Delete only the version that was read: the one caller whose delete
+    // succeeds is the one that uses the record.
+    private async Task<bool> ConsumeAsync(
+        string name,
+        string key,
+        string version,
+        CancellationToken cancellationToken)
+    {
+        if (!Token().IsMatch(key))
+        {
+            return false;
+        }
+
+        try
+        {
+            await container.GetBlobClient(name).DeleteAsync(
+                DeleteSnapshotsOption.None,
+                new BlobRequestConditions { IfMatch = new ETag(version) },
+                cancellationToken);
+            return true;
+        }
+        catch (RequestFailedException exception)
+            when (exception.Status is 404 or 409 or 412)
+        {
+            return false;
         }
     }
 
@@ -280,21 +393,24 @@ public sealed partial class BlobSignInStore(BlobContainerClient container)
         int removed = 0;
         try
         {
-            await foreach (BlobItem item in container.GetBlobsAsync(
-                BlobTraits.None,
-                BlobStates.None,
-                "signin/",
-                cancellationToken))
+            foreach (string prefix in new[] { "signin/", "result/" })
             {
-                if (item.Properties.CreatedOn is { } created
-                    && now - created > TimeSpan.FromHours(1))
+                await foreach (BlobItem item in container.GetBlobsAsync(
+                    BlobTraits.None,
+                    BlobStates.None,
+                    prefix,
+                    cancellationToken))
                 {
-                    await container.GetBlobClient(item.Name)
-                        .DeleteIfExistsAsync(
-                            cancellationToken: cancellationToken);
-                    if (++removed >= 20)
+                    if (item.Properties.CreatedOn is { } created
+                        && now - created > TimeSpan.FromHours(1))
                     {
-                        return;
+                        await container.GetBlobClient(item.Name)
+                            .DeleteIfExistsAsync(
+                                cancellationToken: cancellationToken);
+                        if (++removed >= 20)
+                        {
+                            return;
+                        }
                     }
                 }
             }
@@ -360,20 +476,46 @@ public sealed class DelegatedSignIn(
             $"&nonce={nonce}" +
             $"&code_challenge={challenge}" +
             "&code_challenge_method=S256";
-        return new SignInStart(url, binding);
+        return new SignInStart(url, state, binding);
     }
 
-    public async Task<SignInRecord?> TakeAsync(
+    public async Task<SignInTake> TakeAsync(
         string state,
+        string principalId,
+        string? binding,
         CancellationToken cancellationToken)
     {
-        SignInRecord? record = await store.TakeAsync(
+        Stored<SignInRecord>? stored = await store.ReadAsync(
             state,
             cancellationToken);
-        return record is not null
-            && timeProvider.GetUtcNow() < record.ExpiresAt
-                ? record
-                : null;
+        if (stored is null
+            || timeProvider.GetUtcNow() >= stored.Value.ExpiresAt)
+        {
+            return new SignInTake(SignInTakeStatus.Missing);
+        }
+
+        SignInRecord record = stored.Value;
+        if (!string.Equals(
+            record.ObjectId,
+            principalId,
+            StringComparison.OrdinalIgnoreCase))
+        {
+            return new SignInTake(SignInTakeStatus.WrongPerson);
+        }
+
+        if (!BindingMatches(record, binding))
+        {
+            return new SignInTake(SignInTakeStatus.WrongBrowser);
+        }
+
+        // Only the person and the browser that started the sign-in get this
+        // far, and only the caller whose delete succeeds uses the record.
+        return await store.ConsumeAsync(
+            state,
+            stored.Version,
+            cancellationToken)
+            ? new SignInTake(SignInTakeStatus.Taken, record)
+            : new SignInTake(SignInTakeStatus.Missing);
     }
 
     public bool BindingMatches(SignInRecord record, string? binding)
@@ -459,11 +601,29 @@ public sealed class DelegatedSignIn(
         return store.PutResultAsync(result, cancellationToken);
     }
 
-    public Task<SignInResult?> TakeResultAsync(
+    public async Task<SignInResult?> TakeResultAsync(
         string id,
+        string principalId,
         CancellationToken cancellationToken)
     {
-        return store.TakeResultAsync(id, cancellationToken);
+        Stored<SignInResult>? stored = await store.ReadResultAsync(
+            id,
+            cancellationToken);
+        if (stored is null
+            || !string.Equals(
+                stored.Value.ObjectId,
+                principalId,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        return await store.ConsumeResultAsync(
+            id,
+            stored.Version,
+            cancellationToken)
+            ? stored.Value
+            : null;
     }
 
     // The ID token comes straight from the token endpoint over TLS, so its

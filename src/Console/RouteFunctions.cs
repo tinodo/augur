@@ -68,6 +68,7 @@ public sealed class RouteApiFunctions(
         string? state = Bounded(query["state"], MaximumStateLength);
         string? code = Bounded(query["code"], MaximumCodeLength);
         string? error = Bounded(query["error"], 64);
+        string? cookieName = SignInCookie.Name(state);
         string resultId = await service.CompleteApprovalAsync(
             new ReturnRequest(
                 state,
@@ -75,16 +76,17 @@ public sealed class RouteApiFunctions(
                 error,
                 approver!.ObjectId,
                 approver.Name,
-                Cookie(request, AutopilotApiFunctions.BindingCookie)),
+                cookieName is null ? null : Cookie(request, cookieName)),
             cancellationToken);
         HttpResponseData redirect = ConsoleResponses.Status(
             request,
             HttpStatusCode.Redirect);
         redirect.Headers.Add("Location", "/?decision=" + resultId);
-        redirect.Headers.Add(
-            "Set-Cookie",
-            $"{AutopilotApiFunctions.BindingCookie}=; Path=/arm/return; " +
-            "Max-Age=0; Secure; HttpOnly; SameSite=Lax");
+        if (cookieName is not null)
+        {
+            redirect.Headers.Add("Set-Cookie", SignInCookie.Clear(cookieName));
+        }
+
         return redirect;
     }
 

@@ -35,7 +35,8 @@ public sealed record AutopilotOptions(
         string? approverObjectIds = null,
         string? mailDomains = null,
         string? teamsHosts = null,
-        string? notifierPrincipalId = null)
+        string? notifierPrincipalId = null,
+        string? admittedObjectIds = null)
     {
         string[] enrolled = (enrolledResourceGroupIds ?? string.Empty)
             .Split(
@@ -64,7 +65,10 @@ public sealed record AutopilotOptions(
                 ',',
                 StringSplitOptions.RemoveEmptyEntries
                     | StringSplitOptions.TrimEntries),
-            DestinationRules.FromSettings(mailDomains, teamsHosts),
+            DestinationRules.FromSettings(
+                mailDomains,
+                teamsHosts,
+                admittedObjectIds),
             Guid.TryParse(notifierPrincipalId, out Guid notifier)
                 ? notifier.ToString("D", CultureInfo.InvariantCulture)
                 : null);

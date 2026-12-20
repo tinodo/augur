@@ -65,7 +65,8 @@ static void AddAutopilot(
         configuration["Console:ApproverObjectIds"],
         configuration["Console:AllowedMailDomains"],
         configuration["Console:TeamsHosts"],
-        configuration["Console:NotifierPrincipalId"]);
+        configuration["Console:NotifierPrincipalId"],
+        configuration["Console:AllowedObjectIds"]);
     services.AddSingleton(options);
     services.AddSingleton<ProposalValidator>();
     if (options.Configured)

@@ -121,7 +121,10 @@ public sealed class RouteRecordTests
 {
     private static readonly DestinationRules Rules = new(
         ["example.net"],
-        ["flows.example.net"]);
+        ["flows.example.net"],
+        new HashSet<string>(
+            [ProposalFixture.OtherApproverId],
+            StringComparer.OrdinalIgnoreCase));
 
     private static readonly string Workflow =
         "https://flows.example.net/powerautomate/automations/direct/" +
@@ -231,10 +234,10 @@ public sealed class RouteRecordTests
             Document(
                 [Route(destinations:
                 [new RouteDestination("team", "teams", Workflow)])]),
-            new DestinationRules(["example.net"], []));
+            new DestinationRules(["example.net"], [], Rules.AdmittedIds));
         RouteValidation mail = RouteValidator.Validate(
             Document(),
-            new DestinationRules([], ["flows.example.net"]));
+            new DestinationRules([], ["flows.example.net"], Rules.AdmittedIds));
         RouteValidation outside = RouteValidator.Validate(
             Document(
                 [Route(destinations:
@@ -245,6 +248,22 @@ public sealed class RouteRecordTests
         Assert.False(mail.IsValid);
         Assert.False(outside.IsValid);
         Assert.Contains("domain", outside.Message);
+    }
+
+    [Fact]
+    public void AnApproverGroupTheConsoleDoesNotAdmitIsRefused()
+    {
+        RouteValidation notAdmitted = RouteValidator.Validate(
+            Document(),
+            new DestinationRules(["example.net"], []));
+        RouteValidation admitted = RouteValidator.Validate(
+            Document(),
+            Rules);
+
+        Assert.False(notAdmitted.IsValid);
+        Assert.Contains("admits", notAdmitted.Message);
+        Assert.Contains("direct members", notAdmitted.Message);
+        Assert.True(admitted.IsValid, admitted.Message);
     }
 
     [Fact]
@@ -366,9 +385,10 @@ public sealed class ApprovalNominationTests
                 "high")]);
     }
 
-    private static ApprovalNominations Nominations()
+    private static ApprovalNominations Nominations(bool admitted = true)
     {
-        return new ApprovalNominations(ProposalFixture.Options());
+        return new ApprovalNominations(
+            ProposalFixture.Options(admitted: admitted ? [Group] : null));
     }
 
     [Fact]
@@ -407,6 +427,57 @@ public sealed class ApprovalNominationTests
     }
 
     [Fact]
+    public void AGroupTakenOffTheAllowedListStopsNominatingEvenIfEntraStillListsIt()
+    {
+        Nomination admitted = Nominations().Nominate(
+            Document(),
+            RuntimeFixtures.ResourceId,
+            Person(ProposalFixture.OtherApproverId, [Group]));
+        Nomination removed = Nominations(admitted: false).Nominate(
+            Document(),
+            RuntimeFixtures.ResourceId,
+            Person(ProposalFixture.OtherApproverId, [Group]));
+
+        Assert.True(admitted.Allowed);
+        Assert.False(removed.Allowed);
+    }
+
+    [Fact]
+    public void PeopleSeeOnlyWhatTheirRouteCovers()
+    {
+        ApprovalNominations nominations = Nominations();
+        RouteDocument document = Document();
+        string elsewhere = ProposalFixture.OtherResourceId("other")
+            .Replace("rg-augur", "rg-elsewhere");
+
+        Assert.True(
+            nominations.Sees(
+                document,
+                RuntimeFixtures.ResourceId,
+                Person(ProposalFixture.OtherApproverId, [Group])));
+        Assert.False(
+            nominations.Sees(
+                document,
+                elsewhere,
+                Person(ProposalFixture.OtherApproverId, [Group])));
+        Assert.False(
+            nominations.Sees(
+                document,
+                RuntimeFixtures.ResourceId,
+                Person(ProposalFixture.OtherApproverId)));
+        Assert.False(
+            nominations.Sees(
+                document,
+                RuntimeFixtures.ResourceId,
+                null));
+        Assert.True(
+            nominations.Sees(
+                RouteDocument.Empty,
+                elsewhere,
+                Person(ProposalFixture.OwnerId)));
+    }
+
+    [Fact]
     public void AnOverflowingGroupClaimNeverCountsAsMembership()
     {
         Nomination result = Nominations().Nominate(
@@ -432,6 +503,135 @@ public sealed class ApprovalNominationTests
 
         Assert.False(member.Allowed);
         Assert.True(op.Allowed);
+    }
+}
+
+internal sealed class QueueHandler : HttpMessageHandler
+{
+    private readonly Queue<(HttpStatusCode Code, string Body)> replies = new();
+
+    public List<string> Uris { get; } = [];
+
+    public void Enqueue(string json, HttpStatusCode code = HttpStatusCode.OK)
+    {
+        replies.Enqueue((code, json));
+    }
+
+    protected override Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request,
+        CancellationToken cancellationToken)
+    {
+        Uris.Add(request.RequestUri!.ToString());
+        (HttpStatusCode code, string body) = replies.Dequeue();
+        return Task.FromResult(
+            new HttpResponseMessage(code)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json"),
+            });
+    }
+}
+
+public sealed class ArmAccessClientTests
+{
+    private static readonly string Tenant =
+        "11111111" + "-1111-4111-8111-" + "111111111111";
+
+    private static readonly string Client =
+        "22222222" + "-2222-4222-8222-" + "222222222222";
+
+    private static ArmAccessClient Arm(QueueHandler handler)
+    {
+        return new ArmAccessClient(
+            new HttpClient(handler),
+            SignInOptions.FromSettings(
+                "https://login.microsoftonline.com",
+                Tenant,
+                Client,
+                "console.example.net",
+                "https://management.azure.com"));
+    }
+
+    [Fact]
+    public async Task EveryPageOfPermissionsIsRead()
+    {
+        var handler = new QueueHandler();
+        handler.Enqueue(
+            """{"value":[{"actions":["a"],"notActions":[]}],"nextLink":"https://management.azure.com/next?page=2"}""");
+        handler.Enqueue("""{"value":[{"actions":["*"],"notActions":null}]}""");
+
+        IReadOnlyList<PermissionEntry> entries = await Arm(handler)
+            .GetPermissionsAsync("token", RuntimeFixtures.ResourceId, default);
+
+        Assert.Equal(2, entries.Count);
+        Assert.Equal("https://management.azure.com/next?page=2", handler.Uris[1]);
+    }
+
+    [Theory]
+    [InlineData("""{"value":[{"actions":"*"}]}""")]
+    [InlineData("""{"value":[{"actions":[1]}]}""")]
+    [InlineData("""{"value":["not an object"]}""")]
+    [InlineData("""{"value":[],"nextLink":5}""")]
+    [InlineData("""{"value":[],"nextLink":"https://other.example/next"}""")]
+    [InlineData("""{"nothing":true}""")]
+    public async Task AnAnswerThatIsNotUnderstoodIsNeverTakenForAnEmptyList(
+        string body)
+    {
+        var handler = new QueueHandler();
+        handler.Enqueue(body);
+
+        await Assert.ThrowsAsync<AccessUnavailableException>(
+            () => Arm(handler).GetPermissionsAsync(
+                "token",
+                RuntimeFixtures.ResourceId,
+                default));
+    }
+
+    [Theory]
+    [InlineData("""{"value":[{"properties":{"permissions":[{"actions":["*"]}]}}]}""")]
+    [InlineData("""{"value":[{"properties":{"principals":[{"id":"x","type":"User"}]}}]}""")]
+    [InlineData("""{"value":[{"properties":{"principals":[{"id":"x"}],"permissions":[]}}]}""")]
+    [InlineData("""{"value":[{"properties":{"principals":"x","permissions":[]}}]}""")]
+    [InlineData("""{"value":[{"properties":{"principals":[],"excludePrincipals":{},"permissions":[]}}]}""")]
+    public async Task AMalformedDenyAssignmentIsARefusalNotAnEmptyOne(
+        string body)
+    {
+        var handler = new QueueHandler();
+        handler.Enqueue(body);
+
+        await Assert.ThrowsAsync<AccessUnavailableException>(
+            () => Arm(handler).GetDenyAssignmentsAsync(
+                "token",
+                RuntimeFixtures.ResourceId,
+                default));
+    }
+
+    [Fact]
+    public async Task ADenyAssignmentOnALaterPageStillBlocks()
+    {
+        var handler = new QueueHandler();
+        string everyone = "00000000" + "-0000-0000-0000-" + "000000000000";
+        handler.Enqueue(
+            """{"value":[],"nextLink":"https://management.azure.com/next?page=2"}""");
+        handler.Enqueue(
+            "{\"value\":[{\"properties\":{\"scope\":\"/subscriptions/x\"," +
+            "\"doNotApplyToChildScopes\":false," +
+            "\"principals\":[{\"id\":\"" + everyone +
+            "\",\"type\":\"SystemDefined\"}]," +
+            "\"permissions\":[{\"actions\":[\"*\"],\"notActions\":[]}]}}]}");
+
+        IReadOnlyList<DenyEntry> denials = await Arm(handler)
+            .GetDenyAssignmentsAsync("token", RuntimeFixtures.ResourceId, default);
+        AccessResult result = PermissionEvaluator.EvaluateDenials(
+            denials,
+            RuntimeFixtures.ResourceId,
+            ProposalFixture.OwnerId,
+            new HashSet<string>(),
+            EntitlementChecker.WriteRule);
+
+        Assert.Single(denials);
+        Assert.Empty(denials[0].ExcludePrincipals);
+        Assert.False(result.IsAllowed);
+        Assert.Contains("/subscriptions/x", result.Reason);
     }
 }
 
@@ -570,19 +770,88 @@ public sealed class DelegatedSignInTests
         var store = new MemorySignInStore();
         var clock = new MutableClock(Now);
         DelegatedSignIn signIn = Harness.SignIn(store, out _, clock);
-        await signIn.StartAsync(
+        SignInStart start = await signIn.StartAsync(
             Harness.Request(ProposalFixture.OwnerId),
             default);
         string state = store.Single().State;
 
-        Assert.NotNull(await signIn.TakeAsync(state, default));
-        Assert.Null(await signIn.TakeAsync(state, default));
+        SignInTake first = await signIn.TakeAsync(
+            state,
+            ProposalFixture.OwnerId,
+            start.Binding,
+            default);
+        SignInTake again = await signIn.TakeAsync(
+            state,
+            ProposalFixture.OwnerId,
+            start.Binding,
+            default);
+        Assert.Equal(SignInTakeStatus.Taken, first.Status);
+        Assert.NotNull(first.Record);
+        Assert.Equal(SignInTakeStatus.Missing, again.Status);
 
-        await signIn.StartAsync(
+        SignInStart later = await signIn.StartAsync(
             Harness.Request(ProposalFixture.OwnerId),
             default);
         clock.Now = Now + DelegatedSignIn.StateLifetime + TimeSpan.FromSeconds(1);
-        Assert.Null(await signIn.TakeAsync(store.Single().State, default));
+        Assert.Equal(
+            SignInTakeStatus.Missing,
+            (await signIn.TakeAsync(
+                store.Single().State,
+                ProposalFixture.OwnerId,
+                later.Binding,
+                default)).Status);
+    }
+
+    [Fact]
+    public async Task ARequestFromSomeoneElseNeverUsesUpTheOwnersSignIn()
+    {
+        var store = new MemorySignInStore();
+        DelegatedSignIn signIn = Harness.SignIn(store, out _);
+        SignInStart start = await signIn.StartAsync(
+            Harness.Request(ProposalFixture.OwnerId),
+            default);
+        string state = store.Single().State;
+
+        SignInTake otherPerson = await signIn.TakeAsync(
+            state,
+            ProposalFixture.OtherApproverId,
+            start.Binding,
+            default);
+        SignInTake otherBrowser = await signIn.TakeAsync(
+            state,
+            ProposalFixture.OwnerId,
+            "another-browser",
+            default);
+        SignInTake noCookie = await signIn.TakeAsync(
+            state,
+            ProposalFixture.OwnerId,
+            null,
+            default);
+        SignInTake owner = await signIn.TakeAsync(
+            state,
+            ProposalFixture.OwnerId,
+            start.Binding,
+            default);
+
+        Assert.Equal(SignInTakeStatus.WrongPerson, otherPerson.Status);
+        Assert.Equal(SignInTakeStatus.WrongBrowser, otherBrowser.Status);
+        Assert.Equal(SignInTakeStatus.WrongBrowser, noCookie.Status);
+        Assert.Equal(SignInTakeStatus.Taken, owner.Status);
+    }
+
+    [Fact]
+    public void EachSignInGetsItsOwnCookieSoTwoOpenSignInsDoNotClash()
+    {
+        string first = new string('a', 20) + "-one";
+        string second = new string('b', 20) + "-two";
+
+        Assert.NotEqual(SignInCookie.Name(first), SignInCookie.Name(second));
+        Assert.StartsWith("augur-signin-", SignInCookie.Name(first));
+        Assert.Null(SignInCookie.Name("short"));
+        Assert.Null(SignInCookie.Name("has spaces in it and is long enough"));
+        Assert.Null(SignInCookie.Name(null));
+        Assert.Contains("Path=/arm/return", SignInCookie.Set(first, "b"));
+        Assert.Contains("Max-Age=0", SignInCookie.Clear("augur-signin-x"));
     }
 
     [Fact]
@@ -730,7 +999,12 @@ public sealed class ApprovalFlowTests
                 Routes,
                 SignIn,
                 new EntitlementChecker(arm),
-                new DestinationRules(["example.net"], []));
+                new DestinationRules(
+                    ["example.net"],
+                    [],
+                    new HashSet<string>(
+                        [Group],
+                        StringComparer.OrdinalIgnoreCase)));
         }
 
         public AutopilotWorld World { get; }
@@ -823,6 +1097,40 @@ public sealed class ApprovalFlowTests
                 "payments",
                 "Payments",
                 "high")]);
+    }
+
+    // The payments team owns the resource group, and another team has taken
+    // over one resource inside it.
+    private static RouteDocument TwoTeamsRoute()
+    {
+        RouteDocument payments = PaymentsRoute();
+        string otherGroup = "ffffffff" + "-ffff-4fff-8fff-" + "ffffffffffff";
+        return payments with
+        {
+            Routes =
+            [
+                .. payments.Routes,
+                new RouteRecord(
+                    "platform",
+                    "Platform team",
+                    [],
+                    [otherGroup],
+                    [],
+                    [],
+                    ApprovalPolicies.WriteAccess,
+                    1440,
+                    2880),
+            ],
+            Declarations =
+            [
+                .. payments.Declarations,
+                new Declaration(
+                    ProposalFixture.OtherResourceId("two"),
+                    "platform",
+                    "Platform",
+                    "high"),
+            ],
+        };
     }
 
     [Fact]
@@ -930,7 +1238,7 @@ public sealed class ApprovalFlowTests
     }
 
     [Fact]
-    public async Task ASignInCanOnlyBeUsedOnceByTheSamePersonInTheSameBrowser()
+    public async Task AReturnFromTheWrongBrowserLeavesTheSignInForItsOwner()
     {
         var setup = new Setup(new FakeArm { Permissions = [Contributor] });
         string id = setup.World.AddUpsert("one");
@@ -943,14 +1251,18 @@ public sealed class ApprovalFlowTests
             start,
             Owner,
             binding: "another-browser")).Single();
-        Assert.Equal("expired", (await setup.ReturnAsync(start, Owner)).Single().Status);
+        Assert.Empty(setup.World.Approvals);
+        DecisionResult real = (await setup.ReturnAsync(start, Owner)).Single();
+        DecisionResult replay = (await setup.ReturnAsync(start, Owner)).Single();
 
         Assert.Equal("forbidden", elsewhere.Status);
-        Assert.Empty(setup.World.Approvals);
+        Assert.Equal("approved", real.Status);
+        Assert.Equal("expired", replay.Status);
+        Assert.Single(setup.World.Approvals);
     }
 
     [Fact]
-    public async Task AnotherPersonCompletingMyReturnRecordsNothing()
+    public async Task AnotherPersonCompletingMyReturnRecordsNothingAndDoesNotBurnIt()
     {
         var setup = new Setup(new FakeArm { Permissions = [Contributor] });
         string id = setup.World.AddUpsert("one");
@@ -966,6 +1278,168 @@ public sealed class ApprovalFlowTests
 
         Assert.Equal("forbidden", results.Single().Status);
         Assert.Empty(setup.World.Approvals);
+        Assert.Equal(
+            "approved",
+            (await setup.ReturnAsync(start, Owner)).Single().Status);
+    }
+
+    [Fact]
+    public async Task ARouteEditedDuringTheSignInIsHonouredBeforeAnythingIsWritten()
+    {
+        var setup = new Setup(
+            new FakeArm { Permissions = [Contributor] },
+            PaymentsRoute());
+        string id = setup.World.AddUpsert("one");
+        ApprovalStart start = await setup.Service.StartApprovalAsync(
+            [setup.World.Item(id)],
+            Member,
+            default);
+        Assert.NotNull(start.SignInUrl);
+
+        // The team's approver group is removed while the person is at Entra.
+        setup.Routes.ReplaceAfterFirstFreshRead = PaymentsRoute() with
+        {
+            Routes =
+            [
+                PaymentsRoute().Routes[0] with { ApproverGroupIds = [] },
+            ],
+        };
+        DecisionResult result = (await setup.ReturnAsync(start, Member)).Single();
+
+        Assert.Equal("forbidden", result.Status);
+        Assert.Contains("routes were changed", result.Message);
+        Assert.Empty(setup.World.Approvals);
+        Assert.Empty(setup.World.Dispatched);
+        Assert.Equal(2, setup.Routes.FreshReads);
+    }
+
+    [Fact]
+    public async Task TheEvidenceIsStoredBeforeTheApprovalAndNothingIsSentWithoutIt()
+    {
+        var setup = new Setup(new FakeArm { Permissions = [Contributor] });
+        string id = setup.World.AddUpsert("one");
+        setup.World.FailAudit = true;
+
+        DecisionResult result = (await setup.ApproveAsync(
+            setup.World.Item(id),
+            Owner)).Single();
+
+        Assert.Equal("unavailable", result.Status);
+        Assert.Empty(setup.World.Approvals);
+        Assert.Empty(setup.World.Dispatched);
+
+        setup.World.FailAudit = false;
+        Assert.Equal(
+            "approved",
+            (await setup.ApproveAsync(
+                setup.World.Item(id),
+                Owner)).Single().Status);
+        Assert.Single(setup.World.Audits);
+        Assert.Single(setup.World.Approvals);
+    }
+
+    [Fact]
+    public async Task AFailureOnOneChangeDoesNotHideTheOnesAlreadyRecorded()
+    {
+        var setup = new Setup(new FakeArm { Permissions = [Contributor] });
+        string first = setup.World.AddUpsert("one");
+        string second = setup.World.AddUpsert(
+            "two",
+            ProposalFixture.OtherResourceId("two"));
+        ApprovalItem[] items =
+        [
+            setup.World.Item(first),
+            setup.World.Item(second),
+        ];
+        using JsonDocument secondDocument = JsonDocument.Parse(
+            setup.World.Proposals[second]);
+        string approvalId = secondDocument.RootElement
+            .GetProperty("request")
+            .GetProperty("operation")
+            .GetProperty("approvalRef")
+            .GetString()!;
+        setup.World.FailApprovalFor.Add(approvalId);
+
+        ApprovalStart start = await setup.Service.StartApprovalAsync(
+            items,
+            Owner,
+            default);
+        IReadOnlyList<DecisionResult> results = await setup.ReturnAsync(
+            start,
+            Owner);
+
+        Assert.Equal(
+            new[] { "approved", "unavailable" },
+            results.Select(item => item.Status).Order().ToArray());
+        Assert.Single(setup.World.Dispatched);
+    }
+
+    [Fact]
+    public async Task RemovingAnUnreachableTargetDoesNotNeedItsMetrics()
+    {
+        var setup = new Setup(
+            new FakeArm { Permissions = [Contributor], CanRead = false });
+        string cleanup = setup.World.AddCleanup("gone");
+        string upsert = setup.World.AddUpsert("one");
+
+        DecisionResult removal = (await setup.ApproveAsync(
+            setup.World.Item(cleanup),
+            Owner)).Single();
+        DecisionResult creation = (await setup.ApproveAsync(
+            setup.World.Item(upsert),
+            Owner)).Single();
+
+        Assert.Equal("approved", removal.Status);
+        Assert.Equal("forbidden", creation.Status);
+    }
+
+    [Fact]
+    public async Task APersonSeesOnlyTheirRoutesProposalsAndRules()
+    {
+        var setup = new Setup(
+            new FakeArm { Permissions = [Contributor] },
+            TwoTeamsRoute());
+        string mine = setup.World.AddUpsert("one");
+        string theirs = setup.World.AddUpsert(
+            "two",
+            ProposalFixture.OtherResourceId("two"));
+        AutopilotSnapshot all = await setup.Service.GetSnapshotAsync(default);
+
+        AutopilotSnapshot forOperator = await setup.Service.VisibleAsync(
+            all,
+            Owner,
+            default);
+        AutopilotSnapshot forMember = await setup.Service.VisibleAsync(
+            all,
+            Member,
+            default);
+        AutopilotSnapshot forStranger = await setup.Service.VisibleAsync(
+            all,
+            new ApproverIdentity(
+                ProposalFixture.OtherApproverId,
+                "x",
+                new HashSet<string>(),
+                false),
+            default);
+        ProposalDetail? ownDetail = await setup.Service.GetProposalAsync(
+            mine,
+            Member,
+            default);
+        ProposalDetail? foreignDetail = await setup.Service.GetProposalAsync(
+            theirs,
+            Member,
+            default);
+        ProposalDetail? operatorDetail = await setup.Service.GetProposalAsync(
+            theirs,
+            Owner,
+            default);
+
+        Assert.Equal(2, forOperator.Proposals.Count);
+        Assert.Equal(mine, forMember.Proposals.Single().Id);
+        Assert.Empty(forStranger.Proposals);
+        Assert.NotNull(ownDetail);
+        Assert.Null(foreignDetail);
+        Assert.NotNull(operatorDetail);
     }
 
     [Fact]
@@ -1168,6 +1642,7 @@ internal sealed class Responder : HttpMessageHandler
 internal sealed class MemorySignInStore : ISignInStore
 {
     private readonly Dictionary<string, SignInRecord> records = [];
+    private readonly Dictionary<string, SignInRecord> taken = [];
     private readonly Dictionary<string, SignInResult> results = [];
 
     public SignInRecord Peek(string state)
@@ -1186,20 +1661,25 @@ internal sealed class MemorySignInStore : ISignInStore
         return Task.CompletedTask;
     }
 
-    public Task<SignInRecord?> TakeAsync(string state, CancellationToken cancellationToken)
+    public Task<Stored<SignInRecord>?> ReadAsync(string state, CancellationToken cancellationToken)
     {
-        if (!records.TryGetValue(state, out SignInRecord? record))
+        return Task.FromResult(
+            records.TryGetValue(state, out SignInRecord? record)
+                ? new Stored<SignInRecord>(record, "v1")
+                : null);
+    }
+
+    public Task<bool> ConsumeAsync(string state, string version, CancellationToken cancellationToken)
+    {
+        if (!records.Remove(state, out SignInRecord? record))
         {
-            return Task.FromResult<SignInRecord?>(null);
+            return Task.FromResult(false);
         }
 
         // Kept for the tests to look at, but a second take finds nothing.
-        records.Remove(state);
         taken[state] = record;
-        return Task.FromResult<SignInRecord?>(record);
+        return Task.FromResult(true);
     }
-
-    private readonly Dictionary<string, SignInRecord> taken = [];
 
     public Task PutResultAsync(SignInResult result, CancellationToken cancellationToken)
     {
@@ -1207,10 +1687,17 @@ internal sealed class MemorySignInStore : ISignInStore
         return Task.CompletedTask;
     }
 
-    public Task<SignInResult?> TakeResultAsync(string id, CancellationToken cancellationToken)
+    public Task<Stored<SignInResult>?> ReadResultAsync(string id, CancellationToken cancellationToken)
     {
-        results.Remove(id, out SignInResult? result);
-        return Task.FromResult(result);
+        return Task.FromResult(
+            results.TryGetValue(id, out SignInResult? result)
+                ? new Stored<SignInResult>(result, "v1")
+                : null);
+    }
+
+    public Task<bool> ConsumeResultAsync(string id, string version, CancellationToken cancellationToken)
+    {
+        return Task.FromResult(results.Remove(id));
     }
 
     // Lets a test read the request after the console consumed it.
@@ -1226,9 +1713,28 @@ internal sealed class MemoryRouteStore(RouteDocument initial) : IRouteStore
 {
     private RouteDocument current = initial;
 
+    // A test can have the routes change after the first decision read, to
+    // show that a route edited during a sign-in is honoured.
+    public RouteDocument? ReplaceAfterFirstFreshRead { get; set; }
+
+    public int FreshReads { get; private set; }
+
     public Task<RouteDocument> GetAsync(CancellationToken cancellationToken)
     {
         return Task.FromResult(current);
+    }
+
+    public Task<RouteDocument> GetFreshAsync(CancellationToken cancellationToken)
+    {
+        FreshReads++;
+        RouteDocument seen = current;
+        if (ReplaceAfterFirstFreshRead is { } next)
+        {
+            current = next with { Version = current.Version + 1 };
+            ReplaceAfterFirstFreshRead = null;
+        }
+
+        return Task.FromResult(seen);
     }
 
     public Task<RouteWriteResult> PutAsync(

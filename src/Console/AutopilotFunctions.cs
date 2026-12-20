@@ -36,7 +36,6 @@ public sealed class AutopilotApiFunctions(AutopilotService service)
     public const string ApproveConfirmation = "approve-monitoring";
     public const string RetryConfirmation = "retry-monitoring";
     public const string AssessConfirmation = "assess-now";
-    public const string BindingCookie = "augur-signin";
 
     private const int MaximumBodyBytes = 8 * 1024;
 
@@ -49,19 +48,25 @@ public sealed class AutopilotApiFunctions(AutopilotService service)
         HttpRequestData request,
         CancellationToken cancellationToken)
     {
-        AutopilotSnapshot snapshot =
-            await service.GetSnapshotAsync(cancellationToken);
         string? principal = PrincipalId(request);
         bool isOperator = service.CanApprove(principal);
+        ApproverIdentity? who = TryIdentity(
+            request,
+            out ApproverIdentity? identity)
+            ? identity
+            : null;
+        AutopilotSnapshot snapshot = await service.VisibleAsync(
+            await service.GetSnapshotAsync(cancellationToken),
+            who,
+            cancellationToken);
         IReadOnlyList<ProposalRouting> routing = [];
-        if (snapshot.Enabled
-            && TryIdentity(request, out ApproverIdentity? who))
+        if (snapshot.Enabled && who is not null)
         {
             try
             {
                 routing = await service.RoutingAsync(
                     snapshot.Proposals,
-                    who!,
+                    who,
                     cancellationToken);
             }
             catch (Exception exception)
@@ -104,8 +109,12 @@ public sealed class AutopilotApiFunctions(AutopilotService service)
         string proposalId,
         CancellationToken cancellationToken)
     {
+        TryIdentity(request, out ApproverIdentity? who);
         ProposalDetail? detail = await ReadAsync(
-            () => service.GetProposalAsync(proposalId, cancellationToken));
+            () => service.GetProposalAsync(
+                proposalId,
+                who,
+                cancellationToken));
         return detail is null
             ? ConsoleResponses.Status(request, HttpStatusCode.NotFound)
             : await ConsoleResponses.JsonAsync(
@@ -181,8 +190,7 @@ public sealed class AutopilotApiFunctions(AutopilotService service)
                 cancellationToken);
             response.Headers.Add(
                 "Set-Cookie",
-                $"{BindingCookie}={start.Binding}; Path=/arm/return; " +
-                "Max-Age=600; Secure; HttpOnly; SameSite=Lax");
+                SignInCookie.Set(start.State!, start.Binding!));
             return response;
         }
         catch (RequestFailedException)

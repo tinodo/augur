@@ -500,11 +500,14 @@ public sealed class BlobDecisionStore(BlobServiceClient service)
         ReadOnlyMemory<byte> audit,
         CancellationToken cancellationToken)
     {
-        await TryCreateAsync(
-            Container(AutopilotContainers.Approvals)
-                .GetBlobClient($"audit/{approvalId}.json"),
-            audit,
-            cancellationToken);
+        // Only called while no approval exists for this id, so anything
+        // already here was left by an attempt that never recorded one.
+        await Container(AutopilotContainers.Approvals)
+            .GetBlobClient($"audit/{approvalId}.json")
+            .UploadAsync(
+                BinaryData.FromBytes(audit),
+                overwrite: true,
+                cancellationToken);
     }
 
     public async Task<ISet<string>> ListApprovalIdsAsync(
