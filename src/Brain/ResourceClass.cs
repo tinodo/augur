@@ -46,6 +46,9 @@ public static partial class ResourceShape
 
     private const int MaximumDepth = 5;
     private const int MaximumValueLength = 48;
+    private const int MaximumPathLength = 120;
+    private const int MaximumWords = 4;
+    private const int LongestPart = 19;
 
     // Words in a property's name that make it an identifier, a secret, an
     // address, a time, a state or free text. Matched whole, after splitting
@@ -65,13 +68,30 @@ public static partial class ResourceShape
             "labels", "description", "comment", "comments", "time", "times",
             "date", "dates", "created", "modified", "updated", "state",
             "status", "version", "identity", "identities", "subscription",
-            "group", "location", "owner", "contact",
+            "group", "location", "owner", "contact", "server",
         };
+
+    // Whatever else a name holds, one of these inside it, in any case and
+    // however it is joined to other words, makes it a credential. No size or
+    // tier is written with one, and no exception is made for the SKU.
+    private static readonly string[] DeniedStems =
+    [
+        "key", "secret", "pass", "token", "credential", "connection", "cert",
+        "thumbprint", "signature",
+    ];
+
+    // One name in a path: a plain camel-case word. A name with a space, a
+    // quote, a line break or any other character, or a long one, is text
+    // somebody wrote into the resource and never goes any further.
+    [GeneratedRegex(
+        "^[A-Za-z][A-Za-z0-9]{0,31}\\z",
+        RegexOptions.CultureInvariant)]
+    private static partial Regex Segment();
 
     // A bounded plain value: letters, digits, dots, dashes, underscores and
     // spaces. Anything that is shaped like a unique name is left out.
     [GeneratedRegex(
-        "^[A-Za-z0-9][A-Za-z0-9._ -]{0,47}$",
+        "^[A-Za-z0-9][A-Za-z0-9._ -]{0,47}\\z",
         RegexOptions.CultureInvariant)]
     private static partial Regex Plain();
 
@@ -84,6 +104,17 @@ public static partial class ResourceShape
         @"^\d{1,3}(\.\d{1,3}){3}$|^\d{4}-\d{2}-\d{2}",
         RegexOptions.CultureInvariant)]
     private static partial Regex AddressOrDate();
+
+    // A date written out with a month name.
+    [GeneratedRegex(
+        @"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? +\d{1,2}\b|\b\d{1,2} +(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)",
+        RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
+    private static partial Regex DateText();
+
+    // A long number in a text, such as an account, a phone or a date without
+    // separators. A size or a tier is not written with one.
+    [GeneratedRegex(@"\d{6,}", RegexOptions.CultureInvariant)]
+    private static partial Regex LongNumber();
 
     [GeneratedRegex(
         "[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+",
@@ -126,22 +157,38 @@ public static partial class ResourceShape
             || value.Length is 0 or > MaximumValueLength
             || !Plain().IsMatch(value)
             || Identifier().IsMatch(value)
-            || AddressOrDate().IsMatch(value))
+            || AddressOrDate().IsMatch(value)
+            || DateText().IsMatch(value)
+            || value.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length
+                > MaximumWords)
         {
             return false;
         }
 
-        // One long unbroken token of letters and digits is a key or a hash,
-        // not a size or a tier.
+        // One long unbroken run of letters and digits is a key, a hash or a
+        // sentence, not a size or a tier. Separators do not break one up for
+        // this purpose, because a key can carry dashes and underscores.
         return !value
-            .Split(' ', StringSplitOptions.RemoveEmptyEntries)
-            .Any(
-                token => token.Length >= 20
-                    && token.All(char.IsAsciiLetterOrDigit));
+            .Split(
+                [' ', '_', '-', '.'],
+                StringSplitOptions.RemoveEmptyEntries)
+            .Any(part => part.Length > LongestPart);
     }
 
     internal static bool AllowedKey(string key, bool insideSku)
     {
+        if (!Segment().IsMatch(key))
+        {
+            return false;
+        }
+
+        string lower = key.ToLowerInvariant();
+        if (DeniedStems.Any(
+            stem => lower.Contains(stem, StringComparison.Ordinal)))
+        {
+            return false;
+        }
+
         if (insideSku)
         {
             return true;
@@ -172,12 +219,13 @@ public static partial class ResourceShape
                 return;
             }
 
-            if (!AllowedKey(property.Name, insideSku))
+            string next = path + "." + property.Name;
+            if (next.Length > MaximumPathLength
+                || !AllowedKey(property.Name, insideSku))
             {
                 continue;
             }
 
-            string next = path + "." + property.Name;
             if (property.Value.ValueKind == JsonValueKind.Object)
             {
                 if (depth < MaximumDepth)
@@ -214,7 +262,9 @@ public static partial class ResourceShape
             JsonValueKind.Number => Number(value),
             _ => null,
         };
-        if (IsClassValue(text))
+        if (IsClassValue(text)
+            && (value.ValueKind != JsonValueKind.String
+                || !LongNumber().IsMatch(text!)))
         {
             shape[path] = text!;
         }

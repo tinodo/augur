@@ -170,8 +170,9 @@ the operator console. The boundaries that make that true:
 - **The model.** One answer is asked per resource type, and one per size or
   tier class of that type. The model sees only the type, the metric names,
   units and aggregations Azure publishes for it, and a short list of the
-  resource's size and tier settings that Augur has redacted first (no
-  identifiers, addresses, dates, secrets or long values, at most 80 settings).
+  resource's size and tier settings that Augur has redacted first (property
+  names that are plain camel-case words only, no identifiers, addresses,
+  dates, secrets, free text or long values, at most 80 settings).
   Its answer is checked against those facts. A level the model may not state,
   anything other than a percentage, is measured by code from the resource's own
   history and shown with its basis, and the proposed rule is replayed on the

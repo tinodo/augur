@@ -181,19 +181,22 @@ rejections.
 
 - **What kind of resource this is.** It reads a short, redacted list of a
   resource's size and tier settings (for example its SKU name) from Azure
-  Resource Graph. A model, asked once per resource type, picks which of those
-  settings change what normal looks like. Resources of one type that differ in
-  those settings are different classes (at most 32 per type) and each class
-  gets its own answer. A resource whose settings Augur may not read stays
-  unclassified. Identifiers, addresses, dates, secrets and long values never
-  reach the model.
+  Resource Graph. A model, asked once per resource type about the first
+  resource of that type Augur looks at, picks which of those settings change
+  what normal looks like. Resources of one type that differ in those settings
+  are different classes (at most 32 per type) and each class gets its own
+  answer. A resource whose settings Augur may not read stays unclassified.
+  Identifiers, addresses, dates, secrets, free text and any property that is
+  not a plain camel-case word never reach the model.
 - **What is normal for this resource.** A level with a fixed meaning, such as a
   percentage, may come from the model. For anything else, such as a count or a
   byte rate, the model only chooses the form of the rule: above or below the
   resource's middle, 95th or 99th percentile or highest value, times a factor.
   Augur measures the level itself from up to 14 days of that resource's own
-  metrics and rounds it to four digits. It needs 48 windows with data first;
-  until then it proposes nothing for that metric and looks again in two hours.
+  metrics and rounds it to four digits. It needs 48 windows with data, at
+  least a fifth of all of them, first; until then it proposes nothing for that
+  metric and looks again in two hours. A measured level of zero, or one that a
+  rule could never reach or never stay under, is not offered.
 - **Whether the rule would have worked.** Augur chooses the level on the older
   part of that history, replays the rule on the newer part, which it did not
   use (between 6 hours and 4 days), and shows how often the rule would have

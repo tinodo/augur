@@ -28,7 +28,9 @@ public static class ClassFactSchema
 
 // The properties that make up the class of a resource of one type. They are
 // chosen once per type, from a redacted sample, and kept: no model is asked
-// about a resource, only once about its type.
+// about a resource, only once about its type. A projection that records a
+// refusal, rather than an answer, is asked about again after a day; an answer
+// of "none" is an answer and stands until the epoch changes.
 public sealed record ClassProjection(
     int SchemaVersion,
     string Kind,
@@ -37,7 +39,8 @@ public sealed record ClassProjection(
     string Epoch,
     string Model,
     string CreatedAt,
-    IReadOnlyList<string> Paths);
+    IReadOnlyList<string> Paths,
+    bool Refused = false);
 
 public interface IClassStore
 {
@@ -45,7 +48,11 @@ public interface IClassStore
         string id,
         CancellationToken cancellationToken);
 
-    Task PutProjectionAsync(
+    // Keeps the first answer written for an id and returns the projection that
+    // is kept, so two instances that chose at once end up with one set of
+    // properties. A projection that records a refusal is replaced by a later
+    // one.
+    Task<ClassProjection> PutProjectionAsync(
         ClassProjection projection,
         CancellationToken cancellationToken);
 }
@@ -111,9 +118,9 @@ public sealed class ClassService(
     TimeProvider timeProvider,
     ILogger<ClassService> logger)
 {
-    // A type for which no path was chosen is asked about again after this,
-    // so a refusal is not repeated for every resource.
-    private static readonly TimeSpan RetryNone = TimeSpan.FromHours(24);
+    // A type whose choice was refused is asked about again after this, so a
+    // refusal is not repeated for every resource.
+    private static readonly TimeSpan RetryRefused = TimeSpan.FromHours(24);
 
     public static string ProjectionId(string resourceType, string epoch)
     {
@@ -141,11 +148,11 @@ public sealed class ClassService(
             id,
             cancellationToken);
         if (projection is null
-            || projection.Paths.Count == 0
+            || projection.Refused
                 && AssessmentService.TryTime(
                     projection.CreatedAt,
                     out DateTimeOffset created)
-                && now - created >= RetryNone)
+                && now - created >= RetryRefused)
         {
             projection = await ChooseAsync(
                 id,
@@ -178,6 +185,7 @@ public sealed class ClassService(
         }
 
         IReadOnlyList<string> paths;
+        bool refused = false;
         try
         {
             string answer = await model.CompleteAsync(
@@ -208,9 +216,10 @@ public sealed class ClassService(
                 resourceType,
                 exception.Message);
             paths = [];
+            refused = true;
         }
 
-        var projection = new ClassProjection(
+        var chosen = new ClassProjection(
             1,
             "class_projection",
             id,
@@ -220,12 +229,15 @@ public sealed class ClassService(
             now.UtcDateTime.ToString(
                 "yyyy-MM-dd'T'HH:mm:ss'Z'",
                 CultureInfo.InvariantCulture),
-            paths);
-        await store.PutProjectionAsync(projection, cancellationToken);
+            paths,
+            refused);
+        ClassProjection kept = await store.PutProjectionAsync(
+            chosen,
+            cancellationToken);
         logger.LogInformation(
             "Chose {Count} class properties for resource type {Type}.",
-            paths.Count,
+            kept.Paths.Count,
             resourceType);
-        return projection;
+        return kept;
     }
 }

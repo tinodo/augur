@@ -294,7 +294,14 @@ public sealed class AssessmentService(
             return new AssessmentResult(AssessmentOutcome.ModelRefused);
         }
 
-        bool tooNoisy = false;
+        // Past the cap on classes a resource is answered as its type as a
+        // whole, and the proposal must name the class the answer was written
+        // for, not the one the resource has.
+        ResourceClass answeredFor = learned.Facts is { Count: > 0 } facts
+            && learned.ClassKey != ResourceClass.Unknown.Key
+                ? new ResourceClass(learned.ClassKey, facts)
+                : ResourceClass.Unknown;
+        bool holdsForADay = false;
         SignalAnalysis? untested = null;
         foreach (KnowledgeSignal signal in learned.Signals)
         {
@@ -313,7 +320,10 @@ public sealed class AssessmentService(
             BacktestResult test = analysis.Test;
             if (!test.Passed)
             {
-                tooNoisy |= test.Reason == "would_fire_too_often";
+                // A rule that would fire too often, or a level that cannot
+                // be used, does not get better within hours.
+                holdsForADay |= test.Reason is "would_fire_too_often"
+                    or "no_usable_level";
                 // Only a level that has a meaning of its own can be offered
                 // without a replay. A measured level that could not be
                 // measured has no number to offer.
@@ -329,7 +339,7 @@ public sealed class AssessmentService(
             BuiltProposal built = factory.CreateUpsert(
                 target,
                 learned,
-                resourceClass,
+                answeredFor,
                 analysis,
                 message.SourceEventId,
                 now);
@@ -344,7 +354,7 @@ public sealed class AssessmentService(
             BuiltProposal offered = factory.CreateUpsert(
                 target,
                 learned,
-                resourceClass,
+                answeredFor,
                 fallback,
                 message.SourceEventId,
                 now);
@@ -354,7 +364,7 @@ public sealed class AssessmentService(
         await RememberAsync(
             target,
             "no_viable_signal",
-            now + (learned.Signals.Count == 0 || tooNoisy
+            now + (learned.Signals.Count == 0 || holdsForADay
                 ? Day
                 : RetryHistory),
             now,

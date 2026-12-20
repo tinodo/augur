@@ -826,12 +826,21 @@ public sealed class ProposalValidator(AutopilotOptions options)
             return null;
         }
 
+        // The measured span is only as good as the share of it that had
+        // data, so the proposal says both.
+        string coverage = Int(stats, "windows", out long windows)
+            && Int(stats, "withData", out long withData)
+            && windows > 0
+            && withData >= 0
+            && withData <= windows
+                ? $"; {withData} of {windows} checks had data"
+                : string.Empty;
         return
             $"Measured on {Period(days * 24)} of this resource's own " +
-            $"history ({unit}): middle {Plain(median)}, 95th percentile " +
-            $"{Plain(p95)}, 99th percentile {Plain(p99)}, highest " +
-            $"{Plain(max)}. The level is {Plain(factor)} times the {name} " +
-            $"({Plain(chosen)}).";
+            $"history ({unit}{coverage}): middle {Plain(median)}, 95th " +
+            $"percentile {Plain(p95)}, 99th percentile {Plain(p99)}, " +
+            $"highest {Plain(max)}. The level is {Plain(factor)} times the " +
+            $"{name} ({Plain(chosen)}).";
     }
 
     private static string ReplayText(JsonElement context, bool measured)
@@ -919,7 +928,7 @@ public sealed class ProposalValidator(AutopilotOptions options)
             || value.GetString() is not { Length: > 0 and <= 48 } raw
             || !Regex.IsMatch(
                 raw,
-                "^[A-Za-z0-9][A-Za-z0-9._ /-]*$",
+                "^[A-Za-z0-9][A-Za-z0-9._ /-]*\\z",
                 RegexOptions.CultureInvariant))
         {
             return false;

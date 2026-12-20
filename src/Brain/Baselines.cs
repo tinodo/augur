@@ -110,8 +110,10 @@ public static class Baselines
             && stats.WithData * 5 >= stats.Windows;
     }
 
-    // Null when no usable level comes out: a negative one, one past 100
-    // percent, or one that a rule could never reach.
+    // Null when no usable level comes out: one that is zero or negative, one
+    // past 100 percent, or one that a rule could never reach or could not
+    // stay silent under. A metric that sat at zero all along has no normal to
+    // measure, and a rule "above zero" on it would fire on any activity.
     public static decimal? Resolve(
         BaselineStats stats,
         string statistic,
@@ -129,26 +131,48 @@ public static class Baselines
         };
         double level = basis * (double)factor;
         if (!double.IsFinite(level)
-            || level < 0
+            || level <= 0
             || level > 1_000_000_000_000d)
         {
             return null;
         }
 
         decimal rounded = RoundSignificant((decimal)level, 4);
-        if (string.Equals(unit, "Percent", StringComparison.Ordinal)
-            && rounded > 100)
+        return rounded > 0 && CanFire(unit, comparison, rounded)
+            ? KnowledgeValidator.Normalize(rounded)
+            : null;
+    }
+
+    // Whether a rule with this comparison and level can both fire and stay
+    // silent. Values are never negative and a percentage never passes 100, so
+    // "below zero" and "above 100 percent" never fire, and "at or above zero"
+    // and "at or below 100 percent" always do.
+    internal static bool CanFire(
+        string unit,
+        string comparison,
+        decimal level)
+    {
+        if (level < 0)
         {
-            return null;
+            return false;
         }
 
-        // Values are never negative, so "below zero" can never fire.
-        if (comparison == "LessThan" && rounded <= 0)
+        if (!string.Equals(unit, "Percent", StringComparison.Ordinal))
         {
-            return null;
+            return comparison switch
+            {
+                "GreaterThan" or "LessThanOrEqual" => true,
+                "GreaterThanOrEqual" or "LessThan" => level > 0,
+                _ => false,
+            };
         }
 
-        return KnowledgeValidator.Normalize(rounded);
+        return comparison switch
+        {
+            "GreaterThan" or "LessThanOrEqual" => level < 100,
+            "GreaterThanOrEqual" or "LessThan" => level is > 0 and <= 100,
+            _ => false,
+        };
     }
 
     internal static decimal RoundSignificant(decimal value, int digits)

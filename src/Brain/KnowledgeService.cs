@@ -59,10 +59,10 @@ public interface IKnowledgeStore
         KnowledgeRecord record,
         CancellationToken cancellationToken);
 
-    // How many records a type and metric catalog already have, one for each
-    // class that was asked about.
+    // How many records of one generation of a type and metric catalog exist,
+    // one for each class that was asked about. The prefix is a class prefix.
     Task<int> CountAsync(
-        string typePrefix,
+        string classPrefix,
         CancellationToken cancellationToken);
 }
 
@@ -256,7 +256,8 @@ public static class KnowledgeValidator
                 threshold,
                 factor,
                 comparison,
-                entry.Unit))
+                entry.Unit,
+                aggregation))
         {
             return null;
         }
@@ -282,7 +283,8 @@ public static class KnowledgeValidator
         decimal threshold,
         decimal factor,
         string comparison,
-        string unit)
+        string unit,
+        string aggregation)
     {
         bool above = comparison is "GreaterThan" or "GreaterThanOrEqual";
         if (form == ThresholdForms.Fixed)
@@ -292,9 +294,15 @@ public static class KnowledgeValidator
                 return false;
             }
 
-            // Only a percentage or zero has a meaning of its own.
+            // Only a percentage or zero has a meaning of its own. A
+            // percentage is one only as an average, a minimum or a maximum:
+            // the total or the count of a percentage is not a percentage. And
+            // a level that no value can reach, or none can stay under, is no
+            // rule.
             return string.Equals(unit, "Percent", StringComparison.Ordinal)
-                ? threshold <= 100
+                ? aggregation is "Average" or "Minimum" or "Maximum"
+                    && threshold <= 100
+                    && Baselines.CanFire(unit, comparison, threshold)
                 : threshold == 0
                     && comparison is "GreaterThan" or "LessThanOrEqual";
         }
@@ -359,17 +367,36 @@ public sealed class KnowledgeService(
         return CanonicalJson.Hash($"{resourceType}|{catalogHash}")[..12];
     }
 
+    // Records of one type and catalog, written under one epoch and record
+    // schema, share this prefix, so an older generation never counts against
+    // the cap of a newer one.
+    public static string ClassPrefix(
+        string resourceType,
+        string catalogHash,
+        string epoch)
+    {
+        return TypePrefix(resourceType, catalogHash) + "-" +
+            CanonicalJson.Hash(
+                $"{epoch}|" + RecordSchemaText())[..6];
+    }
+
     public static string IdFor(
         string resourceType,
         string catalogHash,
         string classKey,
         string epoch)
     {
-        return "knowledge-" + TypePrefix(resourceType, catalogHash) + "-" +
+        return "knowledge-" +
+            ClassPrefix(resourceType, catalogHash, epoch) + "-" +
             CanonicalJson.Hash(
                 $"{resourceType}|{catalogHash}|{classKey}|{epoch}|" +
-                KnowledgeSchema.RecordSchema.ToString(
-                    CultureInfo.InvariantCulture))[..20];
+                RecordSchemaText())[..20];
+    }
+
+    private static string RecordSchemaText()
+    {
+        return KnowledgeSchema.RecordSchema.ToString(
+            CultureInfo.InvariantCulture);
     }
 
     // The answer for this class and catalog. It is asked from the model only
@@ -394,7 +421,10 @@ public sealed class KnowledgeService(
 
         if (resourceClass.IsKnown
             && await store.CountAsync(
-                TypePrefix(catalog.ResourceType, catalog.Hash),
+                ClassPrefix(
+                    catalog.ResourceType,
+                    catalog.Hash,
+                    options.KnowledgeEpoch),
                 cancellationToken) >= MaximumClasses)
         {
             logger.LogWarning(

@@ -28,9 +28,11 @@ public sealed record SignalAnalysis(
 // Looks at the last two weeks of the resource's own metric history. For a
 // level that is measured, the history is split in two: the older part says
 // what is normal and the newer part, which did not shape the level, is where
-// the rule is replayed, so the owner sees how often it would have fired and a
-// rule that would be silent or constantly firing is never offered. A level
-// that has a meaning of its own is replayed over all of it.
+// the rule is replayed, so the owner sees how often it would have fired. A
+// rule that would fire in a quarter of the checks or more is never offered;
+// one that would have stayed silent is, because a rare condition is what an
+// alert is for. A level that has a meaning of its own is replayed over all of
+// the history.
 public sealed class Backtester(IArmReader arm, TimeProvider timeProvider)
 {
     public static readonly TimeSpan History = TimeSpan.FromDays(14);
