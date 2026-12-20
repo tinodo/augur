@@ -170,6 +170,18 @@ var authenticationConfigured = !empty(entraTenantId) && !empty(entraClientId) &&
 // Users and groups share one list: the console's guard admits a person who
 // is listed or who is in a listed group.
 var allowedAll = empty(allowedGroupObjectIds) ? allowedObjectIds : '${allowedObjectIds},${allowedGroupObjectIds}'
+// Built-in authentication starts a Microsoft Graph group lookup at sign-in
+// whenever the group list exists, even when it is empty, and answers HTTP 500
+// when it cannot get a Graph token. Leave the list out unless a group is
+// allowed.
+var allowedPrincipals = empty(allowedGroupObjectIds)
+  ? {
+      identities: split(allowedObjectIds, ',')
+    }
+  : {
+      groups: split(allowedGroupObjectIds, ',')
+      identities: split(allowedObjectIds, ',')
+    }
 
 resource virtualNetwork 'Microsoft.Network/virtualNetworks@2024-05-01' existing = {
   name: virtualNetworkName
@@ -545,10 +557,7 @@ resource consoleAuthentication 'Microsoft.Web/sites/config@2024-04-01' = if (aut
             entraClientId
           ]
           defaultAuthorizationPolicy: {
-            allowedPrincipals: {
-              groups: empty(allowedGroupObjectIds) ? [] : split(allowedGroupObjectIds, ',')
-              identities: split(allowedObjectIds, ',')
-            }
+            allowedPrincipals: allowedPrincipals
           }
         }
         login: {
