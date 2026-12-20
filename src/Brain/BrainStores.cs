@@ -269,9 +269,119 @@ public sealed class BlobProposalStore(BlobContainerClient container)
 public sealed class BlobKnowledgeStore(
     BlobContainerClient container,
     BrainOptions options)
-    : IKnowledgeStore, IModelBudget
+    : IKnowledgeStore, IClassStore, IModelBudget
 {
     private const int Attempts = 5;
+
+    public async Task<int> CountAsync(
+        string classPrefix,
+        CancellationToken cancellationToken)
+    {
+        int count = 0;
+        await foreach (BlobItem item in container.GetBlobsAsync(
+            BlobTraits.None,
+            BlobStates.None,
+            $"records/knowledge-{classPrefix}-",
+            cancellationToken))
+        {
+            _ = item;
+            count++;
+            if (count >= KnowledgeService.MaximumClasses)
+            {
+                break;
+            }
+        }
+
+        return count;
+    }
+
+    public async Task<ClassProjection?> GetProjectionAsync(
+        string id,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            BlobDownloadResult download = (await container
+                .GetBlobClient($"projections/{id}.json")
+                .DownloadContentAsync(cancellationToken)).Value;
+            return JsonSerializer.Deserialize<ClassProjection>(
+                download.Content.ToMemory().Span,
+                RuntimeJsonOptions.Web);
+        }
+        catch (RequestFailedException exception)
+            when (exception.Status == 404)
+        {
+            return null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    // The first answer for an id is kept: a later one is written only over a
+    // refusal, and only if nobody changed the blob since it was read, so an
+    // instance that chose a moment later keeps the properties that are
+    // already in use.
+    public async Task<ClassProjection> PutProjectionAsync(
+        ClassProjection projection,
+        CancellationToken cancellationToken)
+    {
+        BlobClient blob = container.GetBlobClient(
+            $"projections/{projection.Id}.json");
+        BinaryData content = BinaryData.FromBytes(
+            JsonSerializer.SerializeToUtf8Bytes(
+                projection,
+                RuntimeJsonOptions.Web));
+        for (int attempt = 0; attempt < Attempts; attempt++)
+        {
+            var conditions = new BlobRequestConditions();
+            try
+            {
+                BlobDownloadResult download =
+                    (await blob.DownloadContentAsync(cancellationToken)).Value;
+                ClassProjection? existing = null;
+                try
+                {
+                    existing = JsonSerializer.Deserialize<ClassProjection>(
+                        download.Content.ToMemory().Span,
+                        RuntimeJsonOptions.Web);
+                }
+                catch (JsonException)
+                {
+                    // A damaged projection is replaced.
+                }
+
+                if (existing is { Refused: false })
+                {
+                    return existing;
+                }
+
+                conditions.IfMatch = download.Details.ETag;
+            }
+            catch (RequestFailedException exception)
+                when (exception.Status == 404)
+            {
+                conditions.IfNoneMatch = ETag.All;
+            }
+
+            try
+            {
+                await blob.UploadAsync(
+                    content,
+                    new BlobUploadOptions { Conditions = conditions },
+                    cancellationToken);
+                return projection;
+            }
+            catch (RequestFailedException exception)
+                when (exception.Status is 409 or 412)
+            {
+                // Another instance wrote first; read what it wrote.
+            }
+        }
+
+        return projection;
+    }
 
     public async Task<KnowledgeRecord?> GetAsync(
         string id,

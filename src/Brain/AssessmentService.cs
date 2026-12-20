@@ -165,6 +165,7 @@ public sealed class AssessmentService(
     IArmReader arm,
     IRuleLedger ledger,
     IProposalStore proposals,
+    ClassService classes,
     KnowledgeService knowledge,
     Backtester backtester,
     ProposalFactory factory,
@@ -259,10 +260,18 @@ public sealed class AssessmentService(
             return new AssessmentResult(AssessmentOutcome.NoMetrics);
         }
 
+        ResourceClass resourceClass;
         KnowledgeRecord learned;
         try
         {
-            learned = await knowledge.GetAsync(catalog, cancellationToken);
+            resourceClass = await classes.ReadAsync(
+                message.AzureResourceId,
+                target.ResourceType,
+                cancellationToken);
+            learned = await knowledge.GetAsync(
+                catalog,
+                resourceClass,
+                cancellationToken);
         }
         catch (ModelBudgetExhaustedException)
         {
@@ -285,8 +294,15 @@ public sealed class AssessmentService(
             return new AssessmentResult(AssessmentOutcome.ModelRefused);
         }
 
-        bool tooNoisy = false;
-        (KnowledgeSignal Signal, BacktestResult Test)? untested = null;
+        // Past the cap on classes a resource is answered as its type as a
+        // whole, and the proposal must name the class the answer was written
+        // for, not the one the resource has.
+        ResourceClass answeredFor = learned.Facts is { Count: > 0 } facts
+            && learned.ClassKey != ResourceClass.Unknown.Key
+                ? new ResourceClass(learned.ClassKey, facts)
+                : ResourceClass.Unknown;
+        bool holdsForADay = false;
+        SignalAnalysis? untested = null;
         foreach (KnowledgeSignal signal in learned.Signals)
         {
             CatalogEntry? entry = catalog.Find(signal.Metric);
@@ -295,17 +311,26 @@ public sealed class AssessmentService(
                 continue;
             }
 
-            BacktestResult test = await backtester.RunAsync(
+            SignalAnalysis analysis = await backtester.AnalyzeAsync(
                 message.AzureResourceId,
                 signal,
+                entry,
                 catalog.GrainOf(entry),
                 cancellationToken);
+            BacktestResult test = analysis.Test;
             if (!test.Passed)
             {
-                tooNoisy |= test.Reason == "would_fire_too_often";
-                if (test.Reason == "not_enough_history")
+                // A rule that would fire too often, or a level that cannot
+                // be used, does not get better within hours.
+                holdsForADay |= test.Reason is "would_fire_too_often"
+                    or "no_usable_level";
+                // Only a level that has a meaning of its own can be offered
+                // without a replay. A measured level that could not be
+                // measured has no number to offer.
+                if (test.Reason == "not_enough_history"
+                    && signal.Form == ThresholdForms.Fixed)
                 {
-                    untested ??= (signal, test);
+                    untested ??= analysis;
                 }
 
                 continue;
@@ -314,8 +339,8 @@ public sealed class AssessmentService(
             BuiltProposal built = factory.CreateUpsert(
                 target,
                 learned,
-                signal,
-                test,
+                answeredFor,
+                analysis,
                 message.SourceEventId,
                 now);
             return await PublishAsync(built, target, now, cancellationToken);
@@ -329,8 +354,8 @@ public sealed class AssessmentService(
             BuiltProposal offered = factory.CreateUpsert(
                 target,
                 learned,
-                fallback.Signal,
-                fallback.Test,
+                answeredFor,
+                fallback,
                 message.SourceEventId,
                 now);
             return await PublishAsync(offered, target, now, cancellationToken);
@@ -339,7 +364,7 @@ public sealed class AssessmentService(
         await RememberAsync(
             target,
             "no_viable_signal",
-            now + (learned.Signals.Count == 0 || tooNoisy
+            now + (learned.Signals.Count == 0 || holdsForADay
                 ? Day
                 : RetryHistory),
             now,

@@ -167,12 +167,20 @@ the operator console. The boundaries that make that true:
   executor runs is kept in its own blob-only Storage account that only the
   executor's identity can write, so no other worker can swap in different code
   and skip the approval.
-- **The model.** One answer is asked per resource type and metric catalog, and
-  the model sees only the type and the metric names, units and aggregations
-  Azure publishes for it. Its answer is checked against those facts, and the
-  proposed rule is replayed over the resource's last 24 hours before it is
-  offered. Daily calls are capped, and the model account answers through
-  Microsoft Entra only.
+- **The model.** One answer is asked per resource type, and one per size or
+  tier class of that type. The model sees only the type, the metric names,
+  units and aggregations Azure publishes for it, and a short list of the
+  resource's size and tier settings that Augur has redacted first (property
+  names that are plain camel-case words only, no identifiers, addresses,
+  dates, secrets, free text or long values, at most 80 settings).
+  Its answer is checked against those facts. A level the model may not state,
+  anything other than a percentage, is measured by code from the resource's own
+  history and shown with its basis, and the proposed rule is replayed on the
+  newer part of that history before it is offered. Daily calls are capped, and
+  the model account answers through Microsoft Entra only. Brain reads those
+  settings with the runtime identity it shares with the other workers, which
+  can read the runtime resource group; a resource it may not read stays
+  unclassified.
 
 Residual risks, stated plainly: the executor and package-deployment code are
 trusted; Brain and the other workers still share one identity that can reach

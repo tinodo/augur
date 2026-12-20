@@ -49,11 +49,14 @@ public sealed class ProposalFactory(BrainOptions options)
     public BuiltProposal CreateUpsert(
         ProposalTarget target,
         KnowledgeRecord knowledge,
-        KnowledgeSignal signal,
-        BacktestResult backtest,
+        ResourceClass resourceClass,
+        SignalAnalysis analysis,
         string? sourceEventId,
         DateTimeOffset now)
     {
+        KnowledgeSignal signal = analysis.Signal;
+        BacktestResult backtest = analysis.Test;
+        SignalBasis basis = analysis.Basis;
         DateTimeOffset created = Floor(now);
         DateTimeOffset expires = created.AddHours(options.ProposalHours);
         long generation = created.ToUnixTimeSeconds();
@@ -110,12 +113,7 @@ public sealed class ProposalFactory(BrainOptions options)
                 knowledge.CatalogHash,
                 knowledgeHash,
             },
-            ["limitations"] = new[]
-            {
-                "provider_metadata_only",
-                "threshold_from_type_knowledge",
-                "backtest_24h",
-            },
+            ["limitations"] = Limitations(resourceClass, basis),
             ["epoch"] = options.KnowledgeEpoch,
         };
         card["contentHash"] = HashOf(card, null);
@@ -158,7 +156,11 @@ public sealed class ProposalFactory(BrainOptions options)
                     windows = backtest.Windows,
                     withData = backtest.WithData,
                     fired = backtest.Fired,
+                    hours = Rounded(basis.ReplayHours),
                 },
+                ["basis"] = Basis(basis),
+                ["class"] = resourceClass.Facts.Select(
+                    fact => new { property = fact.Path, value = fact.Value }),
                 ["sourceEventId"] = sourceEventId,
             },
             new Dictionary<string, object?>
@@ -167,6 +169,70 @@ public sealed class ProposalFactory(BrainOptions options)
                 ["card"] = card,
                 ["metricAlertPlan"] = plan,
             });
+    }
+
+    private static string[] Limitations(
+        ResourceClass resourceClass,
+        SignalBasis basis)
+    {
+        var tokens = new List<string>();
+        tokens.Add(
+            resourceClass.IsKnown
+                ? "class_facts_from_azure"
+                : "provider_metadata_only");
+        tokens.Add(
+            basis.Form == ThresholdForms.Baseline
+                ? "level_measured_from_resource_history"
+                : "level_has_fixed_meaning");
+        tokens.Add(
+            basis.Form == ThresholdForms.Baseline
+                ? "replay_on_unused_history"
+                : "replay_on_recent_history");
+        return [.. tokens];
+    }
+
+    // The basis of a level as the person who approves it sees it. The numbers
+    // are rounded for reading and are not what the rule is made from.
+    private static object Basis(SignalBasis basis)
+    {
+        return new
+        {
+            form = basis.Form,
+            statistic = basis.Statistic,
+            factor = KnowledgeValidator.Normalize(basis.Factor),
+            unit = Unit(basis.Unit),
+            tuningDays = Rounded(basis.TuningDays),
+            stats = basis.Stats is null
+                ? null
+                : new
+                {
+                    windows = basis.Stats.Windows,
+                    withData = basis.Stats.WithData,
+                    median = Rounded(basis.Stats.Median),
+                    p95 = Rounded(basis.Stats.P95),
+                    p99 = Rounded(basis.Stats.P99),
+                    max = Rounded(basis.Stats.Max),
+                },
+        };
+    }
+
+    private static decimal Rounded(double value)
+    {
+        return double.IsFinite(value)
+            ? KnowledgeValidator.Normalize(
+                Baselines.RoundSignificant((decimal)value, 4))
+            : 0;
+    }
+
+    private static string Unit(string unit)
+    {
+        string text = new(
+            unit.Where(
+                    character => char.IsAsciiLetterOrDigit(character)
+                        || character is '/' or ' ')
+                .Take(24)
+                .ToArray());
+        return text.Length == 0 ? "Count" : text;
     }
 
     public BuiltProposal CreateCleanup(

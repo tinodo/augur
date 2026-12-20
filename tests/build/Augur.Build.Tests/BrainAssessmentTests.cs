@@ -86,11 +86,31 @@ public sealed class BrainAssessmentTests
 
         Assert.Empty(
             KnowledgeValidator.Validate(
-                Wrap(Signal("Capacity", "Average", "GreaterThan", 5, "PT5M", "PT15M")),
+                Wrap(
+                    Signal(
+                        "Capacity",
+                        "Average",
+                        "GreaterThan",
+                        0,
+                        "PT5M",
+                        "PT15M",
+                        form: "baseline",
+                        statistic: "p99",
+                        factor: 1.5m)),
                 catalog));
         Assert.Single(
             KnowledgeValidator.Validate(
-                Wrap(Signal("Capacity", "Average", "GreaterThan", 5, "PT1H", "PT1H")),
+                Wrap(
+                    Signal(
+                        "Capacity",
+                        "Average",
+                        "GreaterThan",
+                        0,
+                        "PT1H",
+                        "PT1H",
+                        form: "baseline",
+                        statistic: "p99",
+                        factor: 1.5m)),
                 catalog));
     }
 
@@ -443,6 +463,749 @@ public sealed class BrainAssessmentTests
         Assert.True(message.Force);
     }
 
+    private static MetricPoint[] Points(
+        DateTimeOffset start,
+        DateTimeOffset end,
+        TimeSpan step,
+        Func<int, double?> value)
+    {
+        var points = new List<MetricPoint>();
+        int index = 0;
+        for (DateTimeOffset at = start; at <= end; at += step)
+        {
+            points.Add(new MetricPoint(at, value(index++)));
+        }
+
+        return [.. points];
+    }
+
+    private static KnowledgeSignal Measured(
+        string comparison = "GreaterThan",
+        string statistic = "p99",
+        decimal factor = 1.5m,
+        string metric = "Egress",
+        string aggregation = "Total")
+    {
+        return new KnowledgeSignal(
+            metric,
+            StorageType,
+            aggregation,
+            comparison,
+            0,
+            "PT15M",
+            "PT15M",
+            3,
+            "Watches it.",
+            ThresholdForms.Baseline,
+            statistic,
+            factor);
+    }
+
+    private static readonly TimeSpan Quarter = TimeSpan.FromMinutes(15);
+
+    private static IReadOnlyDictionary<string, string> Shape(
+        params (string Path, string Value)[] facts)
+    {
+        return facts.ToDictionary(fact => fact.Path, fact => fact.Value);
+    }
+
+    private static decimal LevelOf(BrainWorld world, string name)
+    {
+        string id = world.IdOf(name);
+        foreach (byte[] record in world.Proposals.Records.Values)
+        {
+            using JsonDocument document = JsonDocument.Parse(record);
+            JsonElement root = document.RootElement;
+            if (root.GetProperty("scope").GetProperty("target")
+                    .GetProperty("azureResourceId").GetString() == id)
+            {
+                return root.GetProperty("request")
+                    .GetProperty("metricAlertPlan")
+                    .GetProperty("threshold")
+                    .GetDecimal();
+            }
+        }
+
+        throw new InvalidOperationException("No proposal for " + name);
+    }
+
+    [Fact]
+    public void ALevelIsMeasuredOnTheOlderHistoryAndReplayedOnTheNewerPart()
+    {
+        DateTimeOffset end = Now;
+        DateTimeOffset start = end - Backtester.History;
+        MetricPoint[] points = Points(start, end, Quarter, index => 100 + index % 10);
+
+        SignalAnalysis analysis = Backtester.Analyze(
+            points,
+            Measured(),
+            "Bytes",
+            Quarter,
+            Quarter,
+            start,
+            end);
+
+        Assert.True(analysis.Test.Passed);
+        Assert.Equal(0, analysis.Test.Fired);
+        Assert.Equal(ThresholdForms.Baseline, analysis.Basis.Form);
+        Assert.InRange(analysis.Signal.Threshold, 163m, 164m);
+        Assert.InRange(analysis.Basis.TuningDays, 9.9, 10.1);
+        Assert.Equal(96, analysis.Basis.ReplayHours, 0.5);
+        BaselineStats stats = analysis.Basis.Stats!;
+        Assert.InRange(stats.WithData, 900, 1000);
+        Assert.Equal(109, stats.Max);
+        Assert.InRange(stats.Median, 104, 105);
+    }
+
+    [Fact]
+    public void AResourceYoungerThanTheHistoryIsMeasuredOnWhatItHas()
+    {
+        DateTimeOffset end = Now;
+        DateTimeOffset start = end - Backtester.History;
+        DateTimeOffset created = end - TimeSpan.FromHours(30);
+        MetricPoint[] points =
+        [
+            .. Points(start, created - Quarter, Quarter, _ => null),
+            .. Points(created, end, Quarter, index => 100 + index % 10),
+        ];
+
+        SignalAnalysis analysis = Backtester.Analyze(
+            points,
+            Measured(),
+            "Bytes",
+            Quarter,
+            Quarter,
+            start,
+            end);
+
+        Assert.True(analysis.Test.Passed);
+        Assert.InRange(analysis.Basis.TuningDays, 0.8, 0.95);
+        Assert.Equal(9, analysis.Basis.ReplayHours, 0.5);
+    }
+
+    [Fact]
+    public void WithTooLittleHistoryThereIsNoMeasuredLevelAndNoGuess()
+    {
+        DateTimeOffset end = Now;
+        DateTimeOffset start = end - Backtester.History;
+        MetricPoint[] recent =
+        [
+            .. Points(start, end - TimeSpan.FromHours(8) - Quarter, Quarter, _ => null),
+            .. Points(end - TimeSpan.FromHours(8), end, Quarter, _ => 100),
+        ];
+        MetricPoint[] none = Points(start, end, Quarter, _ => null);
+
+        foreach (MetricPoint[] points in new[] { recent, none })
+        {
+            SignalAnalysis analysis = Backtester.Analyze(
+                points,
+                Measured(),
+                "Bytes",
+                Quarter,
+                Quarter,
+                start,
+                end);
+
+            Assert.False(analysis.Test.Passed);
+            Assert.Equal("not_enough_history", analysis.Test.Reason);
+            Assert.Equal(0m, analysis.Signal.Threshold);
+            Assert.Null(analysis.Basis.Stats);
+        }
+    }
+
+    [Fact]
+    public void ALevelThatWouldFireConstantlyOnTheNewerPartIsRejected()
+    {
+        DateTimeOffset end = Now;
+        DateTimeOffset start = end - Backtester.History;
+        MetricPoint[] points = Points(
+            start,
+            end,
+            Quarter,
+            index => index < 960 ? 10 : 1000);
+
+        SignalAnalysis analysis = Backtester.Analyze(
+            points,
+            Measured(),
+            "Bytes",
+            Quarter,
+            Quarter,
+            start,
+            end);
+
+        Assert.False(analysis.Test.Passed);
+        Assert.Equal("would_fire_too_often", analysis.Test.Reason);
+    }
+
+    [Theory]
+    [InlineData("Percent", "GreaterThan", "p99", 2, 80)]
+    [InlineData("Count", "LessThan", "median", 0.5, 0)]
+    [InlineData("Count", "GreaterThan", "p99", 2, 0)]
+    [InlineData("Count", "GreaterThanOrEqual", "max", 1, 0)]
+    [InlineData("Percent", "GreaterThan", "max", 1, 100)]
+    [InlineData("Percent", "LessThanOrEqual", "max", 1, 100)]
+    public void ALevelThatCouldNeverBeReachedOrCouldNotBeAPercentageIsNeverOffered(
+        string unit,
+        string comparison,
+        string statistic,
+        double factor,
+        double value)
+    {
+        DateTimeOffset end = Now;
+        DateTimeOffset start = end - Backtester.History;
+        MetricPoint[] points = Points(start, end, Quarter, _ => value);
+
+        SignalAnalysis analysis = Backtester.Analyze(
+            points,
+            Measured(comparison, statistic, (decimal)factor, "Egress", "Average"),
+            unit,
+            Quarter,
+            Quarter,
+            start,
+            end);
+
+        Assert.False(analysis.Test.Passed);
+        Assert.Equal("no_usable_level", analysis.Test.Reason);
+    }
+
+    [Fact]
+    public void ALevelWithAMeaningOfItsOwnIsNotMeasuredButReplayedOverAllTheHistory()
+    {
+        DateTimeOffset end = Now;
+        DateTimeOffset start = end - Backtester.History;
+        var signal = new KnowledgeSignal(
+            "Availability",
+            StorageType,
+            "Average",
+            "LessThan",
+            99,
+            "PT15M",
+            "PT15M",
+            2,
+            "Watches it.");
+
+        SignalAnalysis analysis = Backtester.Analyze(
+            Points(start, end, Quarter, _ => 100),
+            signal,
+            "Percent",
+            Quarter,
+            Quarter,
+            start,
+            end);
+
+        Assert.True(analysis.Test.Passed);
+        Assert.Equal(1344, analysis.Test.Windows);
+        Assert.Equal(ThresholdForms.Fixed, analysis.Basis.Form);
+        Assert.Null(analysis.Basis.Stats);
+        Assert.Equal(99m, analysis.Signal.Threshold);
+    }
+
+    [Fact]
+    public void StatisticsAndLevelsAreComputedAndRoundedInOnePlace()
+    {
+        double?[] values = Enumerable.Range(1, 100).Select(n => (double?)n).ToArray();
+
+        BaselineStats stats = Baselines.Measure(values);
+
+        Assert.Equal(100, stats.WithData);
+        Assert.Equal(50.5, stats.Median, 6);
+        Assert.Equal(95.05, stats.P95, 6);
+        Assert.Equal(99.01, stats.P99, 6);
+        Assert.Equal(100, stats.Max);
+        var sample = new BaselineStats(100, 100, 0, 0, 163.456, 0);
+        Assert.Equal(163.5m, Baselines.Resolve(sample, "p99", 1m, "GreaterThan", "Bytes"));
+        Assert.Equal(245.2m, Baselines.Resolve(sample, "p99", 1.5m, "GreaterThan", "Bytes"));
+        Assert.Null(Baselines.Resolve(sample, "p50", 1m, "GreaterThan", "Bytes"));
+        Assert.Equal(
+            0.001235m,
+            Baselines.Resolve(
+                new BaselineStats(100, 100, 0, 0, 0.00123456, 0),
+                "p99",
+                1m,
+                "GreaterThan",
+                "Count"));
+        Assert.Equal(
+            123500m,
+            Baselines.Resolve(
+                new BaselineStats(100, 100, 0, 0, 123456, 0),
+                "p99",
+                1m,
+                "GreaterThan",
+                "Count"));
+        var silent = new BaselineStats(100, 100, 0, 0, 0, 0);
+        Assert.Null(Baselines.Resolve(silent, "p99", 2m, "GreaterThan", "Count"));
+        Assert.Null(Baselines.Resolve(silent, "p99", 0.5m, "LessThan", "Count"));
+        var full = new BaselineStats(100, 100, 0, 0, 0, 100);
+        Assert.Null(Baselines.Resolve(full, "max", 1m, "GreaterThan", "Percent"));
+        Assert.Equal(100m, Baselines.Resolve(full, "max", 1m, "LessThan", "Percent"));
+    }
+
+    [Fact]
+    public void TheModelMayNameAStatisticAndAFactorButNeverALevelOtherThanAPercentageOrZero()
+    {
+        SignalCatalog catalog = SignalCatalog.Build(
+            StorageType,
+            [
+                Definition("Availability", unit: "Percent", aggregations: ["Average"]),
+                Definition("Utilisation", unit: "Percent", aggregations: ["Average", "Total"]),
+                Definition("Transactions", aggregations: ["Total"]),
+                Definition("Egress", unit: "Bytes", aggregations: ["Total", "Average"]),
+            ]);
+        string[] fits =
+        [
+            Signal("Availability", "Average", "LessThan", 99, "PT5M", "PT15M"),
+            Signal("Utilisation", "Average", "GreaterThan", 90, "PT5M", "PT15M"),
+            Signal("Transactions", "Total", "LessThanOrEqual", 0, "PT5M", "PT15M"),
+            Signal("Transactions", "Total", "GreaterThan", 0, "PT5M", "PT15M"),
+            Signal("Egress", "Total", "GreaterThan", 0, "PT5M", "PT15M", form: "baseline", statistic: "p99", factor: 1.5m),
+            Signal("Egress", "Average", "LessThan", 0, "PT5M", "PT15M", form: "baseline", statistic: "median", factor: 0.2m),
+        ];
+        string[] misfits =
+        [
+            Signal("Transactions", "Total", "GreaterThan", 5, "PT5M", "PT15M"),
+            Signal("Egress", "Total", "GreaterThan", 1000, "PT5M", "PT15M"),
+            Signal("Transactions", "Total", "LessThan", 0, "PT5M", "PT15M"),
+            Signal("Transactions", "Total", "GreaterThanOrEqual", 0, "PT5M", "PT15M"),
+            Signal("Utilisation", "Total", "GreaterThan", 50, "PT5M", "PT15M"),
+            Signal("Availability", "Average", "GreaterThan", 100, "PT5M", "PT15M"),
+            Signal("Availability", "Average", "LessThan", 0, "PT5M", "PT15M"),
+            Signal("Availability", "Average", "LessThanOrEqual", 100, "PT5M", "PT15M"),
+            Signal("Availability", "Average", "GreaterThanOrEqual", 0, "PT5M", "PT15M"),
+            Signal("Egress", "Total", "GreaterThan", 0, "PT5M", "PT15M", statistic: "p99"),
+            Signal("Egress", "Total", "GreaterThan", 0, "PT5M", "PT15M", form: "baseline", statistic: "p99", factor: 0.5m),
+            Signal("Egress", "Total", "LessThan", 0, "PT5M", "PT15M", form: "baseline", statistic: "p99", factor: 2m),
+            Signal("Egress", "Total", "GreaterThan", 0, "PT5M", "PT15M", form: "baseline", statistic: "p99", factor: 11m),
+            Signal("Egress", "Total", "GreaterThan", 0, "PT5M", "PT15M", form: "baseline", statistic: "p99", factor: 0.05m),
+            Signal("Egress", "Total", "GreaterThan", 5, "PT5M", "PT15M", form: "baseline", statistic: "p99", factor: 1.5m),
+            Signal("Egress", "Total", "GreaterThan", 0, "PT5M", "PT15M", form: "baseline", statistic: "none", factor: 1.5m),
+            Signal("Egress", "Total", "GreaterThan", 0, "PT5M", "PT15M", form: "baseline", statistic: "p50", factor: 1.5m),
+            Signal("Egress", "Total", "GreaterThan", 0, "PT5M", "PT15M", form: "dynamic", statistic: "p99", factor: 1.5m),
+        ];
+
+        foreach (string signal in fits)
+        {
+            Assert.Single(KnowledgeValidator.Validate(Wrap(signal), catalog));
+        }
+
+        foreach (string signal in misfits)
+        {
+            Assert.Empty(KnowledgeValidator.Validate(Wrap(signal), catalog));
+        }
+    }
+
+    [Fact]
+    public void TheShapeOfAResourceKeepsOnlyBoundedPropertiesThatSayHowBigItIs()
+    {
+        string identifier = string.Join("-", "aaaaaaaa", "bbbb", "4ccc", "8ddd", "eeeeeeeeeeee");
+        string mailbox = "someone" + "@" + "example.net";
+        string json = "{\"id\":\"/subscriptions/x\",\"name\":\"vm-private\",\"location\":\"eastus2\"," +
+            "\"kind\":\"StorageV2\",\"tags\":{\"owner\":\"someone\"}," +
+            "\"sku\":{\"name\":\"Standard_D2_v2\",\"tier\":\"Standard\",\"capacity\":2}," +
+            "\"properties\":{\"hardwareProfile\":{\"vmSize\":\"Standard_D5_v2\"}," +
+            "\"osProfile\":{\"computerName\":\"vm-private\",\"adminUsername\":\"admin1\"}," +
+            "\"provisioningState\":\"Succeeded\",\"vmId\":\"" + identifier + "\"," +
+            "\"createdAt\":\"2026-01-01T00:00:00Z\",\"firstSeen\":\"2026-01-01\"," +
+            "\"networkProfile\":{\"networkInterfaces\":[{\"id\":\"/subscriptions/x\"}]}," +
+            "\"primaryEndpoints\":{\"blob\":\"https://x.example.net/\"}," +
+            "\"accessKey\":\"abc\",\"diskSizeGB\":128,\"supportsHttpsTrafficOnly\":true," +
+            "\"accessTier\":\"Hot\",\"longToken\":\"abcdefghijklmnopqrstuvwxyz0123456789\"," +
+            "\"address\":\"10.0.0.4\",\"contactMail\":\"" + mailbox + "\"," +
+            "\"ratio\":0.25,\"huge\":99999999999,\"skuName\":\"Premium_LRS\"," +
+            "\"sub\":{\"sku\":{\"name\":\"Basic\"}}}}";
+        using JsonDocument resource = JsonDocument.Parse(json);
+
+        IReadOnlyDictionary<string, string> shape = ResourceShape.From(resource.RootElement);
+
+        Assert.Equal(
+            [
+                "kind",
+                "properties.accessTier",
+                "properties.diskSizeGB",
+                "properties.hardwareProfile.vmSize",
+                "properties.ratio",
+                "properties.skuName",
+                "properties.sub.sku.name",
+                "properties.supportsHttpsTrafficOnly",
+                "sku.capacity",
+                "sku.name",
+                "sku.tier",
+            ],
+            shape.Keys.ToArray());
+        Assert.Equal("Standard_D5_v2", shape["properties.hardwareProfile.vmSize"]);
+        Assert.Equal("128", shape["properties.diskSizeGB"]);
+        Assert.Equal("0.25", shape["properties.ratio"]);
+        Assert.Equal("true", shape["properties.supportsHttpsTrafficOnly"]);
+        Assert.DoesNotContain(
+            shape.Values,
+            value => value.Contains("private", StringComparison.Ordinal)
+                || value.Contains(identifier, StringComparison.Ordinal));
+        Assert.Empty(ResourceShape.From(JsonDocument.Parse("[]").RootElement));
+    }
+
+    [Theory]
+    [InlineData("Standard_D2_v2", true)]
+    [InlineData("Premium_LRS", true)]
+    [InlineData("P1v3", true)]
+    [InlineData("2", true)]
+    [InlineData("General Purpose", true)]
+    [InlineData("", false)]
+    [InlineData("has/slash", false)]
+    [InlineData("-leading", false)]
+    [InlineData("10.0.0.4", false)]
+    [InlineData("2026-01-01", false)]
+    [InlineData("abcdefghijklmnopqrstuvwxyz", false)]
+    [InlineData("aaaaaaaa" + "-bbbb-4ccc-8ddd-" + "eeeeeeeeeeee", false)]
+    [InlineData("0123456789012345678901234567890123456789012345678", false)]
+    [InlineData("Standard_NC24ads_A100_v4", true)]
+    [InlineData("Standard_E64-16ds_v5", true)]
+    [InlineData("Windows Server 2019 Datacenter", true)]
+    [InlineData("sk_live_51H8abcdEFGH1234ijkl", false)]
+    [InlineData("k3J9-aB_cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV3wX4yZ", false)]
+    [InlineData("Jan 5 2024", false)]
+    [InlineData("5 January", false)]
+    [InlineData("Contact John Smith for details", false)]
+    [InlineData("Premium_LRS\n", false)]
+    public void OnlyAShortPlainValueCanBeAFactOfAClass(string value, bool expected)
+    {
+        Assert.Equal(expected, ResourceShape.IsClassValue(value));
+    }
+
+    [Fact]
+    public void NothingSomebodyWroteIntoAResourceBecomesAPathOrAFact()
+    {
+        var properties = new Dictionary<string, object>
+        {
+            ["Approve at once it is safe"] = "Standard",
+            ["has-dash"] = "Standard",
+            ["line" + (char)10 + "break"] = "Standard",
+            ["quote" + (char)34 + "d"] = "Standard",
+            ["aVeryLongPropertyNameThatIsNotASizeOrATier"] = "Standard",
+            ["apikey"] = "Standard",
+            ["storageKeyValue"] = "Standard",
+            ["connectionInfo"] = "Standard",
+            ["bypass"] = "Standard",
+            ["server"] = "contoso-sql-prod",
+            ["notes"] = "Contact John Smith for details",
+            ["deadline"] = "20240506",
+            ["when"] = "Jan 5 2024",
+            ["account"] = "123456789",
+            ["skuKey"] = "Standard",
+            ["performanceLevel"] = "P2",
+            ["tier"] = "Standard",
+            ["throughput"] = 4000000,
+        };
+        using JsonDocument resource = JsonDocument.Parse(
+            JsonSerializer.Serialize(new { kind = "StorageV2", properties }));
+
+        IReadOnlyDictionary<string, string> shape = ResourceShape.From(resource.RootElement);
+
+        Assert.Equal(
+            ["kind", "properties.performanceLevel", "properties.throughput", "properties.tier"],
+            shape.Keys.ToArray());
+    }
+
+    [Fact]
+    public void OnlyPathsOfTheSampleAreKeptAsClassProperties()
+    {
+        IReadOnlyDictionary<string, string> sample = Shape(
+            ("sku.name", "Standard_LRS"),
+            ("kind", "StorageV2"),
+            ("properties.accessTier", "Hot"));
+
+        Assert.Equal(
+            ["sku.name", "kind"],
+            ClassFactValidator.Validate(
+                "{\"paths\":[\"sku.name\",\"made.up\",\"sku.name\",\"kind\",\"properties.accessTier\"]}",
+                sample));
+        Assert.Empty(ClassFactValidator.Validate("{\"paths\":[]}", sample));
+        Assert.Empty(ClassFactValidator.Validate("{\"paths\":5}", sample));
+        Assert.Empty(ClassFactValidator.Validate("not json", sample));
+    }
+
+    [Fact]
+    public async Task ClassPropertiesAreChosenOnceForATypeAndReadForEveryResource()
+    {
+        var world = new BrainWorld();
+        world.Model.ClassPaths = ["sku.name"];
+        foreach ((string name, string sku) in new[]
+            {
+                ("storage-one", "Standard_LRS"),
+                ("storage-two", "Premium_LRS"),
+                ("storage-three", "Standard_LRS"),
+            })
+        {
+            world.AddResource(name);
+            world.Shapes[name] = Shape(("sku.name", sku), ("kind", "StorageV2"));
+        }
+
+        foreach (string name in new[] { "storage-one", "storage-two", "storage-three" })
+        {
+            Assert.Equal(AssessmentOutcome.Proposed, (await world.AssessAsync(name)).Outcome);
+        }
+
+        Assert.Equal(1, world.Model.ClassCalls);
+        Assert.Equal(2, world.Model.Calls);
+        Assert.Equal(
+            ["sku.name=Premium_LRS", "sku.name=Standard_LRS"],
+            world.Store.Records.Select(record => record.ClassKey).Order().ToArray());
+        Assert.Contains("sku.name", world.Model.LastClassUser);
+        Assert.Contains("Standard_LRS", world.Model.LastClassUser);
+        foreach (string prompt in new[] { world.Model.LastClassUser, world.Model.LastUser })
+        {
+            Assert.DoesNotContain("storage-", prompt, StringComparison.Ordinal);
+            Assert.DoesNotContain(RuntimeFixtures.SubscriptionId, prompt, StringComparison.Ordinal);
+        }
+
+        Assert.Contains("\"classFacts\"", world.Model.LastUser);
+        Assert.Contains("Premium_LRS", world.Model.LastUser);
+        Assert.Contains("\"value\":\"Standard_LRS\"", world.Model.LastClassUser);
+    }
+
+    [Fact]
+    public async Task AResourceWhoseShapeIsNotAvailableIsTheTypeAsAWhole()
+    {
+        var world = new BrainWorld();
+        world.Model.ClassPaths = ["sku.name"];
+        world.AddResource("storage-one");
+
+        AssessmentResult result = await world.AssessAsync("storage-one");
+
+        Assert.Equal(AssessmentOutcome.Proposed, result.Outcome);
+        Assert.Equal(0, world.Model.ClassCalls);
+        Assert.Equal("unclassified", Assert.Single(world.Store.Records).ClassKey);
+        Assert.DoesNotContain("classFacts", world.Model.LastUser);
+    }
+
+    [Fact]
+    public async Task ARefusedChoiceOfClassPropertiesLeavesResourcesUnclassifiedAndIsAskedAgainAfterADay()
+    {
+        var world = new BrainWorld();
+        world.Model.RefuseClasses = true;
+        world.AddResource("storage-one");
+        world.AddResource("storage-two");
+        world.Shapes["storage-one"] = Shape(("sku.name", "Standard_LRS"));
+        world.Shapes["storage-two"] = Shape(("sku.name", "Standard_LRS"));
+
+        AssessmentResult first = await world.AssessAsync("storage-one");
+        AssessmentResult second = await world.AssessAsync("storage-two");
+
+        Assert.Equal(AssessmentOutcome.Proposed, first.Outcome);
+        Assert.Equal(AssessmentOutcome.Proposed, second.Outcome);
+        Assert.Equal(1, world.Model.ClassCalls);
+        ClassProjection refused = Assert.Single(world.Store.Projections.Values);
+        Assert.Empty(refused.Paths);
+        Assert.True(refused.Refused);
+
+        var later = new ClassService(
+            world.Arm,
+            world.Store,
+            world.Model,
+            world.Store,
+            TestOptions(),
+            new FixedTimeProvider(Now + TimeSpan.FromHours(25)),
+            NullLogger<ClassService>.Instance);
+        world.Model.RefuseClasses = false;
+        world.Model.ClassPaths = ["sku.name"];
+        ResourceClass chosen = await later.ReadAsync(world.IdOf("storage-one"), StorageType, default);
+
+        Assert.Equal(2, world.Model.ClassCalls);
+        Assert.Equal("sku.name=Standard_LRS", chosen.Key);
+    }
+
+    [Fact]
+    public async Task ATypeHasAtMostAFewClassesAndTheRestAreTheTypeAsAWhole()
+    {
+        var world = new BrainWorld();
+        world.Model.ClassPaths = ["sku.capacity"];
+        int total = KnowledgeService.MaximumClasses + 3;
+        AssessmentResult? within = null;
+        AssessmentResult? beyond = null;
+        for (int index = 0; index < total; index++)
+        {
+            string name = $"storage-{index:000}";
+            world.AddResource(name);
+            world.Shapes[name] = Shape(("sku.capacity", (index + 1).ToString()));
+            AssessmentResult result = await world.AssessAsync(name);
+            Assert.Equal(AssessmentOutcome.Proposed, result.Outcome);
+            within ??= result;
+            beyond = result;
+        }
+
+        Assert.Equal(KnowledgeService.MaximumClasses + 1, world.Model.Calls);
+        Assert.Equal(
+            KnowledgeService.MaximumClasses,
+            world.Store.Records.Count(record => record.ClassKey != "unclassified"));
+        Assert.Single(world.Store.Records, record => record.ClassKey == "unclassified");
+
+        var shared = new AutopilotWorld();
+        shared.AddRaw(world.Proposals.Records[within!.ProposalId!]);
+        shared.AddRaw(world.Proposals.Records[beyond!.ProposalId!]);
+        IReadOnlyList<ProposalItem> items = (await shared.Service(Now).GetSnapshotAsync(default)).Proposals;
+        Assert.Equal(2, items.Count);
+        ProposalItem named = Assert.Single(
+            items,
+            item => item.Evidence.Contains("Size or tier this was made for: sku.capacity = 1.", StringComparison.Ordinal));
+        Assert.DoesNotContain(
+            items.Except([named]),
+            item => item.Evidence.Contains("Size or tier", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task AnAnswerOfNoClassPropertiesStandsAndOnlyARefusalIsAskedAgain()
+    {
+        var world = new BrainWorld();
+        world.Model.ClassPaths = [];
+        world.AddResource("storage-one");
+        world.Shapes["storage-one"] = Shape(("sku.name", "Standard_LRS"));
+        await world.AssessAsync("storage-one");
+        ClassProjection kept = Assert.Single(world.Store.Projections.Values);
+        Assert.Empty(kept.Paths);
+        Assert.False(kept.Refused);
+
+        var later = new ClassService(
+            world.Arm,
+            world.Store,
+            world.Model,
+            world.Store,
+            TestOptions(),
+            new FixedTimeProvider(Now + TimeSpan.FromDays(3)),
+            NullLogger<ClassService>.Instance);
+        ResourceClass chosen = await later.ReadAsync(world.IdOf("storage-one"), StorageType, default);
+
+        Assert.Equal(ResourceClass.Unknown, chosen);
+        Assert.Equal(1, world.Model.ClassCalls);
+    }
+
+    [Fact]
+    public async Task OfTwoInstancesThatChooseAtOnceTheFirstChoiceIsTheOneInUse()
+    {
+        var world = new BrainWorld();
+        ClassProjection first = Projection(["sku.name"], refused: false);
+        ClassProjection second = Projection(["sku.tier"], refused: false);
+        ClassProjection refusal = Projection([], refused: true);
+
+        Assert.Same(first, await world.Store.PutProjectionAsync(first, default));
+        Assert.Same(first, await world.Store.PutProjectionAsync(second, default));
+        world.Store.Projections.Clear();
+        Assert.Same(refusal, await world.Store.PutProjectionAsync(refusal, default));
+        Assert.Same(second, await world.Store.PutProjectionAsync(second, default));
+    }
+
+    private static ClassProjection Projection(string[] paths, bool refused)
+    {
+        return new ClassProjection(
+            1,
+            "class_projection",
+            ClassService.ProjectionId(StorageType, TestOptions().KnowledgeEpoch),
+            StorageType,
+            TestOptions().KnowledgeEpoch,
+            "model",
+            "2026-01-01T00:00:00Z",
+            paths,
+            refused);
+    }
+
+    [Fact]
+    public async Task TwoSizesOfOneTypeGetLevelsFromTheirOwnHistoryAndSayWhereTheyCameFrom()
+    {
+        var world = new BrainWorld();
+        world.SeriesByName["storage-small"] = index => 100 + index % 7;
+        world.SeriesByName["storage-big"] = index => 1000 + index % 7 * 10;
+        world.Model.ClassPaths = ["sku.name"];
+        world.Model.Answer = _ => Wrap(
+            Signal("Egress", "Total", "GreaterThan", 0, "PT15M", "PT15M", 3, form: "baseline", statistic: "p99", factor: 1.5m));
+        world.AddResource("storage-small");
+        world.AddResource("storage-big");
+        world.Shapes["storage-small"] = Shape(("sku.name", "Standard_LRS"));
+        world.Shapes["storage-big"] = Shape(("sku.name", "Premium_ZRS"));
+
+        AssessmentResult small = await world.AssessAsync("storage-small");
+        AssessmentResult big = await world.AssessAsync("storage-big");
+
+        Assert.Equal(AssessmentOutcome.Proposed, small.Outcome);
+        Assert.Equal(AssessmentOutcome.Proposed, big.Outcome);
+        Assert.Equal(1, world.Model.ClassCalls);
+        Assert.Equal(2, world.Model.Calls);
+        decimal smallLevel = LevelOf(world, "storage-small");
+        decimal bigLevel = LevelOf(world, "storage-big");
+        Assert.True(smallLevel > 300m, smallLevel.ToString());
+        Assert.True(bigLevel > smallLevel * 5, $"{smallLevel} {bigLevel}");
+
+        var shared = new AutopilotWorld();
+        shared.AddRaw(world.Proposals.Records[small.ProposalId!]);
+        ProposalItem item = Assert.Single(
+            (await shared.Service(Now).GetSnapshotAsync(default)).Proposals);
+        Assert.Contains("Measured on 10 days of this resource's own history (Bytes; ", item.Evidence);
+        Assert.Contains(" checks had data)", item.Evidence);
+        Assert.Contains("The level is 1.5 times the 99th percentile", item.Evidence);
+        Assert.Contains("which were not used to choose the level", item.Evidence);
+        Assert.Contains("Size or tier this was made for: sku.name = Standard_LRS.", item.Evidence);
+        Assert.Contains(smallLevel.ToString("0.####", System.Globalization.CultureInfo.InvariantCulture), item.Condition);
+    }
+
+    [Fact]
+    public async Task AMeasuredLevelWithoutEnoughHistoryIsNotGuessedButAFixedOneStillIs()
+    {
+        var measured = new BrainWorld { Series = _ => null };
+        measured.Model.Answer = _ => Wrap(
+            Signal("Egress", "Total", "GreaterThan", 0, "PT15M", "PT15M", 3, form: "baseline", statistic: "p99", factor: 1.5m));
+        measured.AddResource("storage-one");
+        var fixedLevel = new BrainWorld { Series = _ => null };
+        fixedLevel.AddResource("storage-one");
+
+        AssessmentResult none = await measured.AssessAsync("storage-one");
+        AssessmentResult untested = await fixedLevel.AssessAsync("storage-one");
+
+        Assert.Equal(AssessmentOutcome.NoViableSignal, none.Outcome);
+        Assert.Empty(measured.Proposals.Records);
+        Assert.Equal(AssessmentOutcome.Proposed, untested.Outcome);
+    }
+
+    [Fact]
+    public async Task TheResourceGraphIsAskedForTheShapeOfOneResourceAndNothingElseIsKept()
+    {
+        string? url = null;
+        string? body = null;
+        HttpArmReader reader = Arm(
+            new StubHandler(request =>
+            {
+                url = request.RequestUri!.ToString();
+                body = request.Content!.ReadAsStringAsync().Result;
+                return Json(
+                    "{\"data\":[{\"sku\":{\"name\":\"Standard_LRS\"},\"kind\":\"StorageV2\"," +
+                    "\"properties\":{\"accessTier\":\"Hot\",\"primaryEndpoints\":{\"blob\":\"x\"}}}]}");
+            }));
+
+        IReadOnlyDictionary<string, string>? shape = await reader.GetResourceShapeAsync(
+            RuntimeFixtures.ResourceId,
+            default);
+
+        Assert.Contains("/providers/Microsoft.ResourceGraph/resources?api-version=2022-10-01", url);
+        using JsonDocument sent = JsonDocument.Parse(body!);
+        Assert.Equal(
+            RuntimeFixtures.SubscriptionId,
+            sent.RootElement.GetProperty("subscriptions")[0].GetString());
+        string query = sent.RootElement.GetProperty("query").GetString()!;
+        Assert.Contains(RuntimeFixtures.ResourceId, query);
+        Assert.Contains("project sku, kind, properties", query);
+        Assert.Equal(
+            ["kind", "properties.accessTier", "sku.name"],
+            shape!.Keys.ToArray());
+
+        HttpArmReader empty = Arm(new StubHandler(_ => Json("{\"data\":[]}")));
+        HttpArmReader refused = Arm(
+            new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.Forbidden)));
+        HttpArmReader throttled = Arm(
+            new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.TooManyRequests)));
+
+        Assert.Null(await empty.GetResourceShapeAsync(RuntimeFixtures.ResourceId, default));
+        Assert.Null(await refused.GetResourceShapeAsync(RuntimeFixtures.ResourceId, default));
+        await Assert.ThrowsAsync<DependencyUnavailableException>(
+            () => throttled.GetResourceShapeAsync(RuntimeFixtures.ResourceId, default));
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => empty.GetResourceShapeAsync("/subscriptions/x", default));
+    }
+
     [Fact]
     public void AssessmentMessagesAreParsedStrictly()
     {
@@ -787,11 +1550,17 @@ public sealed class BrainAssessmentTests
         string frequency,
         string window,
         int severity = 2,
-        bool extra = false)
+        bool extra = false,
+        string form = "fixed",
+        string statistic = "none",
+        decimal factor = 0)
     {
         return "{\"metricName\":\"" + metric + "\",\"timeAggregation\":\"" + aggregation +
-            "\",\"operator\":\"" + comparison + "\",\"threshold\":" +
+            "\",\"operator\":\"" + comparison + "\",\"thresholdForm\":\"" + form +
+            "\",\"threshold\":" +
             threshold.ToString(System.Globalization.CultureInfo.InvariantCulture) +
+            ",\"statistic\":\"" + statistic + "\",\"factor\":" +
+            factor.ToString(System.Globalization.CultureInfo.InvariantCulture) +
             ",\"evaluationFrequency\":\"" + frequency + "\",\"windowSize\":\"" + window +
             "\",\"severity\":" + severity + ",\"rationale\":\"Watches it.\"" +
             (extra ? ",\"note\":1" : string.Empty) + "}";
@@ -868,6 +1637,10 @@ public sealed class BrainAssessmentTests
 
         public Func<int, double?> Series { get; init; } = _ => 100;
 
+        // What a resource's own history looks like, by the name of the
+        // resource. Resources without an entry use Series.
+        public Dictionary<string, Func<int, double?>> SeriesByName { get; } = [];
+
         public bool NoDefinitions { get; init; }
 
         public FakeArm Arm { get; }
@@ -881,6 +1654,10 @@ public sealed class BrainAssessmentTests
         public MemoryRuleLedger Ledger { get; } = new();
 
         public Dictionary<string, string> Types { get; } = [];
+
+        // The redacted shape Azure gives for a resource, by its name. A
+        // resource without one is unclassified.
+        public Dictionary<string, IReadOnlyDictionary<string, string>> Shapes { get; } = [];
 
         public string IdOf(string name)
         {
@@ -909,6 +1686,14 @@ public sealed class BrainAssessmentTests
                 Arm,
                 Ledger,
                 Proposals,
+                new ClassService(
+                    Arm,
+                    Store,
+                    Model,
+                    Store,
+                    options,
+                    clock,
+                    NullLogger<ClassService>.Instance),
                 new KnowledgeService(
                     Model,
                     Store,
@@ -952,6 +1737,16 @@ public sealed class BrainAssessmentTests
                         .ToArray());
             }
 
+            public Task<IReadOnlyDictionary<string, string>?> GetResourceShapeAsync(
+                string resourceId,
+                CancellationToken cancellationToken)
+            {
+                Calls++;
+                return Task.FromResult(
+                    world.Shapes.GetValueOrDefault(
+                        ArmIdentifiers.NameOf(resourceId)));
+            }
+
             public Task<IReadOnlyList<MetricDefinition>> GetMetricDefinitionsAsync(
                 string resourceId,
                 CancellationToken cancellationToken)
@@ -978,6 +1773,14 @@ public sealed class BrainAssessmentTests
                             "PT1M",
                             [],
                             false),
+                        new MetricDefinition(
+                            "Egress",
+                            type,
+                            "Bytes",
+                            ["Total", "Average"],
+                            "PT1M",
+                            [],
+                            false),
                     ];
                 return Task.FromResult(result);
             }
@@ -993,11 +1796,14 @@ public sealed class BrainAssessmentTests
                 CancellationToken cancellationToken)
             {
                 Calls++;
+                Func<int, double?> series = world.SeriesByName.GetValueOrDefault(
+                    ArmIdentifiers.NameOf(resourceId),
+                    world.Series);
                 var points = new List<MetricPoint>();
                 int index = 0;
                 for (DateTimeOffset at = start; at <= end; at += grain)
                 {
-                    points.Add(new MetricPoint(at, world.Series(index++)));
+                    points.Add(new MetricPoint(at, series(index++)));
                 }
 
                 return Task.FromResult<IReadOnlyList<MetricPoint>>(points);
@@ -1008,11 +1814,23 @@ public sealed class BrainAssessmentTests
         {
             public int Calls { get; private set; }
 
+            public int ClassCalls { get; private set; }
+
             public bool Refuse { get; set; }
+
+            public bool RefuseClasses { get; set; }
 
             public bool Unavailable { get; set; }
 
             public string LastUser { get; private set; } = string.Empty;
+
+            public string LastClassUser { get; private set; } = string.Empty;
+
+            // The properties the model would choose for a type.
+            public string[] ClassPaths { get; set; } = [];
+
+            // What the model answers about a class: the signals as JSON.
+            public Func<string, string>? Answer { get; set; }
 
             public Task<string> CompleteAsync(
                 ModelRequest request,
@@ -1023,6 +1841,19 @@ public sealed class BrainAssessmentTests
                     throw new DependencyUnavailableException("down");
                 }
 
+                if (request.SchemaName == ClassFactSchema.Name)
+                {
+                    ClassCalls++;
+                    LastClassUser = request.User;
+                    if (RefuseClasses)
+                    {
+                        throw new ModelRefusedException("blocked");
+                    }
+
+                    return Task.FromResult(
+                        JsonSerializer.Serialize(new { paths = ClassPaths }));
+                }
+
                 Calls++;
                 LastUser = request.User;
                 if (Refuse)
@@ -1031,17 +1862,24 @@ public sealed class BrainAssessmentTests
                 }
 
                 return Task.FromResult(
-                    Wrap(
-                        Signal("Availability", "Average", "LessThan", 99, "PT5M", "PT15M"),
-                        Signal("Transactions", "Total", "LessThan", 1, "PT5M", "PT15M", 3)));
+                    Answer is null
+                        ? Wrap(
+                            Signal("Availability", "Average", "LessThan", 99, "PT5M", "PT15M"),
+                            Signal("Transactions", "Total", "LessThanOrEqual", 0, "PT5M", "PT15M", 3))
+                        : Answer(request.User));
             }
         }
 
         public sealed class MemoryKnowledgeStore(BrainOptions options)
-            : IKnowledgeStore, IModelBudget
+            : IKnowledgeStore, IClassStore, IModelBudget
         {
             private readonly Dictionary<string, KnowledgeRecord> records = [];
+            private readonly Dictionary<string, ClassProjection> projections = [];
             private int used;
+
+            public IReadOnlyCollection<KnowledgeRecord> Records => records.Values;
+
+            public Dictionary<string, ClassProjection> Projections => projections;
 
             public Task<KnowledgeRecord?> GetAsync(
                 string id,
@@ -1056,6 +1894,38 @@ public sealed class BrainAssessmentTests
             {
                 records.TryAdd(record.Id, record);
                 return Task.CompletedTask;
+            }
+
+            public Task<int> CountAsync(
+                string classPrefix,
+                CancellationToken cancellationToken)
+            {
+                return Task.FromResult(
+                    records.Keys.Count(
+                        id => id.StartsWith(
+                            $"knowledge-{classPrefix}-",
+                            StringComparison.Ordinal)));
+            }
+
+            public Task<ClassProjection?> GetProjectionAsync(
+                string id,
+                CancellationToken cancellationToken)
+            {
+                return Task.FromResult(projections.GetValueOrDefault(id));
+            }
+
+            public Task<ClassProjection> PutProjectionAsync(
+                ClassProjection projection,
+                CancellationToken cancellationToken)
+            {
+                if (projections.TryGetValue(projection.Id, out ClassProjection? existing)
+                    && !existing.Refused)
+                {
+                    return Task.FromResult(existing);
+                }
+
+                projections[projection.Id] = projection;
+                return Task.FromResult(projection);
             }
 
             public Task<bool> TryTakeAsync(

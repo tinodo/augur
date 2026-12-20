@@ -46,6 +46,7 @@ Host.CreateDefaultBuilder(args)
         services.AddSingleton<IModelClient>(
             new AzureOpenAiModelClient(http, credential, options));
         services.AddSingleton<IKnowledgeStore>(knowledge);
+        services.AddSingleton<IClassStore>(knowledge);
         services.AddSingleton<IModelBudget>(knowledge);
         services.AddSingleton<IProposalStore>(
             new BlobProposalStore(
@@ -53,6 +54,7 @@ Host.CreateDefaultBuilder(args)
         services.AddSingleton<IRuleLedger>(
             new BlobRuleLedger(
                 decisions.GetBlobContainerClient(BrainContainers.Outcomes)));
+        services.AddSingleton<ClassService>();
         services.AddSingleton<KnowledgeService>();
         services.AddSingleton<Backtester>();
         services.AddSingleton<ProposalFactory>();

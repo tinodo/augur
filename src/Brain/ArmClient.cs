@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
 using System.Xml;
 using Azure.Core;
@@ -35,6 +36,14 @@ public interface IArmReader
         string resourceId,
         CancellationToken cancellationToken);
 
+    // The redacted shape of one resource (see ResourceShape), or null when
+    // Azure does not give it. It is read through Azure Resource Graph, so no
+    // API version per resource type is needed and nothing is written in code
+    // about any type.
+    Task<IReadOnlyDictionary<string, string>?> GetResourceShapeAsync(
+        string resourceId,
+        CancellationToken cancellationToken);
+
     Task<IReadOnlyList<MetricPoint>> GetMetricAsync(
         string resourceId,
         string metricNamespace,
@@ -56,6 +65,7 @@ public sealed class HttpArmReader(
     private const string ResourcesApi = "2021-04-01";
     private const string DefinitionsApi = "2018-01-01";
     private const string MetricsApi = "2018-01-01";
+    private const string GraphApi = "2022-10-01";
     private const int MaximumPages = 20;
 
     public async Task<IReadOnlyList<ArmResource>> ListResourcesAsync(
@@ -104,6 +114,41 @@ public sealed class HttpArmReader(
         }
 
         return resources;
+    }
+
+    public async Task<IReadOnlyDictionary<string, string>?> GetResourceShapeAsync(
+        string resourceId,
+        CancellationToken cancellationToken)
+    {
+        RequireResource(resourceId);
+        // The id has passed ArmIdentifiers, which allows no quote, so it
+        // cannot leave the string it is placed in.
+        string query = "Resources | where id =~ '" + resourceId.Trim() +
+            "' | project sku, kind, properties | take 1";
+        string request = JsonSerializer.Serialize(
+            new
+            {
+                subscriptions = new[] { resourceId.Split('/')[2] },
+                query,
+                options = new { resultFormat = "objectArray" },
+            });
+        using JsonDocument? body = await SendAsync(
+            HttpMethod.Post,
+            $"{options.ArmEndpoint}/providers/Microsoft.ResourceGraph/" +
+            $"resources?api-version={GraphApi}",
+            request,
+            true,
+            cancellationToken);
+        if (body is null
+            || !body.RootElement.TryGetProperty("data", out JsonElement rows)
+            || rows.ValueKind != JsonValueKind.Array
+            || rows.GetArrayLength() == 0
+            || rows[0].ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        return ResourceShape.From(rows[0]);
     }
 
     public async Task<IReadOnlyList<MetricDefinition>> GetMetricDefinitionsAsync(
@@ -221,10 +266,36 @@ public sealed class HttpArmReader(
         string url,
         CancellationToken cancellationToken)
     {
+        return await SendAsync(
+            HttpMethod.Get,
+            url,
+            null,
+            false,
+            cancellationToken);
+    }
+
+    // A refusal to read (401 or 403) is something the queue retries for a
+    // metric read, because a role can take a while to apply, and is "not
+    // available" for the resource graph, which only adds context.
+    private async Task<JsonDocument?> SendAsync(
+        HttpMethod method,
+        string url,
+        string? content,
+        bool refusalMeansAbsent,
+        CancellationToken cancellationToken)
+    {
         AccessToken token = await credential.GetTokenAsync(
             new TokenRequestContext([options.ArmScope]),
             cancellationToken);
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        using var request = new HttpRequestMessage(method, url);
+        if (content is not null)
+        {
+            request.Content = new StringContent(
+                content,
+                Encoding.UTF8,
+                "application/json");
+        }
+
         request.Headers.Authorization = new AuthenticationHeaderValue(
             "Bearer",
             token.Token);
@@ -245,7 +316,10 @@ public sealed class HttpArmReader(
         {
             if (response.StatusCode is HttpStatusCode.NotFound
                 or HttpStatusCode.BadRequest
-                or HttpStatusCode.Conflict)
+                or HttpStatusCode.Conflict
+                || refusalMeansAbsent
+                    && response.StatusCode is HttpStatusCode.Unauthorized
+                        or HttpStatusCode.Forbidden)
             {
                 return null;
             }
