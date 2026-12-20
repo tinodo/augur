@@ -439,6 +439,28 @@ public sealed partial class NotificationService(
         List<Failure> failures,
         CancellationToken cancellationToken)
     {
+        IChannel? channel = channels.For(destination.Kind);
+        if (channel?.Fingerprint(destination) is { } fingerprint
+            && !await IsVerifiedAsync(
+                route,
+                destination,
+                fingerprint,
+                cancellationToken))
+        {
+            await HoldBackAsync(
+                route,
+                destination,
+                kind,
+                count,
+                version,
+                state,
+                now,
+                tally,
+                failures,
+                cancellationToken);
+            return;
+        }
+
         ChannelState window = now - state.WindowStart >= TimeSpan.FromHours(24)
             ? state with { WindowStart = now, WindowCount = 0 }
             : state;
@@ -448,6 +470,31 @@ public sealed partial class NotificationService(
                 "The daily limit for destination {Destination} of route {Route} was reached.",
                 destination.Id,
                 route.Key);
+            return;
+        }
+
+        (bool taken, bool first) = await TakeBudgetAsync(
+            route,
+            destination,
+            now,
+            cancellationToken);
+        if (!taken)
+        {
+            if (first)
+            {
+                await Record(
+                    route,
+                    destination,
+                    kind,
+                    count,
+                    new SendResult(
+                        DeliveryStatus.Skipped,
+                        BudgetText),
+                    now,
+                    cancellationToken);
+                tally.Add(DeliveryStatus.Skipped);
+            }
+
             return;
         }
 
@@ -472,7 +519,6 @@ public sealed partial class NotificationService(
         }
 
         SendResult result;
-        IChannel? channel = channels.For(destination.Kind);
         if (channel is null)
         {
             result = SendResult.Refused(
@@ -526,6 +572,151 @@ public sealed partial class NotificationService(
                     destination.Id,
                     result.Detail));
         }
+    }
+
+    private const string BudgetText =
+        "The limit of messages a day to this destination was reached, so " +
+        "nothing more goes to it until tomorrow.";
+
+    private const string UnverifiedText =
+        "This address has not passed a test since it was set, so nothing was " +
+        "sent to it and no token went with it. Open Who is told in the " +
+        "console and press Test on it.";
+
+    private async Task<bool> IsVerifiedAsync(
+        RouteRecord route,
+        RouteDestination destination,
+        string fingerprint,
+        CancellationToken cancellationToken)
+    {
+        StoredState? test = await store.ReadStateAsync(
+            route.Key,
+            destination.Id,
+            MessageKinds.Test,
+            cancellationToken);
+        return test is not null
+            && test.State.LastStatus == DeliveryStatus.Accepted
+            && test.State.Covered.Contains(fingerprint, StringComparer.Ordinal);
+    }
+
+    // Says once, and then only to the operators once an hour, that a
+    // destination that must be tested has not been.
+    private async Task HoldBackAsync(
+        RouteRecord route,
+        RouteDestination destination,
+        string kind,
+        int count,
+        string? version,
+        ChannelState state,
+        DateTimeOffset now,
+        Tally tally,
+        List<Failure> failures,
+        CancellationToken cancellationToken)
+    {
+        if (state.LastStatus != DeliveryStatus.Unverified)
+        {
+            string? held = await store.WriteStateAsync(
+                route.Key,
+                destination.Id,
+                kind,
+                state with
+                {
+                    LastAttemptAt = now,
+                    LastStatus = DeliveryStatus.Unverified,
+                },
+                version,
+                cancellationToken);
+            if (held is null)
+            {
+                return;
+            }
+
+            await Record(
+                route,
+                destination,
+                kind,
+                count,
+                SendResult.Refused(UnverifiedText),
+                now,
+                cancellationToken);
+            tally.Add(DeliveryStatus.Refused);
+        }
+
+        failures.Add(
+            new Failure(
+                route.Key,
+                route.Name,
+                destination.Id,
+                UnverifiedText));
+    }
+
+    // One count of everything a destination is sent in a day, tests included,
+    // taken before the send and only if nobody else changed it first. The
+    // second value says that this refusal is the first of the window, so it
+    // is written down once and not every sweep.
+    private async Task<(bool Taken, bool First)> TakeBudgetAsync(
+        RouteRecord route,
+        RouteDestination destination,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            StoredState? stored = await store.ReadStateAsync(
+                route.Key,
+                destination.Id,
+                MessageKinds.Budget,
+                cancellationToken);
+            ChannelState current = stored?.State ?? ChannelState.Empty;
+            ChannelState window = now - current.WindowStart
+                >= TimeSpan.FromHours(24)
+                ? current with
+                {
+                    WindowStart = now,
+                    WindowCount = 0,
+                    LastStatus = string.Empty,
+                }
+                : current;
+            if (window.WindowCount >= NotifierLimits.DestinationDailyLimit)
+            {
+                if (window.LastStatus == DeliveryStatus.Skipped)
+                {
+                    return (false, false);
+                }
+
+                string? marked = await store.WriteStateAsync(
+                    route.Key,
+                    destination.Id,
+                    MessageKinds.Budget,
+                    window with { LastStatus = DeliveryStatus.Skipped },
+                    stored?.Version,
+                    cancellationToken);
+                if (marked is null)
+                {
+                    continue;
+                }
+
+                logger.LogWarning(
+                    "The daily limit for destination {Destination} of route {Route} was reached.",
+                    destination.Id,
+                    route.Key);
+                return (false, true);
+            }
+
+            string? taken = await store.WriteStateAsync(
+                route.Key,
+                destination.Id,
+                MessageKinds.Budget,
+                window with { WindowCount = window.WindowCount + 1 },
+                stored?.Version,
+                cancellationToken);
+            if (taken is not null)
+            {
+                return (true, false);
+            }
+        }
+
+        return (false, false);
     }
 
     private Task Record(
@@ -604,6 +795,24 @@ public sealed partial class NotificationService(
             return;
         }
 
+        (bool taken, _) = await TakeBudgetAsync(
+            route,
+            destination,
+            now,
+            cancellationToken);
+        if (!taken)
+        {
+            await Record(
+                route,
+                destination,
+                MessageKinds.Test,
+                1,
+                SendResult.Refused(BudgetText),
+                now,
+                cancellationToken);
+            return;
+        }
+
         string? reserved = await store.WriteStateAsync(
             route.Key,
             destination.Id,
@@ -650,6 +859,9 @@ public sealed partial class NotificationService(
             }
         }
 
+        // A pass is bound to the address that was tested. Any other result,
+        // or a change of address, means routine messages wait for a new test.
+        string? fingerprint = channel?.Fingerprint(destination);
         await store.WriteStateAsync(
             route.Key,
             destination.Id,
@@ -661,6 +873,10 @@ public sealed partial class NotificationService(
                 LastSentAt = result.Status == DeliveryStatus.Accepted
                     ? now
                     : state.LastSentAt,
+                Covered = fingerprint is not null
+                    && result.Status == DeliveryStatus.Accepted
+                        ? [fingerprint]
+                        : [],
             },
             reserved,
             cancellationToken);

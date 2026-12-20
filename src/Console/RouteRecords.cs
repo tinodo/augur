@@ -343,11 +343,13 @@ public static class RouteValidator
                 "minutes.");
         }
 
-        if (route.EscalationMinutes is < 60 or > 43_200)
+        // A proposal lives at most 24 hours, so a longer wait could never
+        // end in the backup being told.
+        if (route.EscalationMinutes is < 60 or > 1_380)
         {
             return (null,
-                $"Route '{route.Key}': the escalation period is 60 to " +
-                "43200 minutes.");
+                $"Route '{route.Key}': the backup is asked after 60 to " +
+                "1380 minutes, because a request expires after 24 hours.");
         }
 
         (string[]? users, string userProblem) = Guids(

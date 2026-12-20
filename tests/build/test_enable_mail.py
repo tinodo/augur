@@ -19,6 +19,8 @@ CLIENT = "22222222" + "-2222-4222-8222-" + "222222222222"
 PRINCIPAL = "33333333" + "-3333-4333-8333-" + "333333333333"
 TOKEN = "eyJhbGciOiJub25lIn0." + "eyJzdWIiOiJ0ZXN0In0." + "c2lnbmF0dXJl"
 SENDER = "augur-notifier" + "@" + "lab.example"
+SCOPE = "Augur sender mailbox ab12cd34"
+RULE = "Augur sender ab12cd34: only to allowed domains"
 NOT_FOUND = {"error": {"code": "NotFound", "message": "The operation couldn't be performed because the object couldn't be found on this server."}}
 
 
@@ -31,13 +33,21 @@ class World:
 
     def __init__(self) -> None:
         self.mailbox = False
+        self.mailbox_kind = "SharedMailbox"
+        self.mailbox_primary = SENDER
+        self.sign_in_enabled = False
         self.pointer = False
-        self.scope: str | None = None
+        self.scopes: dict[str, str] = {}
         self.assignments: list[dict[str, Any]] = []
-        self.rule: dict[str, Any] | None = None
+        self.rules: dict[str, dict[str, Any]] = {}
+        self.new_rule_mode = "Enforce"
         self.consents: list[dict[str, Any]] = []
         self.sent: list[tuple[str, dict[str, Any]]] = []
         self.asked: list[str] = []
+
+    @property
+    def rule(self) -> dict[str, Any] | None:
+        return self.rules.get(RULE)
 
     def az(self, args: list[str]) -> tuple[int, str, str]:
         if args[:2] == ["account", "show"]:
@@ -59,41 +69,57 @@ class World:
         if "/servicePrincipals/" in url:
             return reply(200, {"value": self.consents})
         if "/users/" in url:
-            return reply(200, {"accountEnabled": False}) if self.mailbox else reply(404, NOT_FOUND)
+            return reply(200, {"accountEnabled": self.sign_in_enabled}) if self.mailbox else reply(404, NOT_FOUND)
         return reply(404, NOT_FOUND)
 
     def exchange(self, cmdlet: str, parameters: dict[str, Any]):
         self.asked.append(cmdlet)
         if cmdlet == "Get-Mailbox":
-            return reply(200, {"value": [{"Alias": "x"}]}) if self.mailbox else reply(400, NOT_FOUND)
+            if not self.mailbox:
+                return reply(400, NOT_FOUND)
+            return reply(200, {"value": [{"Alias": "x", "RecipientTypeDetails": self.mailbox_kind, "PrimarySmtpAddress": self.mailbox_primary}]})
         if cmdlet == "Get-ServicePrincipal":
             return reply(200, {"value": [{"AppId": CLIENT}]}) if self.pointer else reply(400, NOT_FOUND)
         if cmdlet == "Get-ManagementScope":
-            if self.scope is None:
-                return reply(400, NOT_FOUND)
-            return reply(200, {"value": [{"RecipientFilter": f"({self.scope})"}]})
+            found = self.scopes.get(parameters["Identity"])
+            return reply(200, {"value": [{"RecipientFilter": f"({found})"}]}) if found is not None else reply(400, NOT_FOUND)
         if cmdlet == "Get-ManagementRoleAssignment":
             return reply(200, {"value": self.assignments})
         if cmdlet == "Test-ServicePrincipalAuthorization":
             inside = parameters["Resource"].startswith("augur-notifier@")
             return reply(200, {"value": [{"RoleName": "Application Mail.Send", "InScope": inside}]})
         if cmdlet == "Get-TransportRule":
-            return reply(200, {"value": [self.rule]}) if self.rule else reply(400, NOT_FOUND)
+            found_rule = self.rules.get(parameters["Identity"])
+            return reply(200, {"value": [found_rule]}) if found_rule else reply(400, NOT_FOUND)
         self.sent.append((cmdlet, parameters))
         if cmdlet == "New-Mailbox":
             self.mailbox = True
         elif cmdlet == "New-ServicePrincipal":
             self.pointer = True
         elif cmdlet == "New-ManagementScope":
-            self.scope = parameters["RecipientRestrictionFilter"]
+            self.scopes[parameters["Name"]] = parameters["RecipientRestrictionFilter"]
+        elif cmdlet == "Set-ManagementScope":
+            self.scopes[parameters["Identity"]] = parameters["RecipientRestrictionFilter"]
         elif cmdlet == "New-ManagementRoleAssignment":
             self.assignments.append({"Role": parameters["Role"], "CustomResourceScope": parameters["CustomResourceScope"], "RoleAssigneeType": "ServicePrincipal"})
-        elif cmdlet in ("New-TransportRule", "Set-TransportRule"):
-            self.rule = {
+        elif cmdlet == "New-TransportRule":
+            self.rules[parameters["Name"]] = {
                 "State": "Enabled",
+                "Mode": self.new_rule_mode,
                 "From": [parameters["From"]],
                 "ExceptIfRecipientDomainIs": parameters["ExceptIfRecipientDomainIs"],
+                "RejectMessageReasonText": parameters["RejectMessageReasonText"],
+                "RejectMessageEnhancedStatusCode": parameters["RejectMessageEnhancedStatusCode"],
             }
+        elif cmdlet == "Set-TransportRule":
+            live = self.rules[parameters["Identity"]]
+            for key, value in parameters.items():
+                if key == "Identity":
+                    continue
+                if value is None:
+                    live.pop(key, None)
+                else:
+                    live[key] = [value] if key == "From" else value
         return reply(200, {"value": []})
 
 
@@ -148,22 +174,26 @@ class EnableMailTests(unittest.TestCase):
                 "New-Mailbox",
                 "New-ServicePrincipal",
                 "New-ManagementScope",
-                "New-ManagementRoleAssignment",
                 "New-TransportRule",
+                "New-ManagementRoleAssignment",
             ],
         )
         sent = dict(world.sent)
         self.assertEqual(sent["New-Mailbox"]["Shared"], True)
         self.assertEqual(sent["New-Mailbox"]["PrimarySmtpAddress"], SENDER)
         self.assertEqual(sent["New-ServicePrincipal"], {"AppId": CLIENT, "ObjectId": PRINCIPAL, "DisplayName": "id-augur-notifier-ab12cd34"})
+        self.assertEqual(sent["New-ManagementScope"]["Name"], SCOPE)
         self.assertEqual(sent["New-ManagementScope"]["RecipientRestrictionFilter"], f"PrimarySmtpAddress -eq '{SENDER}'")
         self.assertEqual(
             sent["New-ManagementRoleAssignment"],
-            {"App": PRINCIPAL, "Role": "Application Mail.Send", "CustomResourceScope": "Augur sender mailbox"},
+            {"App": PRINCIPAL, "Role": "Application Mail.Send", "CustomResourceScope": SCOPE},
         )
+        self.assertEqual(sent["New-TransportRule"]["Name"], RULE)
         self.assertEqual(sent["New-TransportRule"]["From"], SENDER)
         self.assertEqual(sent["New-TransportRule"]["ExceptIfRecipientDomainIs"], ["lab.example", "other.example"])
         self.assertEqual(sent["New-TransportRule"]["RejectMessageEnhancedStatusCode"], "5.7.1")
+        self.assertEqual(sent["New-TransportRule"]["Mode"], "Enforce")
+        self.assertEqual(sent["New-TransportRule"]["Priority"], 0)
         self.assertEqual(code, 0, text)
         self.assertIn("enable_autopilot.py --mail-sender " + SENDER, text)
         self.assertNotIn(TOKEN, text)
@@ -190,6 +220,119 @@ class EnableMailTests(unittest.TestCase):
 
         self.assertEqual([name for name, _ in world.sent], ["Set-TransportRule"])
         self.assertEqual(world.rule["ExceptIfRecipientDomainIs"], ["lab.example", "other.example"])
+
+    def test_a_rule_that_only_audits_is_put_in_enforcement_mode(self) -> None:
+        world = World()
+        run(world, "apply", *COMMON, "--apply")
+        assert world.rule is not None
+        world.rule["Mode"] = "Audit"
+        world.sent.clear()
+
+        code, text = run(world, "apply", *COMMON, "--apply")
+
+        self.assertIn("does not stop mail", text)
+        self.assertEqual([name for name, _ in world.sent], ["Set-TransportRule"])
+        self.assertEqual(world.rule["Mode"], "Enforce")
+        self.assertEqual(code, 0, text)
+
+    def test_a_rule_with_another_exception_loses_it(self) -> None:
+        world = World()
+        run(world, "apply", *COMMON, "--apply")
+        assert world.rule is not None
+        world.rule["ExceptIfSentTo"] = ["somebody"]
+        world.rule["ExceptIfFromScope"] = "InOrganization"
+        world.sent.clear()
+
+        code, text = run(world, "apply", *COMMON, "--apply")
+
+        self.assertIn("other exceptions (ExceptIfFromScope, ExceptIfSentTo)", text)
+        self.assertEqual([name for name, _ in world.sent], ["Set-TransportRule"])
+        self.assertNotIn("ExceptIfSentTo", world.rule)
+        self.assertNotIn("ExceptIfFromScope", world.rule)
+        self.assertEqual(code, 0, text)
+
+    def test_a_rule_that_does_not_reject_is_corrected(self) -> None:
+        world = World()
+        run(world, "apply", *COMMON, "--apply")
+        assert world.rule is not None
+        world.rule.pop("RejectMessageReasonText")
+        world.sent.clear()
+
+        run(world, "apply", *COMMON, "--apply")
+
+        self.assertEqual([name for name, _ in world.sent], ["Set-TransportRule"])
+        self.assertIn("RejectMessageReasonText", world.rule)
+
+    def test_a_rule_that_is_switched_off_stops_everything_before_any_change(self) -> None:
+        world = World()
+        run(world, "apply", *COMMON, "--apply")
+        assert world.rule is not None
+        world.rule["State"] = "Disabled"
+        world.assignments.clear()
+        world.sent.clear()
+
+        code, text = run(world, "apply", *COMMON, "--apply")
+
+        self.assertEqual(code, 1)
+        self.assertEqual(world.sent, [])
+        self.assertIn("THE RULE IS NOT ENABLED", text)
+        self.assertIn("Nothing was changed", text)
+
+    def test_the_right_to_send_is_not_granted_while_the_rule_is_not_in_force(self) -> None:
+        world = World()
+        world.new_rule_mode = "Audit"
+
+        code, text = run(world, "apply", *COMMON, "--apply")
+
+        self.assertEqual(code, 1)
+        self.assertNotIn("New-ManagementRoleAssignment", [name for name, _ in world.sent])
+        self.assertEqual(world.assignments, [])
+        self.assertIn("New-TransportRule", [name for name, _ in world.sent])
+
+    def test_a_mailbox_that_is_not_the_shared_one_is_never_taken_for_it(self) -> None:
+        for kind, primary in (("UserMailbox", SENDER), ("SharedMailbox", "someone.else" + "@" + "lab.example")):
+            world = World()
+            world.mailbox, world.mailbox_kind, world.mailbox_primary = True, kind, primary
+
+            code, text = run(world, "apply", *COMMON, "--apply")
+
+            self.assertEqual(code, 1, text)
+            self.assertEqual(world.sent, [])
+            self.assertIn("not a shared mailbox with the address " + SENDER, text)
+            self.assertIn("Nothing was changed", text)
+
+    def test_a_sign_in_that_is_not_blocked_stops_everything_before_any_change(self) -> None:
+        world = World()
+        world.mailbox, world.sign_in_enabled = True, True
+
+        code, text = run(world, "apply", *COMMON, "--apply")
+
+        self.assertEqual(code, 1)
+        self.assertEqual(world.sent, [])
+        self.assertIn("accountEnabled is TRUE", text)
+
+    def test_another_deployments_scope_and_rule_are_never_touched(self) -> None:
+        world = World()
+        other_scope = "Augur sender mailbox zz99zz99"
+        other_rule = "Augur sender zz99zz99: only to allowed domains"
+        other_sender = "first" + "@" + "lab.example"
+        world.scopes[other_scope] = f"PrimarySmtpAddress -eq '{other_sender}'"
+        world.rules[other_rule] = {
+            "State": "Enabled",
+            "Mode": "Enforce",
+            "From": [other_sender],
+            "ExceptIfRecipientDomainIs": ["first.example"],
+            "RejectMessageReasonText": MAIL.REJECT_TEXT,
+            "RejectMessageEnhancedStatusCode": "5.7.1",
+        }
+        before = json.dumps([world.scopes[other_scope], world.rules[other_rule]], sort_keys=True)
+
+        code, text = run(world, "apply", *COMMON, "--apply")
+
+        self.assertEqual(code, 0, text)
+        self.assertEqual(before, json.dumps([world.scopes[other_scope], world.rules[other_rule]], sort_keys=True))
+        self.assertIn(SCOPE, world.scopes)
+        self.assertIn(RULE, world.rules)
 
     def test_an_identity_with_a_stray_role_stops_everything_before_any_change(self) -> None:
         world = World()

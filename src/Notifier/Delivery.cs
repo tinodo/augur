@@ -29,6 +29,11 @@ public static class DeliveryStatus
 
     // An attempt that began and has not reported back.
     public const string Sending = "sending";
+
+    // Only ever kept as the state of a kind of message, never shown as a
+    // result: a destination that must pass a test first has not done so, so
+    // nothing is sent to it and the next sweep looks again.
+    public const string Unverified = "unverified";
 }
 
 public sealed record DeliveryRecord(

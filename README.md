@@ -119,11 +119,15 @@ every five minutes and sends:
 - a message to the team's destinations when changes wait: the first one when
   work appears, then at most one per period the route sets;
 - a reminder to the team's backup when nobody has answered within the
-  escalation period;
+  escalation period, which is shorter than the 24 hours a request lives (60 to
+  1380 minutes, 480 by default);
 - a notice when a change expires without a decision (nothing was created) and
   when an approved change was carried out;
 - to the team named `operators`, a message about work that no team owns and
   about messages that could not be delivered.
+
+A destination gets at most 48 messages a day, tests included, so a fault can
+never flood anyone.
 
 Every message is recorded and shown in the console under **Who is told and who
 approves**, in **Messages sent**. Press **Test** next to a destination to send
@@ -139,9 +143,15 @@ python iac/runtime/enable_mail.py apply --resource-group <group> --mail-domain <
 
 That creates the mailbox, gives the Notifier the one Exchange right to send as
 it (`Application Mail.Send`, limited to that mailbox) and adds a mail-flow rule
-that rejects mail from the mailbox to any domain you did not list. Then run
-`enable_autopilot.py` again with the `--mail-sender` it prints and the same
-`--mail-domain` values.
+that rejects mail from the mailbox to any domain you did not list. The rule is
+put in place before the right to send is granted, and the tool stops, changing
+nothing, when the address is a mailbox that is not the shared one, when the
+mailbox's sign-in is not blocked or when the rule is switched off. Names in
+Exchange are tenant-wide, so the scope and the rule carry this deployment's
+suffix. The Notifier sends every message to one recipient, which matters
+because Exchange treats a rule's exception as met when any recipient of a
+message is on the list. Then run `enable_autopilot.py` again with the
+`--mail-sender` it prints and the same `--mail-domain` values.
 
 **Teams** needs no app and no bot. An ordinary Teams user creates a Workflows
 webhook for a channel or chat (the template that posts a message when a
@@ -149,9 +159,12 @@ webhook request is received) and sets who can start it to the Notifier as a
 specific user, never to anyone in the tenant. An operator adds the flow's
 exact host with `--teams-host`, pastes the address into the route without any
 `sig=` part, and presses **Test**. The test first proves that the flow refuses
-a caller with no token, and only then sends the Notifier's own token. A
-webhook card cannot be updated or withdrawn, and the flow belongs to the person
-who created it, so give it a co-owner.
+a caller with no token, and only then sends the Notifier's own token. Nothing
+goes to a Teams address, and no token with it, until that address has passed a
+test, and changing the address means testing again. The test cannot show who
+else in your tenant may start the flow: that is the "specific users" setting you
+make in the flow. A webhook card cannot be updated or withdrawn, and the flow
+belongs to the person who created it, so give it a co-owner.
 
 ## Observe the running system
 

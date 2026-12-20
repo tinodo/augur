@@ -42,19 +42,74 @@ class NotifierInfrastructureTests(unittest.TestCase):
         self.assertIn("'augur-notifier-requests'", MAIN)
         self.assertIn("'augur-notifier-requests-poison'", MAIN)
 
-    def test_only_the_notifier_identity_can_write_the_notifiers_code(self) -> None:
+    def test_only_the_notifier_identity_can_write_its_code_and_its_hosts_state(self) -> None:
+        self.assertIn(
+            "var notifierOwnContainers = [\n  notifierPackageContainerName\n  'azure-webjobs-hosts'\n  'azure-webjobs-secrets'\n]",
+            NOTIFIER,
+        )
         block = re.search(
-            r"resource notifierPackageRole .*?\n\}\n",
+            r"resource notifierOwnContainerRoles .*?\n\]\n",
             NOTIFIER,
             re.DOTALL,
         )
         self.assertIsNotNone(block)
         assert block is not None
-        self.assertIn("scope: notifierPackageContainer", block.group(0))
+        self.assertIn("scope: notifierOwnContainer[index]", block.group(0))
         self.assertIn("principalId: notifierIdentity.properties.principalId", block.group(0))
         self.assertIn("storageBlobDataOwnerRoleId", block.group(0))
-        for other in ("augurIdentity.properties.principalId", "handsIdentity"):
+        for other in ("augurIdentity", "handsIdentity"):
             self.assertNotIn(other, block.group(0))
+
+    def test_it_shares_no_identity_with_any_other_worker(self) -> None:
+        text = code(NOTIFIER)
+        # The shared runtime identity can write the other workers' code and
+        # their queues. The Notifier neither runs as it nor is read through it.
+        self.assertNotIn("augurIdentity", text)
+        self.assertNotIn("id-augur-runtime", text)
+        self.assertNotIn("handsIdentity", text)
+        identities = re.search(r"managedIdentities: \{.*?\n    \}\n", text, re.DOTALL)
+        self.assertIsNotNone(identities)
+        assert identities is not None
+        self.assertEqual(
+            re.findall(r"^\s+(\w+)\.id$", identities.group(0), re.MULTILINE),
+            ["notifierIdentity"],
+        )
+        settings = re.search(r"var notifierSettings = \{(?P<body>.*?)\n\}\n", text, re.DOTALL)
+        assert settings is not None
+        self.assertIn("AzureWebJobsStorage__clientId: notifierIdentity.properties.clientId", settings.group("body"))
+        self.assertIn(
+            "APPLICATIONINSIGHTS_AUTHENTICATION_STRING: 'ClientId=${notifierIdentity.properties.clientId};Authorization=AAD'",
+            settings.group("body"),
+        )
+        # Its host keeps its state in the blob-only account, in containers that
+        # only it can write, and so needs no queue or table of the shared one.
+        self.assertIn(
+            "AzureWebJobsStorage__blobServiceUri: packageStorage.properties.primaryEndpoints.blob",
+            settings.group("body"),
+        )
+        self.assertNotIn("AzureWebJobsStorage__queueServiceUri", settings.group("body"))
+        self.assertNotIn("AzureWebJobsStorage__tableServiceUri", settings.group("body"))
+
+    def test_it_may_publish_telemetry_and_nothing_else_in_application_insights(self) -> None:
+        block = re.search(r"resource notifierTelemetryRole .*?\n\}\n", NOTIFIER, re.DOTALL)
+        self.assertIsNotNone(block)
+        assert block is not None
+        self.assertIn("scope: augurApplicationInsights", block.group(0))
+        self.assertIn("monitoringMetricsPublisherRoleId", block.group(0))
+        self.assertIn("principalId: notifierIdentity.properties.principalId", block.group(0))
+
+    def test_microsoft_graph_is_named_for_each_cloud_and_never_taken_from_azure_ad_graph(self) -> None:
+        text = code(NOTIFIER)
+        # environment().graph is Azure AD Graph, a different service.
+        self.assertNotIn("environment().graph", text)
+        for endpoint in (
+            "AzureCloud: 'https://graph.microsoft.com/'",
+            "AzureUSGovernment: 'https://graph.microsoft.us/'",
+            "AzureChinaCloud: 'https://microsoftgraph.chinacloudapi.cn/'",
+        ):
+            self.assertIn(endpoint, text)
+        self.assertIn("Notifier__GraphEndpoint: graphEndpoint", text)
+        self.assertIn("Notifier__GraphScope: '${graphEndpoint}.default'", text)
 
     def test_every_role_is_scoped_to_one_container_or_queue_and_never_to_azure(self) -> None:
         text = code(NOTIFIER)
@@ -63,7 +118,8 @@ class NotifierInfrastructureTests(unittest.TestCase):
             sorted(set(scopes)),
             sorted(
                 {
-                    "notifierPackageContainer",
+                    "augurApplicationInsights",
+                    "notifierOwnContainer[index]",
                     "proposalContainer[index]",
                     "decisionContainer[index]",
                     "notificationContainer[index]",
@@ -72,7 +128,8 @@ class NotifierInfrastructureTests(unittest.TestCase):
             ),
         )
         # No role definition of its own, and no role that writes or reads Azure:
-        # the four storage roles below are the only ones it can be given.
+        # the storage roles and the one that publishes telemetry are the only
+        # ones it can be given.
         self.assertNotIn("Microsoft.Authorization/roleDefinitions@", text)
         self.assertEqual(
             re.findall(r"^param (\w+RoleId) string$", text, re.MULTILINE),
@@ -81,6 +138,7 @@ class NotifierInfrastructureTests(unittest.TestCase):
                 "storageBlobDataReaderRoleId",
                 "storageBlobDataContributorRoleId",
                 "storageQueueDataContributorRoleId",
+                "monitoringMetricsPublisherRoleId",
             ],
         )
         self.assertNotIn("scope: resourceGroup()", text)
@@ -116,8 +174,6 @@ class NotifierInfrastructureTests(unittest.TestCase):
                 "AzureWebJobsStorage__credential",
                 "AzureWebJobsStorage__clientId",
                 "AzureWebJobsStorage__blobServiceUri",
-                "AzureWebJobsStorage__queueServiceUri",
-                "AzureWebJobsStorage__tableServiceUri",
                 "APPLICATIONINSIGHTS_AUTHENTICATION_STRING",
                 "APPLICATIONINSIGHTS_CONNECTION_STRING",
                 "Runtime__Product",

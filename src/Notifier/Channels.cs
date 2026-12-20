@@ -21,6 +21,11 @@ public interface IChannel
 
     bool Ready { get; }
 
+    // What a passed test is tied to, or null when routine messages need no
+    // test first. A destination whose fingerprint has not passed a test gets
+    // nothing, and changing the address changes the fingerprint.
+    string? Fingerprint(RouteDestination destination);
+
     Task<SendResult> SendAsync(
         RouteDestination destination,
         NotificationMessage message,
@@ -45,6 +50,11 @@ public sealed class MailChannel(
     public string Kind => "email";
 
     public bool Ready => options.MailReady;
+
+    public string? Fingerprint(RouteDestination destination)
+    {
+        return null;
+    }
 
     public static bool TryRecipient(
         string? value,
@@ -222,6 +232,22 @@ public sealed class TeamsChannel(
     public string Kind => "teams";
 
     public bool Ready => options.TeamsReady;
+
+    // The token only ever goes to a flow that refused a call without one, and
+    // only to the address that was tested.
+    public string? Fingerprint(RouteDestination destination)
+    {
+        return TeamsEndpoint.TryValidate(
+            destination.Address,
+            options.TeamsHosts,
+            out Uri? endpoint,
+            out _)
+                ? "teams:" + Convert.ToHexStringLower(
+                    System.Security.Cryptography.SHA256.HashData(
+                        System.Text.Encoding.UTF8.GetBytes(
+                            endpoint!.AbsoluteUri)))[..24]
+                : null;
+    }
 
     public async Task<SendResult> TestAsync(
         RouteDestination destination,

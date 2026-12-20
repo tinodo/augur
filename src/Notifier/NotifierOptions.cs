@@ -112,9 +112,12 @@ public static class NotifierLimits
     public static readonly TimeSpan RetryAfterFailure =
         TimeSpan.FromMinutes(15);
 
-    // Nobody is flooded: a destination gets at most this many messages in a
-    // day, whatever else happens.
+    // Nobody is flooded: a destination gets at most this many messages of
+    // one kind in a day, and at most DestinationDailyLimit of all kinds and
+    // tests together, whatever else happens.
     public const int DailyLimit = 24;
+
+    public const int DestinationDailyLimit = 48;
 
     public const int ProposalLimit = 200;
 

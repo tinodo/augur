@@ -20,6 +20,9 @@ public static class MessageKinds
     public const string Unowned = "unowned";
     public const string Failure = "failure";
     public const string Test = "test";
+
+    // Not a message: the key of a destination's count for the day.
+    public const string Budget = "budget";
 }
 
 public static class Messages

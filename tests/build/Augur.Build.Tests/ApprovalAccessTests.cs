@@ -150,7 +150,7 @@ public sealed class RouteRecordTests
             [],
             policy,
             1440,
-            2880);
+            720);
     }
 
     private static RouteDocument Document(
@@ -372,7 +372,7 @@ public sealed class ApprovalNominationTests
             [],
             policy,
             1440,
-            2880);
+            720);
         return new RouteDocument(
             1,
             DateTimeOffset.UnixEpoch,
@@ -1122,7 +1122,7 @@ public sealed class ApprovalFlowTests
                 [],
                 ApprovalPolicies.WriteAccess,
                 1440,
-                2880)],
+                720)],
             [new Declaration(
                 RuntimeFixtures.ResourceGroupId,
                 "payments",
@@ -1150,7 +1150,7 @@ public sealed class ApprovalFlowTests
                     [],
                     ApprovalPolicies.WriteAccess,
                     1440,
-                    2880),
+                    720),
             ],
             Declarations =
             [

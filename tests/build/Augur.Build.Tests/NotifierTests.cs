@@ -80,8 +80,11 @@ internal sealed class MemoryDeliveryStore : IDeliveryStore
 
     public NotifierIdentity? Identity { get; private set; }
 
-    // Makes the next writes fail the way a lost race does.
+    // Makes the next writes fail the way a lost race does: those of a
+    // message's reservation, and separately those of a day's count.
     public int Conflicts { get; set; }
+
+    public int BudgetConflicts { get; set; }
 
     public Task<StoredState?> ReadStateAsync(
         string route,
@@ -105,7 +108,13 @@ internal sealed class MemoryDeliveryStore : IDeliveryStore
         string? version,
         CancellationToken cancellationToken)
     {
-        if (Conflicts > 0)
+        if (kind == MessageKinds.Budget && BudgetConflicts > 0)
+        {
+            BudgetConflicts--;
+            return Task.FromResult<string?>(null);
+        }
+
+        if (kind != MessageKinds.Budget && Conflicts > 0)
         {
             Conflicts--;
             return Task.FromResult<string?>(null);
@@ -167,6 +176,14 @@ internal sealed class FakeChannel(string kind) : IChannel
     public string Kind => kind;
 
     public bool Ready => true;
+
+    // Null, like mail: no test is needed before routine messages.
+    public Func<RouteDestination, string?> Fingerprinter { get; set; } = _ => null;
+
+    public string? Fingerprint(RouteDestination destination)
+    {
+        return Fingerprinter(destination);
+    }
 
     public List<(RouteDestination Destination, NotificationMessage Message)> Sent { get; } = [];
 
@@ -513,6 +530,28 @@ public sealed class NotificationServiceTests
     }
 
     [Fact]
+    public async Task ALostRaceForTheDaysCountIsTakenAgainButNeverMoreThanThreeTimes()
+    {
+        var again = new Rig(
+            Document([Route()], RuntimeFixtures.ResourceGroupId),
+            Item("one"));
+        again.Store.BudgetConflicts = 2;
+
+        await again.Service.SweepAsync(default);
+
+        Assert.Single(again.Mail.Sent);
+
+        var never = new Rig(
+            Document([Route()], RuntimeFixtures.ResourceGroupId),
+            Item("one"));
+        never.Store.BudgetConflicts = 3;
+
+        await never.Service.SweepAsync(default);
+
+        Assert.Empty(never.Mail.Sent);
+    }
+
+    [Fact]
     public async Task NoDestinationGetsMoreThanTheDailyLimitOfAKindOfMessage()
     {
         var rig = new Rig(
@@ -531,6 +570,122 @@ public sealed class NotificationServiceTests
 
         Assert.Equal(NotifierLimits.DailyLimit, rig.Mail.Sent.Count);
     }
+
+    [Fact]
+    public async Task AllKindsOfMessageAndTestsShareOneDailyCountPerDestination()
+    {
+        var rig = new Rig(
+            Document([Route()], RuntimeFixtures.ResourceGroupId));
+        string[] kinds =
+        [
+            MessageKinds.Digest,
+            MessageKinds.Expiry,
+            MessageKinds.Outcome,
+        ];
+
+        for (int index = 0; index < 30; index++)
+        {
+            rig.Work.Items =
+            [
+                .. rig.Work.Items,
+                Item("expired-" + index, WorkState.Expired, ageHours: 25),
+                Item("done-" + index, WorkState.Applied, finished: Start),
+                Item("waiting-" + index),
+            ];
+            await rig.Service.SweepAsync(default);
+            rig.After(TimeSpan.FromMinutes(20));
+            await rig.Service.HandleRequestAsync(
+                """{"kind":"test","route":"payments","destination":"lead"}""",
+                default);
+        }
+
+        int sent = rig.Mail.Sent.Count + rig.Mail.Tested.Count;
+        Assert.Equal(NotifierLimits.DestinationDailyLimit, sent);
+        Assert.Contains(
+            rig.Store.Records,
+            record => record.Detail.Contains(
+                "limit of messages a day",
+                StringComparison.Ordinal));
+        Assert.True(
+            rig.Store.Records.Count(
+                record => record.Status == DeliveryStatus.Skipped) <= 1);
+        Assert.All(
+            rig.Mail.Sent,
+            sentMessage => Assert.Contains(sentMessage.Message.Kind, kinds));
+
+        rig.After(TimeSpan.FromHours(25));
+        await rig.Service.HandleRequestAsync(
+            """{"kind":"test","route":"payments","destination":"lead"}""",
+            default);
+
+        Assert.Equal(sent + 1, rig.Mail.Sent.Count + rig.Mail.Tested.Count);
+    }
+
+    [Fact]
+    public async Task TeamsGetsNothingUntilTheAddressHasPassedATestAndNeverAfterItChanges()
+    {
+        var rig = new Rig(
+            Document(
+                [Route(primary: [new RouteDestination("hook", "teams", "address-one")])],
+                RuntimeFixtures.ResourceGroupId),
+            Item("one"));
+        rig.Teams.Fingerprinter = destination => "print:" + destination.Address;
+
+        await rig.Service.SweepAsync(default);
+        await rig.Service.SweepAsync(default);
+        rig.After(TimeSpan.FromMinutes(5));
+        await rig.Service.SweepAsync(default);
+
+        Assert.Empty(rig.Teams.Sent);
+        DeliveryRecord held = Assert.Single(rig.Store.Records);
+        Assert.Equal(DeliveryStatus.Refused, held.Status);
+        Assert.Contains("has not passed a test", held.Detail);
+
+        await rig.Service.HandleRequestAsync(
+            """{"kind":"test","route":"payments","destination":"hook"}""",
+            default);
+        await rig.Service.SweepAsync(default);
+
+        Assert.Single(rig.Teams.Tested);
+        Assert.Single(rig.Teams.Sent);
+
+        rig.Routes.Document = Document(
+            [Route(primary: [new RouteDestination("hook", "teams", "address-two")])],
+            RuntimeFixtures.ResourceGroupId);
+        rig.Work.Items = [Item("two", ageHours: 0.5), Item("one")];
+        rig.After(TimeSpan.FromHours(25));
+        await rig.Service.SweepAsync(default);
+
+        Assert.Single(rig.Teams.Sent);
+
+        rig.Teams.Result = () => new SendResult(DeliveryStatus.Failed, "no");
+        rig.Routes.Document = Document(
+            [Route(primary: [new RouteDestination("hook", "teams", "address-one")])],
+            RuntimeFixtures.ResourceGroupId);
+        rig.After(TimeSpan.FromMinutes(31));
+        await rig.Service.HandleRequestAsync(
+            """{"kind":"test","route":"payments","destination":"hook"}""",
+            default);
+        rig.Teams.Result = () => new SendResult(DeliveryStatus.Accepted, "ok");
+        rig.After(TimeSpan.FromHours(25));
+        await rig.Service.SweepAsync(default);
+
+        Assert.Single(rig.Teams.Sent);
+    }
+
+    [Fact]
+    public async Task MailNeedsNoTestBeforeRoutineMessages()
+    {
+        var rig = new Rig(
+            Document([Route()], RuntimeFixtures.ResourceGroupId),
+            Item("one"));
+
+        await rig.Service.SweepAsync(default);
+
+        Assert.Single(rig.Mail.Sent);
+        Assert.Empty(rig.Mail.Tested);
+    }
+
     [Fact]
     public async Task ATestNamesARouteAndADestinationAndNothingElse()
     {
@@ -913,6 +1068,10 @@ public sealed class NotifierSourceTests
     [InlineData("[]")]
     [InlineData("not json")]
     [InlineData("""{"kind":"proposal","schemaVersion":2}""")]
+    [InlineData("""{"kind":"proposal","schemaVersion":"1"}""")]
+    [InlineData("""{"kind":"proposal","schemaVersion":null}""")]
+    [InlineData("""{"kind":"proposal","schemaVersion":[1]}""")]
+    [InlineData("""{"kind":"proposal","schemaVersion":1.5}""")]
     public void AnythingThatIsNotAProposalIsLeftOut(string text)
     {
         Assert.Null(ProposalReader.TryRead(Encoding.UTF8.GetBytes(text)));

@@ -1,10 +1,16 @@
 // The Notifier: a separate Flex Consumption app with its own managed identity
-// and its own place for its code. It tells the people a route names that a
-// monitoring change waits for them, through email (Microsoft Graph, from one
-// mailbox) and Teams (a Workflows webhook). It reads what Augur proposed and
-// what was decided and writes only its own record of what it sent. It holds
-// no Azure Resource Manager role and no right to write an approval, a scope or
-// an alert rule.
+// and its own place for its code and for its host's own state. It tells the
+// people a route names that a monitoring change waits for them, through email
+// (Microsoft Graph, from one mailbox) and Teams (a Workflows webhook). It reads
+// what Augur proposed and what was decided and writes only its own record of
+// what it sent. It holds no Azure Resource Manager role and no right to write
+// an approval, a scope or an alert rule.
+//
+// It does not share the identity every other Augur worker uses for its host
+// storage and telemetry. That identity can write the code of the other
+// workers and send to their queues, and the Notifier is the one worker that
+// holds a right outside Azure (to send mail), so no code that runs in it can
+// reach those, and no other worker's code can reach it.
 //
 // It is deployed by the owner (enable_autopilot.py) after the runtime and the
 // console, and not by the pipeline, because the mailbox, the mail domains and
@@ -17,6 +23,7 @@ param storageBlobDataOwnerRoleId string
 param storageBlobDataReaderRoleId string
 param storageBlobDataContributorRoleId string
 param storageQueueDataContributorRoleId string
+param monitoringMetricsPublisherRoleId string
 
 @description('The mailbox the Notifier sends from. Empty leaves email off.')
 param mailSender string = ''
@@ -31,11 +38,16 @@ var suffix = take(uniqueString(subscription().subscriptionId, resourceGroup().id
 var augurStorageName = 'staugur${suffix}'
 var consoleStorageName = 'stconsole${suffix}'
 // Hands' code is kept in its own blob-only account that no worker can write.
-// The Notifier gets a container of its own there, writable only by its own
-// identity, for the same reason: it can send as the mailbox.
+// The Notifier gets containers of its own there, each writable only by its own
+// identity: its code, and the two the Functions host keeps its state in. No
+// role of the Notifier covers the account, so none covers Hands' container.
 var packageStorageName = 'sthandspkg${suffix}'
 var notifierPackageContainerName = 'deploy-notifier'
-var augurIdentityName = 'id-augur-runtime-${suffix}'
+var notifierOwnContainers = [
+  notifierPackageContainerName
+  'azure-webjobs-hosts'
+  'azure-webjobs-secrets'
+]
 var notifierIdentityName = 'id-augur-notifier-${suffix}'
 var augurApplicationInsightsName = 'appi-augur-${suffix}'
 var virtualNetworkName = 'vnet-monitoring-runtime-${suffix}'
@@ -44,9 +56,16 @@ var notifierAppName = 'func-augur-notifier-${suffix}'
 var notifierPlanName = 'asp-augur-notifier-${suffix}'
 var augurBlobEndpoint = 'https://${augurStorageName}.blob.${environment().suffixes.storage}/'
 var augurQueueEndpoint = 'https://${augurStorageName}.queue.${environment().suffixes.storage}/'
-var augurTableEndpoint = 'https://${augurStorageName}.table.${environment().suffixes.storage}/'
 var consoleBlobEndpoint = 'https://${consoleStorageName}.blob.${environment().suffixes.storage}/'
 var consoleUrl = 'https://func-augur-console-${suffix}.azurewebsites.net/'
+// environment().graph is Azure AD Graph, which is not Microsoft Graph, so the
+// endpoint of Microsoft Graph is named here for each cloud.
+var graphEndpoints = {
+  AzureCloud: 'https://graph.microsoft.com/'
+  AzureUSGovernment: 'https://graph.microsoft.us/'
+  AzureChinaCloud: 'https://microsoftgraph.chinacloudapi.cn/'
+}
+var graphEndpoint = graphEndpoints[?environment().name] ?? graphEndpoints.AzureCloud
 var tags = {
   product: 'augur'
   worker: 'Notifier'
@@ -76,20 +95,28 @@ resource virtualNetwork 'Microsoft.Network/virtualNetworks@2024-05-01' existing 
   name: virtualNetworkName
 }
 
-resource augurIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = {
-  name: augurIdentityName
-}
-
 resource augurApplicationInsights 'Microsoft.Insights/components@2020-02-02' existing = {
   name: augurApplicationInsightsName
 }
 
 // Only the Notifier signs in as this identity, and only to read what it
-// reports on, to write its own record and to send.
+// reports on, to write its own record, to keep its host's state and to send.
 resource notifierIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
   name: notifierIdentityName
   location: location
   tags: tags
+}
+
+// It may publish telemetry to Augur's Application Insights and do nothing
+// else there, which is all the shared identity's role on it is too.
+resource notifierTelemetryRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(augurApplicationInsights.id, notifierIdentity.id, monitoringMetricsPublisherRoleId)
+  scope: augurApplicationInsights
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', monitoringMetricsPublisherRoleId)
+    principalId: notifierIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
 }
 
 resource packageStorage 'Microsoft.Storage/storageAccounts@2023-05-01' existing = {
@@ -101,22 +128,27 @@ resource packageBlobService 'Microsoft.Storage/storageAccounts/blobServices@2023
   name: 'default'
 }
 
-resource notifierPackageContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
-  parent: packageBlobService
-  name: notifierPackageContainerName
-}
-
-// The one identity that can read and write the Notifier's code. No other
-// worker identity has a role on this container, so none can replace it.
-resource notifierPackageRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(notifierPackageContainer.id, notifierIdentity.id, storageBlobDataOwnerRoleId)
-  scope: notifierPackageContainer
-  properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageBlobDataOwnerRoleId)
-    principalId: notifierIdentity.properties.principalId
-    principalType: 'ServicePrincipal'
+resource notifierOwnContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = [
+  for name in notifierOwnContainers: {
+    parent: packageBlobService
+    name: name
   }
-}
+]
+
+// The one identity that can read and write the Notifier's code and its host's
+// state. Each role covers one container, so nothing of Hands' is reachable,
+// and no other worker identity has a role on these containers.
+resource notifierOwnContainerRoles 'Microsoft.Authorization/roleAssignments@2022-04-01' = [
+  for (name, index) in notifierOwnContainers: {
+    name: guid(notifierOwnContainer[index].id, notifierIdentity.id, storageBlobDataOwnerRoleId)
+    scope: notifierOwnContainer[index]
+    properties: {
+      roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageBlobDataOwnerRoleId)
+      principalId: notifierIdentity.properties.principalId
+      principalType: 'ServicePrincipal'
+    }
+  }
+]
 
 resource augurStorage 'Microsoft.Storage/storageAccounts@2023-05-01' existing = {
   name: augurStorageName
@@ -235,16 +267,15 @@ resource notifierPlan 'Microsoft.Web/serverfarms@2025-03-01' = {
   tags: tags
 }
 
-// The settings of every Augur worker (the host's own storage and telemetry
-// use the shared identity, as for Hands), then what only the Notifier needs.
-// The mailbox, the mail domains and the Teams hosts come from the owner.
+// The settings of the Notifier: its host's own state and its telemetry use its
+// own identity, never the shared one. The host's storage is the Notifier's two
+// containers of the blob-only account, so only the blob endpoint is set. The
+// mailbox, the mail domains and the Teams hosts come from the owner.
 var notifierSettings = {
   AzureWebJobsStorage__credential: 'managedidentity'
-  AzureWebJobsStorage__clientId: augurIdentity.properties.clientId
-  AzureWebJobsStorage__blobServiceUri: augurBlobEndpoint
-  AzureWebJobsStorage__queueServiceUri: augurQueueEndpoint
-  AzureWebJobsStorage__tableServiceUri: augurTableEndpoint
-  APPLICATIONINSIGHTS_AUTHENTICATION_STRING: 'ClientId=${augurIdentity.properties.clientId};Authorization=AAD'
+  AzureWebJobsStorage__clientId: notifierIdentity.properties.clientId
+  AzureWebJobsStorage__blobServiceUri: packageStorage.properties.primaryEndpoints.blob
+  APPLICATIONINSIGHTS_AUTHENTICATION_STRING: 'ClientId=${notifierIdentity.properties.clientId};Authorization=AAD'
   APPLICATIONINSIGHTS_CONNECTION_STRING: augurApplicationInsights.properties.ConnectionString
   Runtime__Product: 'Augur'
   Runtime__Worker: 'Notifier'
@@ -258,15 +289,16 @@ var notifierSettings = {
   Notifier__MailSender: mailSender
   Notifier__AllowedMailDomains: allowedMailDomains
   Notifier__TeamsHosts: teamsHosts
-  Notifier__GraphEndpoint: environment().graph
-  Notifier__GraphScope: '${environment().graph}.default'
+  Notifier__GraphEndpoint: graphEndpoint
+  Notifier__GraphScope: '${graphEndpoint}.default'
   Notifier__FlowScope: 'https://service.flow.microsoft.com//.default'
 }
 
 module notifierFunction 'br/public:avm/res/web/site:0.15.1' = {
   name: 'Notifier-runtime-function'
   dependsOn: [
-    notifierPackageRole
+    notifierOwnContainerRoles
+    notifierTelemetryRole
     proposalReadRoles
     decisionReadRoles
     notificationWriteRoles
@@ -280,7 +312,6 @@ module notifierFunction 'br/public:avm/res/web/site:0.15.1' = {
     virtualNetworkSubnetId: '${virtualNetwork.id}/subnets/${flexSubnetName}'
     managedIdentities: {
       userAssignedResourceIds: [
-        augurIdentity.id
         notifierIdentity.id
       ]
     }

@@ -62,6 +62,7 @@ NOTIFIER_ROLES = {
     "storageBlobDataReaderRoleId": "Storage Blob Data Reader",
     "storageBlobDataContributorRoleId": "Storage Blob Data Contributor",
     "storageQueueDataContributorRoleId": "Storage Queue Data Contributor",
+    "monitoringMetricsPublisherRoleId": "Monitoring Metrics Publisher",
 }
 MAIL_ADDRESS = re.compile(r"[A-Za-z0-9._+-]{1,64}@[A-Za-z0-9.-]{1,253}")
 ALLOWED_CHANGES = {"Create", "Modify", "Ignore", "NoChange", "Deploy"}

@@ -314,7 +314,7 @@
       <label>Who is told<textarea id="route-destinations" rows="4" spellcheck="false"></textarea><span class="note">One per line: email name@domain, or teams followed by the address of a Workflows webhook.</span></label>
       <label>Told when nobody answers<textarea id="route-backups" rows="3" spellcheck="false"></textarea><span class="note">The same format. Used when a request stays unanswered.</span></label>
       <label>Digest every (minutes)<input id="route-digest" type="number" min="60" max="10080" value="1440"></label>
-      <label>Ask the backup after (minutes)<input id="route-escalate" type="number" min="60" max="43200" value="2880"></label>
+      <label>Ask the backup after (minutes)<input id="route-escalate" type="number" min="60" max="1380" value="480"><span class="note">At most 1380: a request expires after 24 hours.</span></label>
       <p id="route-hint" class="note"></p>
     </div>
     <div class="dialog-actions">

@@ -69,6 +69,7 @@ public static class ProposalReader
             if (root.ValueKind != JsonValueKind.Object
                 || Text(root, "kind") != "proposal"
                 || !root.TryGetProperty("schemaVersion", out JsonElement schema)
+                || schema.ValueKind != JsonValueKind.Number
                 || !schema.TryGetInt32(out int version)
                 || version != 1
                 || Text(root, "id") is not { } id
@@ -99,7 +100,8 @@ public static class ProposalReader
                 created,
                 expires);
         }
-        catch (JsonException)
+        catch (Exception exception)
+            when (exception is JsonException or InvalidOperationException)
         {
             return null;
         }

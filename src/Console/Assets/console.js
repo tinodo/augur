@@ -1175,7 +1175,7 @@
     $('route-destinations').value = route ? destinationsToText(route.destinations) : '';
     $('route-backups').value = route ? destinationsToText(route.backupDestinations) : '';
     $('route-digest').value = route ? route.digestMinutes : 1440;
-    $('route-escalate').value = route ? route.escalationMinutes : 2880;
+    $('route-escalate').value = route ? route.escalationMinutes : 480;
     $('route-remove').hidden = !route;
     const principal = notifierIdentity(state.routes);
     $('route-hint').textContent = principal

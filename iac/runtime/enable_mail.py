@@ -10,27 +10,33 @@ mailbox (https://learn.microsoft.com/exchange/permissions-exo/application-rbac).
 mail permission would let the identity send as any mailbox whatever the scope says: `check` looks for one.
 
 The scope limits only the sender, not the recipients. A mail-flow rule therefore rejects mail from that mailbox to every domain that is not in the list of
---mail-domain values, and the Notifier checks the same list before it sends.
+--mail-domain values, and the Notifier checks the same list before it sends. Exchange treats an exception of a rule as met when any recipient of a message
+is on the list, so the rule is a backstop for messages addressed wholly outside the list, not a promise about a message that also names a listed recipient:
+the Notifier sends every message to one recipient.
 
 A person who may administer Exchange Online runs this with their own sign-in to the Azure CLI. It never runs in a pipeline. It sends Exchange nothing but the
 cmdlets in CMDLETS and it removes nothing. The identity of the Notifier (its client id and object id) is read from the resource group; the tenant and its
-default domain are read from the Azure CLI's session.
+default domain are read from the Azure CLI's session. The management scope and the mail-flow rule carry the suffix of the deployment in their names, because
+Exchange names are tenant-wide and a second Augur in the same tenant must never retarget or replace these.
 
 check   Read only. For each item: present, MISSING or why not. Exit 0 when every item is in order, exit 1 otherwise.
 apply   A dry run: prints what is there and the cmdlets that it would send. With --apply it sends them, each only for what is missing, and checks again.
-        It stops before it changes anything when the identity holds a role assignment that it must not hold, or an Entra application permission, and says
-        what to remove. The tool does not remove them: a person does.
+        It stops before it changes anything when the identity holds a role assignment that it must not hold, or an Entra application permission, when an
+        address that should be the shared mailbox answers to another kind of mailbox, when the mailbox's sign-in is not blocked or when the mail-flow rule is
+        switched off, and says what to remove or fix. The tool does not remove or enable them: a person does. The right to send is sent last, and only after
+        a new look at the mail-flow rule shows it in force: enabled, in enforcement mode, rejecting, and with no other exception than the listed domains.
 
-The items, in order:
-  1  The shared mailbox (Get-Mailbox, New-Mailbox).
+The items, in the order they are read (the cmdlets are sent in the order mailbox, pointer, scope, rule, role):
+  1  The shared mailbox, and no other kind of mailbox with the same address (Get-Mailbox, New-Mailbox).
   2  The service principal pointer in Exchange for the identity (Get-ServicePrincipal, New-ServicePrincipal).
-  3  The management scope "Augur sender mailbox", whose filter names the one address (Get-, New- and Set-ManagementScope).
+  3  The management scope "Augur sender mailbox <suffix>", whose filter names the one address (Get-, New- and Set-ManagementScope).
   4  The assignment of the role "Application Mail.Send" to the identity, limited to that scope (Get-, New-ManagementRoleAssignment).
   4b The identity holds no other Exchange role assignment, and none without the scope. The rows of Exchange's default role assignment policy are the
      policy's and not the identity's: they are not counted.
   5a Test-ServicePrincipalAuthorization: the identity may send as the shared mailbox (InScope true).
   5b With --other-mailbox: the identity may not send as that other mailbox (InScope false).
-  6  The mail-flow rule that rejects mail from the mailbox to every domain that is not listed (Get-, New- and Set-TransportRule).
+  6  The mail-flow rule "Augur sender <suffix>: only to allowed domains" that rejects mail from the mailbox to every domain that is not listed (Get-, New- and
+     Set-TransportRule). It must be enabled, in enforcement mode, reject, and have no other exception than the listed domains.
   7  The sign-in of the shared mailbox's user is blocked (Microsoft Graph, accountEnabled false). A user that is not there yet is "not yet visible".
   8  The identity holds no application permission in Microsoft Entra (Microsoft Graph, appRoleAssignments).
 
@@ -66,8 +72,10 @@ EXCHANGE = "https://outlook.office365.com"
 GRAPH = "https://graph.microsoft.com"
 ANCHOR = "SystemMailbox{" + "-".join(("bb558c35", "97f1", "4cb9", "8ff7", "d53741dc928c")) + "}"
 ROLE = "Application Mail.Send"
-SCOPE = "Augur sender mailbox"
-RULE = "Augur sender: only to allowed domains"
+# Exchange names are tenant-wide, so each deployment's scope and rule carry its own suffix: a second Augur in the same tenant can then never retarget
+# this one's scope or replace this one's rule.
+SCOPE_NAME = "Augur sender mailbox"
+RULE_NAME = "Augur sender {suffix}: only to allowed domains"
 DEFAULT_ALIAS = "augur-notifier"
 DEFAULT_DISPLAY = "Augur notifications"
 ENABLE = "Enable-OrganizationCustomization"
@@ -112,6 +120,16 @@ APPLY_DELAY = (
     "so repeat the real send after that time."
 )
 REJECT_TEXT = "Mail from this mailbox may only go to the domains that the deployment allows."
+# The order in which the cmdlets are sent. The right to send comes after everything that limits it: the mailbox, the scope and the mail-flow rule.
+ORDER = {
+    "New-Mailbox": 0,
+    "New-ServicePrincipal": 1,
+    "New-ManagementScope": 2,
+    "Set-ManagementScope": 2,
+    "New-TransportRule": 3,
+    "Set-TransportRule": 3,
+    "New-ManagementRoleAssignment": 4,
+}
 
 LABELS = {
     "present": "present", "missing": "MISSING", "differs": "DIFFERS", "fail": "FAIL", "cannot": "cannot yet", "unreadable": "UNREADABLE",
@@ -336,6 +354,18 @@ class Config:
     other: str | None
 
     @property
+    def suffix(self) -> str:
+        return self.identity_name.rsplit("-", 1)[-1]
+
+    @property
+    def scope_name(self) -> str:
+        return f"{SCOPE_NAME} {self.suffix}"
+
+    @property
+    def rule_name(self) -> str:
+        return RULE_NAME.format(suffix=self.suffix)
+
+    @property
     def scope_filter(self) -> str:
         return f"PrimarySmtpAddress -eq '{self.address}'"
 
@@ -501,47 +531,97 @@ def rule_parameters(cfg: Config) -> dict:
         "ExceptIfRecipientDomainIs": list(cfg.recipients),
         "RejectMessageReasonText": REJECT_TEXT,
         "RejectMessageEnhancedStatusCode": "5.7.1",
+        "Mode": "Enforce",
     }
 
 
-def rule_item(ex: Exchange, cfg: Config, mailbox: bool) -> Item:
-    label = f'Mail-flow rule "{RULE}": mail from {cfg.address} is rejected unless it goes to {", ".join(cfg.recipients)}'
-    found = ex.call("Get-TransportRule", {"Identity": RULE}, absent_ok=True)
+def is_set(value: object) -> bool:
+    """Whether a property of a rule holds something. Exchange shows an unset one as nothing, as an empty list or as false."""
+    if isinstance(value, (list, tuple)):
+        return any(is_set(item) for item in value)
+    if isinstance(value, bool):
+        return value
+    return value is not None and str(value).strip().lower() not in ("", "none", "false", "$null", "{}", "[]")
+
+
+def rule_item(ex: Exchange, cfg: Config) -> Item:
+    label = f'Mail-flow rule "{cfg.rule_name}": mail from {cfg.address} is rejected unless it goes to {", ".join(cfg.recipients)}'
+    found = ex.call("Get-TransportRule", {"Identity": cfg.rule_name}, absent_ok=True)
     if not found:
-        return Item("6", label, "missing", step=Step("New-TransportRule", {"Name": RULE, **rule_parameters(cfg)}))
+        return Item("6", label, "missing", step=Step("New-TransportRule", {"Name": cfg.rule_name, **rule_parameters(cfg), "Priority": 0}))
     live = found[0]
     domains = sorted(item.lower() for item in names_of(prop(live, "ExceptIfRecipientDomainIs")))
     senders = " ".join(names_of(prop(live, "From"))).lower()
-    enabled = name_of(prop(live, "State")).lower() in ("", "enabled")
     names_sender = cfg.address in senders or cfg.alias in senders or cfg.display.lower() in senders
-    if domains == list(cfg.recipients) and names_sender and enabled:
+    mode = name_of(prop(live, "Mode")).lower()
+    other_exceptions = sorted(
+        str(key) for key, value in live.items() if str(key).lower().startswith("exceptif") and str(key).lower() != "exceptifrecipientdomainis" and is_set(value)
+    )
+    if name_of(prop(live, "State")).lower() not in ("", "enabled"):
+        return Item(
+            "6",
+            label,
+            "fail",
+            f"THE RULE IS NOT ENABLED, so nothing stops mail from {cfg.address} to any domain. This tool does not enable it: "
+            f"Enable-TransportRule -Identity '{cfg.rule_name}', then run this tool again",
+            blocks=True,
+        )
+    problems = []
+    if domains != list(cfg.recipients):
+        problems.append(f"it exempts the domains {', '.join(domains) or 'none'}")
+    if not names_sender:
+        problems.append(f"it names the senders '{senders or 'none'}'")
+    if mode not in ("", "enforce"):
+        problems.append(f"its mode is {mode}, so it does not stop mail")
+    if name_of(prop(live, "RejectMessageReasonText")) != REJECT_TEXT or name_of(prop(live, "RejectMessageEnhancedStatusCode")) != "5.7.1":
+        problems.append("it does not reject with the expected reason")
+    if other_exceptions:
+        problems.append(f"it has other exceptions ({', '.join(other_exceptions)})")
+    if not problems:
         return Item("6", label, "present")
     return Item(
         "6",
         label,
         "differs",
-        f"the rule exists but names the domains {', '.join(domains) or 'none'}, the senders '{senders or 'none'}' and is "
-        f"{'enabled' if enabled else 'not enabled'}",
-        Step("Set-TransportRule", {"Identity": RULE, **rule_parameters(cfg)}),
+        "the rule exists but " + "; ".join(problems),
+        Step("Set-TransportRule", {"Identity": cfg.rule_name, **rule_parameters(cfg), **{key: None for key in other_exceptions}}),
+    )
+
+
+def mailbox_item(ex: Exchange, cfg: Config) -> Item:
+    """The shared mailbox, and no other kind of mailbox that happens to have the same address or alias: the role is limited to an address, so a person's own
+    mailbox must never be taken for the sender's."""
+    label = f"Shared mailbox {cfg.address}"
+    found = ex.call("Get-Mailbox", {"Identity": cfg.address}, absent_ok=True)
+    if not found:
+        return Item(
+            "1",
+            label,
+            "missing",
+            step=Step(
+                "New-Mailbox",
+                {"Shared": True, "Name": cfg.alias, "DisplayName": cfg.display, "Alias": cfg.alias, "PrimarySmtpAddress": cfg.address},
+            ),
+        )
+    kind = name_of(prop(found[0], "RecipientTypeDetails"))
+    primary = name_of(prop(found[0], "PrimarySmtpAddress")).lower()
+    if kind.lower() == "sharedmailbox" and primary == cfg.address:
+        return Item("1", label, "present")
+    return Item(
+        "1",
+        label,
+        "fail",
+        f"a mailbox answers to this address but it is {kind or 'of a kind that Exchange does not name'} with the primary address {primary or 'none'}, not a "
+        f"shared mailbox with the address {cfg.address}. Nothing is granted on a mailbox that is not the sender's: give another --alias",
+        blocks=True,
     )
 
 
 def examine(ex: Exchange, graph: Graph, cfg: Config) -> list[Item]:
     items: list[Item] = []
-    mailbox = bool(ex.call("Get-Mailbox", {"Identity": cfg.alias}, absent_ok=True))
-    items.append(
-        Item(
-            "1",
-            f"Shared mailbox {cfg.address}",
-            "present" if mailbox else "missing",
-            step=None
-            if mailbox
-            else Step(
-                "New-Mailbox",
-                {"Shared": True, "Name": cfg.alias, "DisplayName": cfg.display, "Alias": cfg.alias, "PrimarySmtpAddress": cfg.address},
-            ),
-        )
-    )
+    first = mailbox_item(ex, cfg)
+    mailbox = first.state == "present"
+    items.append(first)
     pointer = bool(ex.call("Get-ServicePrincipal", {"Identity": cfg.principal_id}, absent_ok=True))
     items.append(
         Item(
@@ -554,10 +634,10 @@ def examine(ex: Exchange, graph: Graph, cfg: Config) -> list[Item]:
         )
     )
 
-    found = ex.call("Get-ManagementScope", {"Identity": SCOPE}, absent_ok=True)
-    label = f'Management scope "{SCOPE}", limited to {cfg.address}'
+    found = ex.call("Get-ManagementScope", {"Identity": cfg.scope_name}, absent_ok=True)
+    label = f'Management scope "{cfg.scope_name}", limited to {cfg.address}'
     if not found:
-        items.append(Item("3", label, "missing", step=Step("New-ManagementScope", {"Name": SCOPE, "RecipientRestrictionFilter": cfg.scope_filter})))
+        items.append(Item("3", label, "missing", step=Step("New-ManagementScope", {"Name": cfg.scope_name, "RecipientRestrictionFilter": cfg.scope_filter})))
     else:
         live = name_of(prop(found[0], "RecipientFilter", "RecipientRestrictionFilter"))
         if unwrapped(live) == unwrapped(cfg.scope_filter):
@@ -569,7 +649,7 @@ def examine(ex: Exchange, graph: Graph, cfg: Config) -> list[Item]:
                     label,
                     "differs",
                     f"its filter is {live or 'empty'}; it must be {cfg.scope_filter}",
-                    Step("Set-ManagementScope", {"Identity": SCOPE, "RecipientRestrictionFilter": cfg.scope_filter}),
+                    Step("Set-ManagementScope", {"Identity": cfg.scope_name, "RecipientRestrictionFilter": cfg.scope_filter}),
                 )
             )
 
@@ -579,23 +659,24 @@ def examine(ex: Exchange, graph: Graph, cfg: Config) -> list[Item]:
     )
     rows = ex.call("Get-ManagementRoleAssignment", {"RoleAssignee": cfg.principal_id}, absent_ok=True) if pointer else []
     every = own_assignments(rows)
+    scope_lower = cfg.scope_name.lower()
     scoped = any(
-        (name_of(prop(a, "Role")) or ROLE).lower() == ROLE.lower() and name_of(prop(a, "CustomResourceScope")).lower() == SCOPE.lower() for a in named
+        (name_of(prop(a, "Role")) or ROLE).lower() == ROLE.lower() and name_of(prop(a, "CustomResourceScope")).lower() == scope_lower for a in named
     )
     items.append(
         Item(
             "4",
-            f'Role "{ROLE}" for the identity, limited to the scope "{SCOPE}"',
+            f'Role "{ROLE}" for the identity, limited to the scope "{cfg.scope_name}"',
             "present" if scoped else "missing",
             step=None
             if scoped
-            else Step("New-ManagementRoleAssignment", {"App": cfg.principal_id, "Role": ROLE, "CustomResourceScope": SCOPE}),
+            else Step("New-ManagementRoleAssignment", {"App": cfg.principal_id, "Role": ROLE, "CustomResourceScope": cfg.scope_name}),
         )
     )
     strays = [
         a
         for a in every
-        if not (name_of(prop(a, "Role")).lower() == ROLE.lower() and name_of(prop(a, "CustomResourceScope")).lower() == SCOPE.lower())
+        if not (name_of(prop(a, "Role")).lower() == ROLE.lower() and name_of(prop(a, "CustomResourceScope")).lower() == scope_lower)
     ]
     items.append(stray_item(strays, len(rows) - len(every)))
 
@@ -607,7 +688,7 @@ def examine(ex: Exchange, graph: Graph, cfg: Config) -> list[Item]:
         items.append(
             Item("5b", "The identity may not send as another mailbox", "not_run", "give --other-mailbox <the address of a different mailbox> to prove it")
         )
-    items.append(rule_item(ex, cfg, mailbox))
+    items.append(rule_item(ex, cfg))
     items.append(signin_item(graph, cfg, mailbox))
     items.append(consent_item(graph, cfg))
     return items
@@ -681,8 +762,9 @@ def signin_item(graph: Graph, cfg: Config, mailbox: bool) -> Item:
             "7",
             label,
             "missing",
-            "accountEnabled is TRUE. Block the sign-in in the Microsoft Entra admin center: Users, the mailbox's user, Edit properties, "
-            "Account enabled off. This tool does not change users",
+            "accountEnabled is TRUE, so someone could sign in as the mailbox. Block the sign-in in the Microsoft Entra admin center: Users, the mailbox's "
+            "user, Edit properties, Account enabled off. This tool does not change users, and grants nothing until this is done",
+            blocks=True,
         )
     return Item("7", label, "unreadable", "Microsoft Graph gave no accountEnabled")
 
@@ -789,11 +871,11 @@ def command_apply(ex: Exchange, graph: Graph, cfg: Config, out: Callable[[str], 
     if blocked:
         out("Nothing was changed. Fix what the lines above say, then run this tool again.")
         return 1
-    steps = [i.step for i in items if i.step]
+    steps = sorted((i.step for i in items if i.step), key=lambda step: ORDER.get(step.cmdlet, len(ORDER)))
     if not steps:
         out("Nothing to create or change." if ok else "Nothing to create or change. Items that are not in order need more than this tool does: read their lines.")
         return 0 if ok else 1
-    out(f"{len(steps)} cmdlet(s) {'will be' if really else 'would be'} sent to Exchange, and nothing else:")
+    out(f"{len(steps)} cmdlet(s) {'will be' if really else 'would be'} sent to Exchange, and nothing else, in this order:")
     for step in steps:
         out(f"  {step.cmdlet} {json.dumps(step.parameters)}")
     out(MAY_ASK)
@@ -802,6 +884,15 @@ def command_apply(ex: Exchange, graph: Graph, cfg: Config, out: Callable[[str], 
         return 0
     ready = False
     for step in steps:
+        if step.cmdlet == "New-ManagementRoleAssignment":
+            # The right to send comes last: only once the rule that limits where the mail may go is in force.
+            guard = rule_item(ex, cfg)
+            if guard.state != "present":
+                raise Problem(
+                    "the right to send is not granted yet, because the mail-flow rule that limits the recipients is not in force"
+                    + (f" ({guard.detail})" if guard.detail else "")
+                    + ". Fix that, then run this tool again: it only creates what is missing."
+                )
         ready = send_step(ex, step, out, ready)
     out("Checking again:")
     in_order = report(examine(ex, graph, cfg), out)
