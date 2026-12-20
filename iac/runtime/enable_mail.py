@@ -555,7 +555,12 @@ def rule_item(ex: Exchange, cfg: Config) -> Item:
     names_sender = cfg.address in senders or cfg.alias in senders or cfg.display.lower() in senders
     mode = name_of(prop(live, "Mode")).lower()
     other_exceptions = sorted(
-        str(key) for key, value in live.items() if str(key).lower().startswith("exceptif") and str(key).lower() != "exceptifrecipientdomainis" and is_set(value)
+        str(key)
+        for key, value in live.items()
+        if "@" not in str(key)
+        and str(key).lower().startswith("exceptif")
+        and str(key).lower() != "exceptifrecipientdomainis"
+        and is_set(value)
     )
     if name_of(prop(live, "State")).lower() not in ("", "enabled"):
         return Item(

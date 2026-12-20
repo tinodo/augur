@@ -108,6 +108,8 @@ class World:
                 "Mode": self.new_rule_mode,
                 "From": [parameters["From"]],
                 "ExceptIfRecipientDomainIs": parameters["ExceptIfRecipientDomainIs"],
+                # Exchange's REST answers carry annotations next to the properties they describe.
+                "ExceptIfRecipientDomainIs" + "@" + "odata.type": "#Collection(String)",
                 "RejectMessageReasonText": parameters["RejectMessageReasonText"],
                 "RejectMessageEnhancedStatusCode": parameters["RejectMessageEnhancedStatusCode"],
             }
