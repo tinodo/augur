@@ -72,6 +72,14 @@ public interface IModelBudget
     Task<bool> TryTakeAsync(
         DateTimeOffset now,
         CancellationToken cancellationToken);
+
+    // Lets one instance at a time ask the model about one thing, such as one
+    // type or one class. An instance that arrives while another holds it waits
+    // for its answer and then finds that, instead of spending a call of its
+    // own; null says the holder is still going after the wait.
+    Task<IAsyncDisposable?> HoldAsync(
+        string name,
+        CancellationToken cancellationToken);
 }
 
 public static class KnowledgeSchema
@@ -442,6 +450,19 @@ public sealed class KnowledgeService(
             {
                 return known;
             }
+        }
+
+        // Only one instance at a time asks the model about a class. The ones
+        // that arrive together wait, and then find its answer.
+        await using IAsyncDisposable held = await budget.HoldAsync(
+                "knowledge-" + id,
+                cancellationToken)
+            ?? throw new DependencyUnavailableException(
+                "Another instance is still asking the model about this class.");
+        known = await store.GetAsync(id, cancellationToken);
+        if (known is not null)
+        {
+            return known;
         }
 
         DateTimeOffset now = timeProvider.GetUtcNow();

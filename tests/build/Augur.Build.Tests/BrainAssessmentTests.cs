@@ -1091,6 +1091,54 @@ public sealed class BrainAssessmentTests
         Assert.Same(second, await world.Store.PutProjectionAsync(second, default));
     }
 
+    [Fact]
+    public async Task InstancesThatArriveTogetherAskTheModelOnceForATypeAndOnceForAClass()
+    {
+        var world = new BrainWorld();
+        world.Model.Delay = TimeSpan.FromMilliseconds(100);
+        world.Model.ClassPaths = ["sku.name"];
+        var clock = new FixedTimeProvider(Now);
+        string[] names = Enumerable.Range(0, 6).Select(index => $"storage-{index}").ToArray();
+        foreach (string name in names)
+        {
+            world.AddResource(name);
+            world.Shapes[name] = Shape(("sku.name", "Standard_LRS"));
+        }
+
+        SignalCatalog catalog = Catalog();
+
+        KnowledgeRecord[] records = await Task.WhenAll(
+            names.Select(
+                async name =>
+                {
+                    var classes = new ClassService(
+                        world.Arm,
+                        world.Store,
+                        world.Model,
+                        world.Store,
+                        TestOptions(),
+                        clock,
+                        NullLogger<ClassService>.Instance);
+                    var knowledge = new KnowledgeService(
+                        world.Model,
+                        world.Store,
+                        world.Store,
+                        TestOptions(),
+                        clock,
+                        NullLogger<KnowledgeService>.Instance);
+                    ResourceClass resourceClass = await classes.ReadAsync(
+                        world.IdOf(name),
+                        StorageType,
+                        default);
+                    return await knowledge.GetAsync(catalog, resourceClass, default);
+                }));
+
+        Assert.Equal(1, world.Model.ClassCalls);
+        Assert.Equal(1, world.Model.Calls);
+        Assert.All(records, record => Assert.Equal("sku.name=Standard_LRS", record.ClassKey));
+        Assert.Single(world.Store.Records);
+    }
+
     private static ClassProjection Projection(string[] paths, bool refused)
     {
         return new ClassProjection(
@@ -1812,6 +1860,8 @@ public sealed class BrainAssessmentTests
 
         public sealed class FakeModel : IModelClient
         {
+            private readonly object gate = new();
+
             public int Calls { get; private set; }
 
             public int ClassCalls { get; private set; }
@@ -1821,6 +1871,9 @@ public sealed class BrainAssessmentTests
             public bool RefuseClasses { get; set; }
 
             public bool Unavailable { get; set; }
+
+            // How long an answer takes, so that instances can overlap.
+            public TimeSpan Delay { get; set; }
 
             public string LastUser { get; private set; } = string.Empty;
 
@@ -1832,7 +1885,7 @@ public sealed class BrainAssessmentTests
             // What the model answers about a class: the signals as JSON.
             public Func<string, string>? Answer { get; set; }
 
-            public Task<string> CompleteAsync(
+            public async Task<string> CompleteAsync(
                 ModelRequest request,
                 CancellationToken cancellationToken)
             {
@@ -1841,45 +1894,60 @@ public sealed class BrainAssessmentTests
                     throw new DependencyUnavailableException("down");
                 }
 
-                if (request.SchemaName == ClassFactSchema.Name)
+                bool classes = request.SchemaName == ClassFactSchema.Name;
+                lock (gate)
                 {
-                    ClassCalls++;
-                    LastClassUser = request.User;
+                    if (classes)
+                    {
+                        ClassCalls++;
+                        LastClassUser = request.User;
+                    }
+                    else
+                    {
+                        Calls++;
+                        LastUser = request.User;
+                    }
+                }
+
+                if (Delay > TimeSpan.Zero)
+                {
+                    await Task.Delay(Delay, cancellationToken);
+                }
+
+                if (classes)
+                {
                     if (RefuseClasses)
                     {
                         throw new ModelRefusedException("blocked");
                     }
 
-                    return Task.FromResult(
-                        JsonSerializer.Serialize(new { paths = ClassPaths }));
+                    return JsonSerializer.Serialize(new { paths = ClassPaths });
                 }
 
-                Calls++;
-                LastUser = request.User;
                 if (Refuse)
                 {
                     throw new ModelRefusedException("blocked");
                 }
 
-                return Task.FromResult(
-                    Answer is null
-                        ? Wrap(
-                            Signal("Availability", "Average", "LessThan", 99, "PT5M", "PT15M"),
-                            Signal("Transactions", "Total", "LessThanOrEqual", 0, "PT5M", "PT15M", 3))
-                        : Answer(request.User));
+                return Answer is null
+                    ? Wrap(
+                        Signal("Availability", "Average", "LessThan", 99, "PT5M", "PT15M"),
+                        Signal("Transactions", "Total", "LessThanOrEqual", 0, "PT5M", "PT15M", 3))
+                    : Answer(request.User);
             }
         }
 
         public sealed class MemoryKnowledgeStore(BrainOptions options)
             : IKnowledgeStore, IClassStore, IModelBudget
         {
-            private readonly Dictionary<string, KnowledgeRecord> records = [];
-            private readonly Dictionary<string, ClassProjection> projections = [];
+            private readonly System.Collections.Concurrent.ConcurrentDictionary<string, KnowledgeRecord> records = [];
+            private readonly System.Collections.Concurrent.ConcurrentDictionary<string, ClassProjection> projections = [];
+            private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> locks = [];
             private int used;
 
-            public IReadOnlyCollection<KnowledgeRecord> Records => records.Values;
+            public IReadOnlyCollection<KnowledgeRecord> Records => records.Values.ToArray();
 
-            public Dictionary<string, ClassProjection> Projections => projections;
+            public System.Collections.Concurrent.ConcurrentDictionary<string, ClassProjection> Projections => projections;
 
             public Task<KnowledgeRecord?> GetAsync(
                 string id,
@@ -1932,13 +2000,27 @@ public sealed class BrainAssessmentTests
                 DateTimeOffset now,
                 CancellationToken cancellationToken)
             {
-                if (used >= options.ModelCallsPerDay)
-                {
-                    return Task.FromResult(false);
-                }
+                return Task.FromResult(
+                    Interlocked.Increment(ref used) <= options.ModelCallsPerDay);
+            }
 
-                used++;
-                return Task.FromResult(true);
+            public async Task<IAsyncDisposable?> HoldAsync(
+                string name,
+                CancellationToken cancellationToken)
+            {
+                SemaphoreSlim gate = locks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
+                return await gate.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken)
+                    ? new Release(gate)
+                    : null;
+            }
+
+            private sealed class Release(SemaphoreSlim gate) : IAsyncDisposable
+            {
+                public ValueTask DisposeAsync()
+                {
+                    gate.Release();
+                    return ValueTask.CompletedTask;
+                }
             }
         }
 

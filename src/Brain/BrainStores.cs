@@ -3,6 +3,7 @@ using System.Text.Json;
 using Azure;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
+using Azure.Storage.Blobs.Specialized;
 
 namespace Augur.Brain;
 
@@ -273,6 +274,12 @@ public sealed class BlobKnowledgeStore(
 {
     private const int Attempts = 5;
 
+    // A lock is leased for a minute, which is longer than a model call is
+    // allowed to take, and an instance that wants it waits this long for it.
+    private static readonly TimeSpan LockLease = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan LockWait = TimeSpan.FromSeconds(40);
+    private static readonly TimeSpan LockPoll = TimeSpan.FromSeconds(1);
+
     public async Task<int> CountAsync(
         string classPrefix,
         CancellationToken cancellationToken)
@@ -433,6 +440,69 @@ public sealed class BlobKnowledgeStore(
             when (exception.Status is 409 or 412)
         {
             // Another instance learned the same thing first; keep its copy.
+        }
+    }
+
+    // One lock per thing asked of the model, kept as a lease on a small blob
+    // so that it falls away by itself if the instance holding it is lost.
+    public async Task<IAsyncDisposable?> HoldAsync(
+        string name,
+        CancellationToken cancellationToken)
+    {
+        BlobClient blob = container.GetBlobClient($"locks/{name}.lock");
+        try
+        {
+            await blob.UploadAsync(
+                BinaryData.FromString("lock"),
+                new BlobUploadOptions
+                {
+                    Conditions = new BlobRequestConditions
+                    {
+                        IfNoneMatch = ETag.All,
+                    },
+                },
+                cancellationToken);
+        }
+        catch (RequestFailedException exception)
+            when (exception.Status is 409 or 412)
+        {
+            // The lock blob is there already.
+        }
+
+        var lease = new BlobLeaseClient(blob);
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                await lease.AcquireAsync(LockLease, null, cancellationToken);
+                return new Held(lease);
+            }
+            catch (RequestFailedException exception)
+                when (exception.Status == 409)
+            {
+                if (waited.Elapsed >= LockWait)
+                {
+                    return null;
+                }
+
+                await Task.Delay(LockPoll, cancellationToken);
+            }
+        }
+    }
+
+    private sealed class Held(BlobLeaseClient lease) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync()
+        {
+            try
+            {
+                await lease.ReleaseAsync();
+            }
+            catch (RequestFailedException)
+            {
+                // The lease runs out on its own.
+            }
         }
     }
 

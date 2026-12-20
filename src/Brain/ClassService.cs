@@ -147,14 +147,9 @@ public sealed class ClassService(
         ClassProjection? projection = await store.GetProjectionAsync(
             id,
             cancellationToken);
-        if (projection is null
-            || projection.Refused
-                && AssessmentService.TryTime(
-                    projection.CreatedAt,
-                    out DateTimeOffset created)
-                && now - created >= RetryRefused)
+        if (NeedsChoosing(projection, now))
         {
-            projection = await ChooseAsync(
+            projection = await ChooseOnceAsync(
                 id,
                 resourceType,
                 shape,
@@ -163,13 +158,54 @@ public sealed class ClassService(
         }
 
         return ResourceClass.Of(
-            projection.Paths
+            projection!.Paths
                 .Select(
                     path => shape.TryGetValue(path, out string? value)
                         && ResourceShape.IsClassValue(value)
                             ? new ClassFact(path, value)
                             : null)
                 .OfType<ClassFact>());
+    }
+
+    // No projection yet, or one that only records a refusal and is old enough
+    // to ask about again.
+    private static bool NeedsChoosing(
+        ClassProjection? projection,
+        DateTimeOffset now)
+    {
+        return projection is null
+            || projection.Refused
+                && AssessmentService.TryTime(
+                    projection.CreatedAt,
+                    out DateTimeOffset created)
+                && now - created >= RetryRefused;
+    }
+
+    // Only one instance at a time chooses for a type. The ones that arrive
+    // together wait, and then find the choice, instead of each asking.
+    private async Task<ClassProjection> ChooseOnceAsync(
+        string id,
+        string resourceType,
+        IReadOnlyDictionary<string, string> shape,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        await using IAsyncDisposable held = await budget.HoldAsync(
+                id,
+                cancellationToken)
+            ?? throw new DependencyUnavailableException(
+                "Another instance is still choosing class properties for this type.");
+        ClassProjection? current = await store.GetProjectionAsync(
+            id,
+            cancellationToken);
+        return NeedsChoosing(current, now)
+            ? await ChooseAsync(
+                id,
+                resourceType,
+                shape,
+                now,
+                cancellationToken)
+            : current!;
     }
 
     private async Task<ClassProjection> ChooseAsync(
