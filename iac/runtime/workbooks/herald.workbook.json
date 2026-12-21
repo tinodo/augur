@@ -45,7 +45,7 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "let received = toscalar(requests | where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' | summarize sum(itemCount));\nlet rejected = toscalar(traces | where cloud_RoleName startswith 'func-herald-feed' and message startswith 'Rejected Event Grid input:' and message has ', shape ' | summarize sum(itemCount));\nlet archived = toscalar(requests | where cloud_RoleName startswith 'func-herald-archive' and operation_Name == 'ArchiveCanonicalEvent' and success == true | summarize sum(itemCount));\nlet parked = toscalar(traces | where message has 'Moving message to queue' | summarize count());\nprint Metric = 'Azure changes received', Value = tolong(coalesce(received, 0))\n| union (print Metric = 'Rejected by Herald', Value = tolong(coalesce(rejected, 0)))\n| union (print Metric = 'Archived and delivered', Value = tolong(coalesce(archived, 0)))\n| union (print Metric = 'Messages moved to failed queues', Value = tolong(coalesce(parked, 0)))",
+        "query": "let received = toscalar(requests | where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' | summarize sum(itemCount));\nlet rejected = toscalar(traces | where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' and message startswith 'Rejected Event Grid input:' and message has ', shape ' | summarize sum(itemCount));\nlet archived = toscalar(requests | where cloud_RoleName startswith 'func-herald-archive' and operation_Name == 'ArchiveCanonicalEvent' and success == true | summarize sum(itemCount));\nlet parked = toscalar(traces | where message has 'Moving message to queue' | summarize count());\nprint Metric = 'Azure changes received', Value = tolong(coalesce(received, 0))\n| union (print Metric = 'Rejected by Herald', Value = tolong(coalesce(rejected, 0)))\n| union (print Metric = 'Archived and delivered', Value = tolong(coalesce(archived, 0)))\n| union (print Metric = 'Messages moved to failed queues', Value = tolong(coalesce(parked, 0)))",
         "size": 4,
         "title": "At a glance",
         "timeContext": {
@@ -160,7 +160,7 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "traces\n| where cloud_RoleName startswith 'func-herald-feed' and message startswith 'Rejected Event Grid input:' and message has ', shape '\n| extend Reason = extract(@'^Rejected Event Grid input: (.*) \\(event ', 1, message), Operation = extract(@', operation (.*), shape ', 1, message), Shape = extract(@', shape (.*)\\)$', 1, message)\n| summarize Changes = sum(itemCount), Last = max(timestamp) by Reason, Operation, ['Shape of the resource ID'] = Shape\n| order by Changes desc",
+        "query": "traces\n| where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' and message startswith 'Rejected Event Grid input:' and message has ', shape '\n| extend Reason = extract(@'^Rejected Event Grid input: (.*) \\(event ', 1, message), Operation = extract(@', operation (.*), shape ', 1, message), Shape = extract(@', shape (.*)\\)$', 1, message)\n| summarize Changes = sum(itemCount), Last = max(timestamp) by Reason, Operation, ['Shape of the resource ID'] = Shape\n| order by Changes desc",
         "size": 4,
         "title": "Why events are rejected",
         "timeContext": {
