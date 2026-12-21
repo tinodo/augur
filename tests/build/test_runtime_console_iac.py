@@ -532,6 +532,9 @@ class WorkbookTests(unittest.TestCase):
         self.assertNotRegex(tiles, r"rejected = toscalar\(requests")
         rejections = items["rejections"]["content"]["query"]
         self.assertIn(counted, rejections)
+        # The grid shows a value that starts with /subscriptions/ as the name of
+        # a resource, which would turn a shape into "{name}/{name}/{name}".
+        self.assertIn("Shape = trim_start('/', extract(", rejections)
         self.assertNotIn("EventGridInputException", rejections)
         self.assertIn(
             f"not({line})",
