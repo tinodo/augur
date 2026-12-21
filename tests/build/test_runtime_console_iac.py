@@ -524,11 +524,14 @@ class WorkbookTests(unittest.TestCase):
     ) -> None:
         items = {item["name"]: item for item in self.documents()["herald"]["items"]}
         line = "message startswith 'Rejected Event Grid input:' and message has ', shape '"
+        # The host writes every log line a second time as a console row that has
+        # no operation, so a refusal is counted from the intake function's row.
+        counted = f"operation_Name == 'ResourceGroupEventGrid' and {line}"
         tiles = items["tiles"]["content"]["query"]
-        self.assertIn(line, tiles)
+        self.assertIn(counted, tiles)
         self.assertNotRegex(tiles, r"rejected = toscalar\(requests")
         rejections = items["rejections"]["content"]["query"]
-        self.assertIn(line, rejections)
+        self.assertIn(counted, rejections)
         self.assertNotIn("EventGridInputException", rejections)
         self.assertIn(
             f"not({line})",
