@@ -160,7 +160,7 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "traces\n| where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' and message startswith 'Rejected Event Grid input:' and message has ', shape '\n| extend Reason = extract(@'^Rejected Event Grid input: (.*) \\(event ', 1, message), Operation = extract(@', operation (.*), shape ', 1, message), Shape = extract(@', shape (.*)\\)$', 1, message)\n| summarize Changes = sum(itemCount), Last = max(timestamp) by Reason, Operation, ['Shape of the resource ID'] = Shape\n| order by Changes desc",
+        "query": "traces\n| where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' and message startswith 'Rejected Event Grid input:' and message has ', shape '\n| extend Reason = extract(@'^Rejected Event Grid input: (.*) \\(event ', 1, message), Operation = extract(@', operation (.*), shape ', 1, message), Shape = trim_start('/', extract(@', shape (.*)\\)$', 1, message))\n| summarize Changes = sum(itemCount), Last = max(timestamp) by Reason, Operation, ['Shape of the resource ID'] = Shape\n| order by Changes desc",
         "size": 4,
         "title": "Why events are rejected",
         "timeContext": {
