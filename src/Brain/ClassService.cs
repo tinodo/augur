@@ -125,7 +125,8 @@ public sealed class ClassService(
     public static string ProjectionId(string resourceType, string epoch)
     {
         return "projection-" + CanonicalJson.Hash(
-            $"{resourceType}|{epoch}|{ClassFactSchema.Name}")[..32];
+            $"{KnowledgeService.TypeKey(resourceType)}|{epoch}|" +
+            ClassFactSchema.Name)[..32];
     }
 
     public async Task<ResourceClass> ReadAsync(

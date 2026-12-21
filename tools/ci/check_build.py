@@ -1433,7 +1433,7 @@ def validate_contract_pin_value(value: Any) -> list[str]:
         "bundleRoot": "contracts/feed/herald-v2",
         "manifest": "contracts/feed/bundle-manifest.json",
         "bundleSha256": EXPECTED_CONTRACT_SHA256,
-        "sourceCommit": "51363d4c82458d9fab074c5d804e8cc7a31b82e1",
+        "sourceCommit": "0e697a6baacc7a02f85fe477a9a96fc65981cc1c",
     }
     return (
         []

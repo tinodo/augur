@@ -370,9 +370,18 @@ public sealed class KnowledgeService(
     // one model call per value.
     public const int MaximumClasses = 32;
 
+    // Callers spell one resource type in more than one way (for instance
+    // "serverfarms" and "serverFarms"), and resource types do not differ by
+    // case, so what is learned about a type is keyed by its lower-case form.
+    // A record keeps the spelling it was learned for, for people to read.
+    public static string TypeKey(string resourceType)
+    {
+        return resourceType.ToLowerInvariant();
+    }
+
     public static string TypePrefix(string resourceType, string catalogHash)
     {
-        return CanonicalJson.Hash($"{resourceType}|{catalogHash}")[..12];
+        return CanonicalJson.Hash($"{TypeKey(resourceType)}|{catalogHash}")[..12];
     }
 
     // Records of one type and catalog, written under one epoch and record
@@ -397,7 +406,7 @@ public sealed class KnowledgeService(
         return "knowledge-" +
             ClassPrefix(resourceType, catalogHash, epoch) + "-" +
             CanonicalJson.Hash(
-                $"{resourceType}|{catalogHash}|{classKey}|{epoch}|" +
+                $"{TypeKey(resourceType)}|{catalogHash}|{classKey}|{epoch}|" +
                 RecordSchemaText())[..20];
     }
 

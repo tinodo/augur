@@ -184,11 +184,12 @@ rejections.
   resource's size and tier settings (for example its SKU name) from Azure
   Resource Graph. A model, asked once per resource type about the first
   resource of that type Augur looks at, picks which of those settings change
-  what normal looks like. Resources of one type that differ in those settings
-  are different classes (at most 32 per type) and each class gets its own
-  answer. A resource whose settings Augur may not read stays unclassified.
-  Identifiers, addresses, dates, secrets, free text and any property that is
-  not a plain camel-case word never reach the model.
+  what normal looks like. A resource type is one type whatever its casing
+  (Azure spells `serverfarms` both ways). Resources of one type that differ in
+  those settings are different classes (at most 32 per type) and each class
+  gets its own answer. A resource whose settings Augur may not read stays
+  unclassified. Identifiers, addresses, dates, secrets, free text and any
+  property that is not a plain camel-case word never reach the model.
 - **What is normal for this resource.** A level with a fixed meaning, such as a
   percentage, may come from the model. For anything else, such as a count or a
   byte rate, the model only chooses the form of the rule: above or below the

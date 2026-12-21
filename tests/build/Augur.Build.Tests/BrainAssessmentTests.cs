@@ -925,6 +925,35 @@ public sealed class BrainAssessmentTests
     }
 
     [Fact]
+    public async Task TheSameTypeSpelledInTwoWaysIsOneTypeToLearnAbout()
+    {
+        var world = new BrainWorld();
+        world.Model.ClassPaths = ["sku.name"];
+        world.Namespaces["microsoft.web/serverfarms"] = "Microsoft.Web/serverfarms";
+        foreach ((string name, string type) in new[]
+            {
+                ("plan-one", "Microsoft.Web/serverfarms"),
+                ("plan-two", "Microsoft.Web/serverFarms"),
+            })
+        {
+            world.AddResource(name, type);
+            world.Shapes[name] = Shape(("sku.name", "P1v3"));
+            Assert.Equal(AssessmentOutcome.Proposed, (await world.AssessAsync(name)).Outcome);
+        }
+
+        Assert.Equal(1, world.Model.ClassCalls);
+        Assert.Equal(1, world.Model.Calls);
+        Assert.Single(world.Store.Records);
+        Assert.Single(world.Store.Projections);
+        Assert.Equal(
+            KnowledgeService.TypePrefix("Microsoft.Web/serverfarms", "hash"),
+            KnowledgeService.TypePrefix("Microsoft.Web/serverFarms", "hash"));
+        Assert.Equal(
+            ClassService.ProjectionId("Microsoft.Web/serverfarms", "epoch"),
+            ClassService.ProjectionId("MICROSOFT.WEB/SERVERFARMS", "epoch"));
+    }
+
+    [Fact]
     public async Task ClassPropertiesAreChosenOnceForATypeAndReadForEveryResource()
     {
         var world = new BrainWorld();
@@ -1705,6 +1734,10 @@ public sealed class BrainAssessmentTests
 
         public Dictionary<string, string> Types { get; } = [];
 
+        // The metric namespace Azure names for a type (by the type in lower
+        // case), whatever the casing of the resource id that asked for it.
+        public Dictionary<string, string> Namespaces { get; } = [];
+
         // The redacted shape Azure gives for a resource, by its name. A
         // resource without one is unclassified.
         public Dictionary<string, IReadOnlyDictionary<string, string>> Shapes { get; } = [];
@@ -1803,13 +1836,16 @@ public sealed class BrainAssessmentTests
             {
                 Calls++;
                 string type = ArmIdentifiers.TypeOf(resourceId);
+                string metricNamespace = world.Namespaces.GetValueOrDefault(
+                    type.ToLowerInvariant(),
+                    type);
                 IReadOnlyList<MetricDefinition> result = world.NoDefinitions
                     ? []
                     :
                     [
                         new MetricDefinition(
                             "Availability",
-                            type,
+                            metricNamespace,
                             "Percent",
                             ["Average", "Minimum"],
                             "PT1M",
@@ -1817,7 +1853,7 @@ public sealed class BrainAssessmentTests
                             false),
                         new MetricDefinition(
                             "Transactions",
-                            type,
+                            metricNamespace,
                             "Count",
                             ["Total"],
                             "PT1M",
@@ -1825,7 +1861,7 @@ public sealed class BrainAssessmentTests
                             false),
                         new MetricDefinition(
                             "Egress",
-                            type,
+                            metricNamespace,
                             "Bytes",
                             ["Total", "Average"],
                             "PT1M",

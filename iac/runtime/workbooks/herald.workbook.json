@@ -4,7 +4,7 @@
     {
       "type": 1,
       "content": {
-        "json": "# Herald operations\nA live view of the deployed event feed: Azure resource changes come in, are cleaned, archived and delivered to consumers. Everything below is read from Herald's own Application Insights, so it shows what really happened, not what the design intends.\n\n**How to read it:** the funnel shows every stage an event passes through. *Failed* at the first stage means Azure sent changes that Herald refused on purpose; *Why events are rejected* says why. Anything under *Messages moved to failed queues* needs a look."
+        "json": "# Herald operations\nA live view of the deployed event feed: Azure resource changes come in, are cleaned, archived and delivered to consumers. Everything below is read from Herald's own Application Insights, so it shows what really happened, not what the design intends.\n\n**How to read it:** the funnel shows every stage an event passes through. *Failed* means a fault: a run that did not finish. A change that Herald reads and refuses on purpose is counted as *Rejected by Herald*, and *Why events are rejected* says why and what kind of change it was. Anything under *Messages moved to failed queues* needs a look."
       },
       "name": "intro"
     },
@@ -45,7 +45,7 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "let received = toscalar(requests | where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' | summarize sum(itemCount));\nlet rejected = toscalar(requests | where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' and success == false | summarize sum(itemCount));\nlet archived = toscalar(requests | where cloud_RoleName startswith 'func-herald-archive' and operation_Name == 'ArchiveCanonicalEvent' and success == true | summarize sum(itemCount));\nlet parked = toscalar(traces | where message has 'Moving message to queue' | summarize count());\nprint Metric = 'Azure changes received', Value = tolong(coalesce(received, 0))\n| union (print Metric = 'Rejected by Herald', Value = tolong(coalesce(rejected, 0)))\n| union (print Metric = 'Archived and delivered', Value = tolong(coalesce(archived, 0)))\n| union (print Metric = 'Messages moved to failed queues', Value = tolong(coalesce(parked, 0)))",
+        "query": "let received = toscalar(requests | where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' | summarize sum(itemCount));\nlet rejected = toscalar(traces | where cloud_RoleName startswith 'func-herald-feed' and message startswith 'Rejected Event Grid input:' and message has ', shape ' | summarize sum(itemCount));\nlet archived = toscalar(requests | where cloud_RoleName startswith 'func-herald-archive' and operation_Name == 'ArchiveCanonicalEvent' and success == true | summarize sum(itemCount));\nlet parked = toscalar(traces | where message has 'Moving message to queue' | summarize count());\nprint Metric = 'Azure changes received', Value = tolong(coalesce(received, 0))\n| union (print Metric = 'Rejected by Herald', Value = tolong(coalesce(rejected, 0)))\n| union (print Metric = 'Archived and delivered', Value = tolong(coalesce(archived, 0)))\n| union (print Metric = 'Messages moved to failed queues', Value = tolong(coalesce(parked, 0)))",
         "size": 4,
         "title": "At a glance",
         "timeContext": {
@@ -160,7 +160,7 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "exceptions\n| where type endswith 'EventGridInputException'\n| summarize Count = sum(itemCount), Last = max(timestamp) by Reason = substring(outerMessage, 0, 160)\n| order by Count desc",
+        "query": "traces\n| where cloud_RoleName startswith 'func-herald-feed' and message startswith 'Rejected Event Grid input:' and message has ', shape '\n| extend Reason = extract(@'^Rejected Event Grid input: (.*) \\(event ', 1, message), Operation = extract(@', operation (.*), shape ', 1, message), Shape = extract(@', shape (.*)\\)$', 1, message)\n| summarize Changes = sum(itemCount), Last = max(timestamp) by Reason, Operation, ['Shape of the resource ID'] = Shape\n| order by Changes desc",
         "size": 4,
         "title": "Why events are rejected",
         "timeContext": {
@@ -185,7 +185,7 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "traces\n| where message has 'Moving message to queue' or message startswith 'Rejected'\n| project Time = timestamp, Worker = cloud_RoleName, Event = substring(message, 0, 220)\n| order by Time desc\n| take 50",
+        "query": "traces\n| where message has 'Moving message to queue' or (message startswith 'Rejected' and not(message startswith 'Rejected Event Grid input:' and message has ', shape '))\n| project Time = timestamp, Worker = cloud_RoleName, Event = substring(message, 0, 220)\n| order by Time desc\n| take 50",
         "size": 4,
         "title": "Messages moved to failed queues",
         "timeContext": {
@@ -346,7 +346,7 @@
     {
       "type": 1,
       "content": {
-        "json": "**Notes.** Counts come from Application Insights request telemetry, which is never sampled. Live queue depths, the newest archived events and the consumer registry are in the Herald operator console, because queue depth is not available as a live Azure Monitor metric (storage reports it once a day).\n\n**Rejected Azure events.** Herald only accepts changes to plain resources. Changes to nested items such as role assignments, locks or diagnostic settings are rejected (*EventGridInputException*), and Azure then retries each delivery up to 10 times within an hour. Those retries are the failed *Azure change received* runs; the events are not archived by design."
+        "json": "**Notes.** Counts of runs come from Application Insights request telemetry, which is never sampled. The count of rejected changes comes from log lines, which Application Insights can thin out when many arrive at once; the count is scaled back up. Live queue depths, the newest archived events and the consumer registry are in the Herald operator console, because queue depth is not available as a live Azure Monitor metric (storage reports it once a day).\n\n**Rejected Azure events.** Herald accepts a change to one resource, in any casing of its ID, and refuses on purpose what its contract does not carry: changes to nested items such as a role assignment on a resource, a lock or a diagnostic setting, and events that disagree with themselves. A refusal is logged as *Rejected Event Grid input* and answered as received, so Azure does not send it again. It is counted under *Rejected by Herald* and *Why events are rejected*, not as a failed run, and Azure's own *delivered* count includes the changes Herald refused. Before 21 December 2026 a refusal was an error: Azure sent each refused change up to 7 times in an hour and then dropped it, so older failed runs and *EventGridInputException* lines count those attempts and not changes. Herald also refused any change whose ID carried *resourcegroups* in lower case, which is how Azure reports many template deployments; it accepts them now."
       },
       "name": "notes"
     }

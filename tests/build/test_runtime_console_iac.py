@@ -519,6 +519,22 @@ class WorkbookTests(unittest.TestCase):
         self.assertIn("__EVENT_GRID_TOPIC_ID__", json.dumps(self.documents()["herald"]))
         self.assertNotIn("__EVENT_GRID_TOPIC_ID__", json.dumps(self.documents()["augur"]))
 
+    def test_herald_counts_a_refusal_from_its_log_line_and_not_as_a_failed_run(
+        self,
+    ) -> None:
+        items = {item["name"]: item for item in self.documents()["herald"]["items"]}
+        line = "message startswith 'Rejected Event Grid input:' and message has ', shape '"
+        tiles = items["tiles"]["content"]["query"]
+        self.assertIn(line, tiles)
+        self.assertNotRegex(tiles, r"rejected = toscalar\(requests")
+        rejections = items["rejections"]["content"]["query"]
+        self.assertIn(line, rejections)
+        self.assertNotIn("EventGridInputException", rejections)
+        self.assertIn(
+            f"not({line})",
+            items["parked"]["content"]["query"],
+        )
+
     def test_workbook_template_grants_nothing_and_binds_the_component(self) -> None:
         self.assertNotIn("Microsoft.Authorization", WORKBOOK_TEMPLATE)
         self.assertIn("sourceId: componentId", WORKBOOK_TEMPLATE)
