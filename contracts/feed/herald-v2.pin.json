@@ -5,5 +5,5 @@
   "bundleRoot": "contracts/feed/herald-v2",
   "manifest": "contracts/feed/bundle-manifest.json",
   "bundleSha256": "b0ddb57dde8d3eb0888cdd0b2029e28e2788fa06c201f13643d08d1489a75c24",
-  "sourceCommit": "51363d4c82458d9fab074c5d804e8cc7a31b82e1"
+  "sourceCommit": "0e697a6baacc7a02f85fe477a9a96fc65981cc1c"
 }
