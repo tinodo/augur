@@ -190,7 +190,9 @@ public sealed class BrainAssessmentTests
         Assert.Equal("storage-one", item.Resource);
         Assert.Equal("Add monitoring for storage-one", item.Headline);
         Assert.Contains("Availability is below 99", item.Condition);
-        Assert.Contains("0 times in", item.Evidence);
+        Assert.Contains("The level has a meaning of its own", item.Evidence);
+        Assert.Contains("Over the last 14 days this would have fired 0 times in", item.Evidence);
+        Assert.DoesNotContain("not used to choose", item.Evidence);
 
         DecisionResult approved = (await service.ApproveAsync(
             [new ApprovalItem(proposalId, item.Hash)],
