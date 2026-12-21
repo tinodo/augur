@@ -44,9 +44,10 @@ and private data endpoints.
    hours, and when you choose **Check resources now**. Under **Waiting for
    your approval** each proposal shows the resource, the condition in plain
    words (for example, "Total Transactions is above 80 over 15 minutes"), why,
-   what the level was measured from, how often it would have fired on recent
-   days that were not used to choose it, and about what it costs
-   (a rule is roughly ten US cents a month).
+   what the level was measured from (or that it has a meaning of its own, such
+   as a percentage), how often it would have fired in the history that was
+   checked, on days that were not used to choose a measured level, and about
+   what it costs (a rule is roughly ten US cents a month).
 3. Choose **Review** to see the exact request, then **Approve**. To approve
    several, select them and choose **Approve selected** (at most 25 at a time).
    Augur sends you to Microsoft Entra for a moment, usually without asking you

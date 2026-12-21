@@ -759,7 +759,7 @@ public sealed class ProposalValidator(AutopilotOptions options)
             parts.Add(basis);
         }
 
-        parts.Add(ReplayText(context, basis is not null));
+        parts.Add(ReplayText(context, basis is not null && IsMeasured(context)));
         string? facts = ClassText(context);
         if (facts is not null)
         {
@@ -767,6 +767,16 @@ public sealed class ProposalValidator(AutopilotOptions options)
         }
 
         return string.Join(' ', parts);
+    }
+
+    // Whether the level was measured from the resource's history, which is
+    // what makes the replay a test on days that were not used for it.
+    private static bool IsMeasured(JsonElement context)
+    {
+        return context.TryGetProperty("basis", out JsonElement basis)
+            && basis.ValueKind == JsonValueKind.Object
+            && Word(basis, "form", out string form)
+            && form == "baseline";
     }
 
     // Where the level of the rule comes from, next to the number: measured
