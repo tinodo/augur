@@ -130,6 +130,12 @@ static void AddAutopilot(
                     state.GetBlobContainerClient(
                         ConsoleContainers.State),
                     "assess-throttle.json")));
+        services.AddSingleton<ILearningReader>(
+            new BlobLearningReader(
+                StorageClients.Container(
+                    configuration["Console:AugurBlobServiceUri"],
+                    credential,
+                    AutopilotContainers.Proposals)));
     }
     else
     {
@@ -139,8 +145,10 @@ static void AddAutopilot(
         services.AddSingleton<IOutcomeReader>(unavailable);
         services.AddSingleton<IOperationDispatcher>(unavailable);
         services.AddSingleton<IAssessmentThrottle>(unavailable);
+        services.AddSingleton<ILearningReader>(new NoLearning());
     }
 
     services.AddSingleton<AutopilotService>();
     services.AddSingleton<DeliveryService>();
+    services.AddSingleton<LearningService>();
 }

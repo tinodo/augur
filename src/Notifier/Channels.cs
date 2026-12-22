@@ -153,8 +153,8 @@ public sealed class MailChannel(
                         subject = message.Subject,
                         body = new
                         {
-                            contentType = "Text",
-                            content = message.Text + "\n\n" + message.Url,
+                            contentType = "HTML",
+                            content = MailLayout.Render(message),
                         },
                         toRecipients = new[]
                         {
@@ -393,8 +393,40 @@ public sealed class TeamsChannel(
 
     public static JsonContent Card(NotificationMessage message)
     {
-        // One Adaptive Card with the summary and one Open button. A webhook
-        // card cannot carry a decision, so the button only opens the console.
+        // One Adaptive Card with a headline, the words of the message, the
+        // closing note and one Open button. A webhook card cannot carry a
+        // decision, so the button only opens the console. The words come from
+        // a route name an operator typed, and Teams reads the text of a
+        // TextBlock as Markdown, so a name that looks like a link would turn
+        // into one. A TextRun is shown as it is.
+        (string body, string footer) = message.Split();
+        var blocks = new List<object>
+        {
+            new
+            {
+                type = "Container",
+                style = "emphasis",
+                items = new object[]
+                {
+                    new
+                    {
+                        type = "TextBlock",
+                        text = "AUGUR",
+                        size = "Small",
+                        weight = "Bolder",
+                        isSubtle = true,
+                    },
+                    Words(message.Subject, size: "Medium", weight: "Bolder"),
+                },
+            },
+            Words(body, spacing: "Medium"),
+        };
+        if (footer.Length > 0)
+        {
+            blocks.Add(
+                Words(footer, size: "Small", subtle: true, spacing: "Medium"));
+        }
+
         return JsonContent.Create(
             new
             {
@@ -409,22 +441,8 @@ public sealed class TeamsChannel(
                         {
                             type = "AdaptiveCard",
                             version = "1.4",
-                            body = new object[]
-                            {
-                                new
-                                {
-                                    type = "TextBlock",
-                                    text = message.Subject,
-                                    weight = "Bolder",
-                                    wrap = true,
-                                },
-                                new
-                                {
-                                    type = "TextBlock",
-                                    text = message.Text,
-                                    wrap = true,
-                                },
-                            },
+                            msteams = new { width = "Full" },
+                            body = blocks,
                             actions = new[]
                             {
                                 new
@@ -438,6 +456,46 @@ public sealed class TeamsChannel(
                     },
                 },
             });
+    }
+
+    private static Dictionary<string, object> Words(
+        string text,
+        string? size = null,
+        string? weight = null,
+        bool subtle = false,
+        string? spacing = null)
+    {
+        var run = new Dictionary<string, object>
+        {
+            ["type"] = "TextRun",
+            ["text"] = text,
+        };
+        if (size is not null)
+        {
+            run["size"] = size;
+        }
+
+        if (weight is not null)
+        {
+            run["weight"] = weight;
+        }
+
+        if (subtle)
+        {
+            run["isSubtle"] = true;
+        }
+
+        var block = new Dictionary<string, object>
+        {
+            ["type"] = "RichTextBlock",
+            ["inlines"] = new object[] { run },
+        };
+        if (spacing is not null)
+        {
+            block["spacing"] = spacing;
+        }
+
+        return block;
     }
 
     private static string Describe(HttpStatusCode status)

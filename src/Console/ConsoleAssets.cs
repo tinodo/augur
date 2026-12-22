@@ -39,6 +39,9 @@ public static class ConsoleAssets
             ["assets/console.js"] = Read(
                 "console/console.js",
                 "text/javascript; charset=utf-8"),
+            ["assets/favicon.svg"] = Read(
+                "console/favicon.svg",
+                "image/svg+xml"),
         };
         return items;
     }

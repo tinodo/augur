@@ -9,7 +9,18 @@ public sealed record NotificationMessage(
     string Kind,
     string Subject,
     string Text,
-    string Url);
+    string Url)
+{
+    // The words of the message, and the closing note that says it only points
+    // to the console. A channel that can show them apart does.
+    public (string Body, string Footer) Split()
+    {
+        int cut = Text.LastIndexOf("\n\n", StringComparison.Ordinal);
+        return cut < 0
+            ? (Text, string.Empty)
+            : (Text[..cut], Text[(cut + 2)..]);
+    }
+}
 
 public static class MessageKinds
 {
@@ -45,7 +56,7 @@ public static class Messages
             $"approval for {routeName}. The oldest was proposed " +
             $"{Age(oldest)} ago. A proposal that is not decided in time " +
             "expires and creates nothing.\n\n" + Footer,
-            options.ConsoleUrl);
+            Link(options, "approvals"));
     }
 
     public static NotificationMessage Escalation(
@@ -61,7 +72,7 @@ public static class Messages
             $"waited more than {Age(waited)} for {routeName} and nobody " +
             "has decided. You are told because you are the backup for this " +
             "team.\n\n" + Footer,
-            options.ConsoleUrl);
+            Link(options, "approvals"));
     }
 
     public static NotificationMessage Expiry(
@@ -76,7 +87,7 @@ public static class Messages
             $"{routeName} expired without a decision. Nothing was changed in " +
             "Azure. Augur proposes it again if it still applies.\n\n" +
             Footer,
-            options.ConsoleUrl);
+            Link(options, "approvals"));
     }
 
     public static NotificationMessage Outcome(
@@ -108,7 +119,7 @@ public static class Messages
             $"Augur: approved changes for {routeName}: {summary}",
             $"Approved changes for {routeName} were carried out: {summary}. " +
             "The console shows what each one was.\n\n" + Footer,
-            options.ConsoleUrl);
+            Link(options, "approvals"));
     }
 
     public static NotificationMessage Unowned(
@@ -122,7 +133,7 @@ public static class Messages
             "no responsible team, so only an operator can approve it. " +
             "Declare which team owns the resource, or approve it yourself.\n\n" +
             Footer,
-            options.ConsoleUrl);
+            Link(options, "approvals"));
     }
 
     public static NotificationMessage Failure(
@@ -136,8 +147,8 @@ public static class Messages
             $"Augur: a message to {routeName} could not be delivered",
             $"A message to the destination '{destination}' of {routeName} " +
             $"was not delivered: {detail} Check the destination in the " +
-            "console, under Who is told and who approves.\n\n" + Footer,
-            options.ConsoleUrl);
+            "console, under Teams.\n\n" + Footer,
+            Link(options, "teams"));
     }
 
     public static NotificationMessage Test(
@@ -151,6 +162,14 @@ public static class Messages
             $"destination of {routeName}. If you can read this, the " +
             "destination works.\n\n" + Footer,
             options.ConsoleUrl);
+    }
+
+    // The console address is checked when the settings are read (https, no
+    // user, no query, no fragment). A message adds one fixed view name to it
+    // and nothing else, so the link never leaves the console.
+    private static string Link(NotifierOptions options, string view)
+    {
+        return options.ConsoleUrl + "?view=" + view;
     }
 
     private static string Many(int count, string one, string many)

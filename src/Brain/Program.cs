@@ -48,6 +48,11 @@ Host.CreateDefaultBuilder(args)
         services.AddSingleton<IKnowledgeStore>(knowledge);
         services.AddSingleton<IClassStore>(knowledge);
         services.AddSingleton<IModelBudget>(knowledge);
+        services.AddSingleton<ILearningSource>(knowledge);
+        services.AddSingleton<ILearningSummaryStore>(
+            new BlobLearningSummaryStore(
+                state.GetBlobContainerClient(BrainContainers.Proposals)));
+        services.AddSingleton<ILearningSummaryPublisher, LearningSummaryPublisher>();
         services.AddSingleton<IProposalStore>(
             new BlobProposalStore(
                 state.GetBlobContainerClient(BrainContainers.Proposals)));

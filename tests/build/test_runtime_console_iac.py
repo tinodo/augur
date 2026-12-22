@@ -504,6 +504,21 @@ class WorkbookTests(unittest.TestCase):
             for product, path in WORKBOOK_FILES.items()
         }
 
+    @classmethod
+    def flatten(cls, items: list[dict]) -> list[dict]:
+        found: list[dict] = []
+        for item in items:
+            found.append(item)
+            if item.get("type") == 12:
+                found.extend(cls.flatten(item["content"]["items"]))
+        return found
+
+    def named(self, product: str) -> dict[str, dict]:
+        return {
+            item["name"]: item
+            for item in self.flatten(self.documents()[product]["items"])
+        }
+
     def test_each_workbook_reads_only_its_own_products_telemetry(self) -> None:
         for product, document in self.documents().items():
             text = json.dumps(document)
@@ -522,7 +537,7 @@ class WorkbookTests(unittest.TestCase):
     def test_herald_counts_a_refusal_from_its_log_line_and_not_as_a_failed_run(
         self,
     ) -> None:
-        items = {item["name"]: item for item in self.documents()["herald"]["items"]}
+        items = self.named("herald")
         line = "message startswith 'Rejected Event Grid input:' and message has ', shape '"
         # The host writes every log line a second time as a console row that has
         # no operation, so a refusal is counted from the intake function's row.
@@ -540,6 +555,71 @@ class WorkbookTests(unittest.TestCase):
             f"not({line})",
             items["parked"]["content"]["query"],
         )
+        for name in ("rejection-reasons", "rejection-operations", "rejections-over-time"):
+            self.assertIn(counted, items[name]["content"]["query"], name)
+
+    def test_every_log_line_is_counted_once(self) -> None:
+        # Each line a function writes also reaches the console as a second row
+        # that has no operation, so a query that counts those lines keeps only
+        # the row of the function. The queue processor's own lines have no
+        # operation and appear once, so they must not be filtered that way.
+        queue_line = "message has 'Moving message to queue'"
+        for product, document in self.documents().items():
+            for item in self.flatten(document["items"]):
+                query = item.get("content", {}).get("query", "")
+                label = (product, item["name"])
+                self.assertNotRegex(
+                    query,
+                    r"operation_Name != '' and " + re.escape(queue_line),
+                    label,
+                )
+                for statement in query.split(";\n"):
+                    if not re.search(r"\btraces\b", statement):
+                        continue
+                    if "operation_Name != ''" in statement or "operation_Name == '" in statement:
+                        continue
+                    self.assertIn(queue_line, statement, label)
+                    self.assertNotIn("startswith", statement, label)
+
+    def test_each_workbook_is_a_set_of_tabs_that_all_lead_somewhere(self) -> None:
+        for product, document in self.documents().items():
+            top = document["items"]
+            parameters = next(item for item in top if item["type"] == 9)
+            tab = next(
+                parameter
+                for parameter in parameters["content"]["parameters"]
+                if parameter["name"] == "Tab"
+            )
+            links = next(item for item in top if item["type"] == 11)
+            self.assertEqual(links["content"]["style"], "tabs")
+            keys = [link["subTarget"] for link in links["content"]["links"]]
+            self.assertEqual(len(keys), len(set(keys)), product)
+            self.assertIn(tab["value"], keys)
+            for link in links["content"]["links"]:
+                self.assertEqual(link["linkTarget"], "parameter")
+                self.assertEqual(link["cellValue"], "Tab")
+                self.assertTrue(link["linkLabel"].strip())
+            shown = [
+                item["conditionalVisibility"]["value"]
+                for item in top
+                if item["type"] == 12
+            ]
+            # One group per tab, and nothing but the groups is hidden by a tab.
+            self.assertEqual(sorted(shown), sorted(keys), product)
+            for item in top:
+                if item["type"] == 12:
+                    condition = item["conditionalVisibility"]
+                    self.assertEqual(condition["parameterName"], "Tab")
+                    self.assertEqual(condition["comparison"], "isEqualTo")
+            # The status line answers the first question on the first tab.
+            first = next(
+                item
+                for item in top
+                if item["type"] == 12
+                and item["conditionalVisibility"]["value"] == tab["value"]
+            )
+            self.assertEqual(first["content"]["items"][0]["name"], "status")
+            self.assertEqual(self.named(product)["status"]["content"]["gridSettings"]["rowLimit"], 1)
 
     def test_workbook_template_grants_nothing_and_binds_the_component(self) -> None:
         self.assertNotIn("Microsoft.Authorization", WORKBOOK_TEMPLATE)
@@ -551,18 +631,15 @@ class WorkbookTests(unittest.TestCase):
     def test_inventory_is_limited_to_the_deployment_resource_group(self) -> None:
         self.assertIn("'__RESOURCE_GROUP__'", WORKBOOK_TEMPLATE)
         self.assertIn("resourceGroup().name", WORKBOOK_TEMPLATE)
-        for product, document in self.documents().items():
-            inventory = next(
-                item for item in document["items"] if item["name"] == "inventory"
-            )
-            query = inventory["content"]["query"]
+        for product in WORKBOOK_FILES:
+            query = self.named(product)["inventory"]["content"]["query"]
             self.assertIn("where resourceGroup =~ '__RESOURCE_GROUP__'", query)
             self.assertIn(f"tostring(tags.product) == '{product}'", query)
 
     def test_workbook_items_are_unique_and_queries_are_read_only(self) -> None:
         for product, document in self.documents().items():
             self.assertEqual(document["version"], "Notebook/1.0")
-            names = [item["name"] for item in document["items"]]
+            names = [item["name"] for item in self.flatten(document["items"])]
             self.assertEqual(len(names), len(set(names)), product)
             queries = self.queries(document)
             self.assertGreaterEqual(len(queries), 7)
@@ -572,11 +649,11 @@ class WorkbookTests(unittest.TestCase):
                     re.search(r"(?m)^\s*\.(set|append|drop|ingest|alter)\b", query)
                 )
 
-    @staticmethod
-    def queries(document: dict) -> list[str]:
+    @classmethod
+    def queries(cls, document: dict) -> list[str]:
         return [
             item["content"]["query"]
-            for item in document["items"]
+            for item in cls.flatten(document["items"])
             if "query" in item.get("content", {})
         ]
 

@@ -270,15 +270,147 @@ public sealed class BlobProposalStore(BlobContainerClient container)
 public sealed class BlobKnowledgeStore(
     BlobContainerClient container,
     BrainOptions options)
-    : IKnowledgeStore, IClassStore, IModelBudget
+    : IKnowledgeStore, IClassStore, IModelBudget, ILearningSource
 {
     private const int Attempts = 5;
+    private const int MaximumRecordBytes = 32 * 1024;
 
     // A lock is leased for a minute, which is longer than a model call is
     // allowed to take, and an instance that wants it waits this long for it.
     private static readonly TimeSpan LockLease = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan LockWait = TimeSpan.FromSeconds(40);
     private static readonly TimeSpan LockPoll = TimeSpan.FromSeconds(1);
+
+    public async Task<LearningListing<KnowledgeRecord>> ListRecordsAsync(
+        int limit,
+        CancellationToken cancellationToken)
+    {
+        return await ListAsync<KnowledgeRecord>(
+            "records/",
+            limit,
+            cancellationToken);
+    }
+
+    public async Task<LearningListing<ClassProjection>> ListProjectionsAsync(
+        int limit,
+        CancellationToken cancellationToken)
+    {
+        return await ListAsync<ClassProjection>(
+            "projections/",
+            limit,
+            cancellationToken);
+    }
+
+    // Calls reserved on one UTC day. A day with no blob has had none. A ledger
+    // that cannot be read counts as used up, because that is how the Brain
+    // reserves a call: it takes none until the ledger can be read.
+    public async Task<int> CallsOnAsync(
+        DateTimeOffset day,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            BlobDownloadResult download = (await container
+                .GetBlobClient($"budget/{day.UtcDateTime:yyyyMMdd}.json")
+                .DownloadContentAsync(cancellationToken)).Value;
+            using JsonDocument json =
+                JsonDocument.Parse(download.Content.ToMemory());
+            return json.RootElement.TryGetProperty(
+                    "calls",
+                    out JsonElement calls)
+                && calls.TryGetInt32(out int parsed)
+                ? Math.Max(parsed, 0)
+                : options.ModelCallsPerDay;
+        }
+        catch (RequestFailedException exception)
+            when (exception.Status == 404)
+        {
+            return 0;
+        }
+        catch (JsonException)
+        {
+            return options.ModelCallsPerDay;
+        }
+    }
+
+    // Reads one kind of kept record, up to a limit. A listing comes in name
+    // order, which is by hash and says nothing about age, so a listing cut
+    // short at the limit is reported as such and never as complete. So is one
+    // in which a record was missing, too large or could not be read.
+    private async Task<LearningListing<T>> ListAsync<T>(
+        string prefix,
+        int limit,
+        CancellationToken cancellationToken)
+    {
+        var names = new List<(string Name, ETag? Tag)>();
+        bool truncated = false;
+        await foreach (BlobItem item in container.GetBlobsAsync(
+            BlobTraits.None,
+            BlobStates.None,
+            prefix,
+            cancellationToken))
+        {
+            if (names.Count >= limit)
+            {
+                truncated = true;
+                break;
+            }
+
+            if (item.Properties.ContentLength is > 0 and <= MaximumRecordBytes)
+            {
+                names.Add((item.Name, item.Properties.ETag));
+            }
+            else
+            {
+                truncated = true;
+            }
+        }
+
+        var results = new T?[names.Count];
+        int unreadable = 0;
+        await Parallel.ForEachAsync(
+            Enumerable.Range(0, names.Count),
+            new ParallelOptions
+            {
+                MaxDegreeOfParallelism = 6,
+                CancellationToken = cancellationToken,
+            },
+            async (index, token) =>
+            {
+                try
+                {
+                    // The size was checked on the listing. Asking for that
+                    // very version keeps a blob that was replaced since then
+                    // from getting past the check.
+                    var conditions = new BlobRequestConditions
+                    {
+                        IfMatch = names[index].Tag,
+                    };
+                    BlobDownloadResult download = (await container
+                        .GetBlobClient(names[index].Name)
+                        .DownloadContentAsync(
+                            new BlobDownloadOptions { Conditions = conditions },
+                            token)).Value;
+                    results[index] = JsonSerializer.Deserialize<T>(
+                        download.Content.ToMemory().Span,
+                        RuntimeJsonOptions.Web);
+                }
+                catch (Exception exception)
+                    when (exception is JsonException
+                        or RequestFailedException)
+                {
+                    results[index] = default;
+                }
+
+                if (results[index] is null)
+                {
+                    Interlocked.Increment(ref unreadable);
+                }
+            });
+        return new LearningListing<T>(
+            results.OfType<T>().ToArray(),
+            truncated || unreadable > 0);
+    }
 
     public async Task<int> CountAsync(
         string classPrefix,

@@ -486,6 +486,49 @@ public sealed class ConsoleRuntimeTests
     }
 
     [Fact]
+    public void EveryElementTheScriptReachesForIsInThePageAndEveryViewHasATab()
+    {
+        Assert.True(ConsoleAssets.TryGet(null, out _, out byte[] html));
+        Assert.True(ConsoleAssets.TryGet("assets/console.js", out _, out byte[] script));
+        string page = System.Text.Encoding.UTF8.GetString(html);
+        string code = System.Text.Encoding.UTF8.GetString(script);
+
+        List<string> ids = System.Text.RegularExpressions.Regex
+            .Matches(page, @"\bid=""([^""]+)""")
+            .Select(match => match.Groups[1].Value)
+            .ToList();
+        Assert.Equal(ids.Count, ids.Distinct().Count());
+        string[] reached = System.Text.RegularExpressions.Regex
+            .Matches(code, @"\$\('([^']+)'\)")
+            .Select(match => match.Groups[1].Value)
+            .Distinct()
+            .ToArray();
+        Assert.All(reached, id => Assert.Contains(id, ids));
+
+        System.Text.RegularExpressions.Match list =
+            System.Text.RegularExpressions.Regex.Match(
+                code,
+                @"const VIEWS = \[([^\]]+)\]");
+        Assert.True(list.Success);
+        string[] views = System.Text.RegularExpressions.Regex
+            .Matches(list.Groups[1].Value, "'([a-z]+)'")
+            .Select(match => match.Groups[1].Value)
+            .ToArray();
+        Assert.NotEmpty(views);
+        foreach (string view in views)
+        {
+            Assert.Contains($"id=\"view-{view}\"", page);
+            Assert.Contains($"id=\"h-{view}\"", page);
+            Assert.Contains($"id=\"nav-{view}\"", page);
+            Assert.Contains($"href=\"?view={view}\"", page);
+        }
+
+        Assert.True(ConsoleAssets.TryGet("assets/favicon.svg", out string iconType, out byte[] icon));
+        Assert.StartsWith("image/svg+xml", iconType);
+        Assert.DoesNotContain("<script", System.Text.Encoding.UTF8.GetString(icon), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void ConsolePublicSurfaceNamesNoRuntimeIdentifiers()
     {
         foreach (string asset in new[]

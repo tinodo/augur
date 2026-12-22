@@ -5,31 +5,43 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Augur operations</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
   <link rel="stylesheet" href="/assets/console.css">
   <script src="/assets/console.js" defer></script>
 </head>
 <body>
-  <header class="top">
-    <div class="brand">
-      <span class="mark" aria-hidden="true">A</span>
-      <div>
-        <h1>Augur</h1>
-        <p>Operations console</p>
+  <div class="chrome">
+    <header class="top">
+      <div class="brand">
+        <span class="mark" aria-hidden="true">A</span>
+        <div>
+          <h1>Augur</h1>
+          <p>Operations console</p>
+        </div>
       </div>
-    </div>
-    <div class="controls">
-      <span class="live" aria-live="polite">
-        <span id="live-dot" class="dot"></span>
-        <span id="live-text">Connecting&hellip;</span>
-      </span>
-      <label class="auto">
-        <input id="auto" type="checkbox" checked>
-        Auto-refresh
-      </label>
-      <button id="refresh" type="button">Refresh now</button>
-      <span id="who" class="who"></span>
-    </div>
-  </header>
+      <div class="controls">
+        <span class="live" aria-live="polite">
+          <span id="live-dot" class="dot"></span>
+          <span id="live-text">Connecting&hellip;</span>
+        </span>
+        <label class="auto">
+          <input id="auto" type="checkbox" checked>
+          Auto-refresh
+        </label>
+        <button id="refresh" type="button">Refresh now</button>
+        <span id="who" class="who"></span>
+      </div>
+    </header>
+    <nav class="tabs" aria-label="Sections">
+      <a id="nav-overview" href="?view=overview" data-view="overview">Overview</a>
+      <a id="nav-approvals" href="?view=approvals" data-view="approvals">Approvals<span id="nav-approvals-count" class="count" role="status" hidden></span></a>
+      <a id="nav-rules" href="?view=rules" data-view="rules">Rules</a>
+      <a id="nav-learning" href="?view=learning" data-view="learning" hidden>Learning</a>
+      <a id="nav-teams" href="?view=teams" data-view="teams" hidden>Teams</a>
+      <a id="nav-pipeline" href="?view=pipeline" data-view="pipeline">Pipeline<span id="nav-pipeline-count" class="count bad" role="status" hidden></span></a>
+      <a id="nav-help" href="?view=help" data-view="help">Help</a>
+    </nav>
+  </div>
 
   <main>
     <div id="banner" class="banner" role="alert" hidden>
@@ -37,245 +49,382 @@
       <a id="banner-action" class="button-link" href="/.auth/login/aad?post_login_redirect_uri=%2F" hidden>Sign in again</a>
     </div>
 
-    <section id="autopilot" class="panel autopilot" aria-label="Monitoring Augur proposes" hidden>
-      <div class="panel-head">
-        <h2>Monitoring Augur proposes</h2>
+    <section id="view-overview" class="view" data-view="overview" aria-labelledby="h-overview">
+      <h2 id="h-overview" class="visually-hidden" tabindex="-1">Overview</h2>
+
+      <section id="status" class="status" role="status" aria-live="polite">
+        <span id="status-icon" class="icon" aria-hidden="true">&hellip;</span>
+        <div>
+          <strong id="status-title">Reading Augur&hellip;</strong>
+          <span id="status-detail" class="detail">One moment while the queues, the proposals and the rules are read.</span>
+        </div>
+      </section>
+
+      <section class="cards" aria-label="Summary">
+        <article class="card">
+          <h3>Waiting for approval</h3>
+          <p id="ov-waiting" class="big">&ndash;</p>
+          <p id="ov-waiting-note" class="note">Reading the proposals&hellip;</p>
+        </article>
+        <article class="card">
+          <h3>Alert rules</h3>
+          <p id="ov-rules" class="big">&ndash;</p>
+          <div class="meter" aria-hidden="true"><span id="ov-meter" class="fill"></span></div>
+          <p id="ov-rules-note" class="note">Reading the rules&hellip;</p>
+        </article>
+        <article id="card-model" class="card" hidden>
+          <h3>Model calls today</h3>
+          <p id="ov-model" class="big">&ndash;</p>
+          <p id="ov-model-note" class="note">Reading what Augur learned&hellip;</p>
+        </article>
+        <article id="card-learned" class="card" hidden>
+          <h3>Resource types learned</h3>
+          <p id="ov-learned" class="big">&ndash;</p>
+          <p id="ov-learned-note" class="note">Reading what Augur learned&hellip;</p>
+        </article>
+        <article class="card">
+          <h3>Events waiting</h3>
+          <p id="kpi-backlog" class="big">&ndash;</p>
+          <p id="kpi-backlog-note" class="note">Reading the queues&hellip;</p>
+        </article>
+        <article id="card-failed" class="card">
+          <h3>Failed messages</h3>
+          <p id="kpi-failed" class="big">&ndash;</p>
+          <p id="kpi-failed-note" class="note">Reading the queues&hellip;</p>
+        </article>
+      </section>
+
+      <section class="panel" aria-label="How Augur works">
+        <h3>How Augur works, live</h3>
+        <ol class="flow">
+          <li><strong>Herald</strong><span>Tells Augur a resource changed</span></li>
+          <li class="queue"><strong id="flow-q1">&ndash;</strong><span>events waiting in the inbox</span></li>
+          <li><strong>Brain</strong><span>Learns what to watch and tests it on history</span></li>
+          <li class="queue"><strong id="flow-proposals">&ndash;</strong><span>proposals waiting for you</span></li>
+          <li class="you"><strong>You</strong><span>Approve in this console</span></li>
+          <li><strong>Hands</strong><span>Creates exactly that alert rule</span></li>
+          <li class="queue"><strong id="flow-rules">&ndash;</strong><span>alert rules in place</span></li>
+        </ol>
+      </section>
+
+      <div class="layout">
+        <section class="panel" aria-label="Waiting for you">
+          <div class="panel-head">
+            <h3>Waiting for you</h3>
+            <a href="?view=approvals" data-view-link="approvals">See all</a>
+          </div>
+          <ul id="ov-pending" class="list rows">
+            <li class="empty">Loading&hellip;</li>
+          </ul>
+        </section>
+        <section class="panel" aria-label="Latest decisions">
+          <div class="panel-head">
+            <h3>Latest decisions</h3>
+            <a href="?view=approvals" data-view-link="approvals">History</a>
+          </div>
+          <ul id="ov-decisions" class="list decisions">
+            <li class="empty">Loading&hellip;</li>
+          </ul>
+        </section>
+      </div>
+    </section>
+
+    <section id="view-approvals" class="view" data-view="approvals" aria-labelledby="h-approvals" hidden>
+      <div class="view-head">
+        <h2 id="h-approvals" tabindex="-1">Approvals</h2>
         <span class="head-tools">
           <span id="ap-budget" class="note"></span>
           <button id="assess" type="button" class="secondary">Check resources now</button>
         </span>
       </div>
-      <p>Augur looks at the resources in this environment and proposes an alert rule for each one that needs watching. <strong>Nothing is created until you approve it.</strong> After you approve, Augur creates the rule in its own rules group in Azure.</p>
+      <p class="lede">Augur looks at the resources in this environment and proposes an alert rule for each one that needs watching. <strong>Nothing is created until you approve it.</strong> After you approve, Augur creates the rule in its own rules group in Azure.</p>
       <p id="ap-status" class="note" role="status" hidden></p>
       <p id="ap-action" class="result" role="status"></p>
 
-      <h3 id="ap-pending-title">Waiting for your approval</h3>
-      <p id="ap-howto" class="note" hidden>You approve with your own Azure rights. Pressing Approve sends you to Microsoft Entra for a moment, usually without asking for anything, so Azure can check that you may make this change.</p>
-      <div class="bulk" id="ap-bulk">
-        <label class="confirm">
-          <input id="ap-select-all" type="checkbox">
-          Select all
-        </label>
-        <button id="ap-approve-selected" type="button" disabled>Approve selected</button>
-        <span id="ap-bulk-note" class="note"></span>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th scope="col"><span class="visually-hidden">Select</span></th>
-              <th scope="col">What</th>
-              <th scope="col">Alert fires when</th>
-              <th scope="col">Cost</th>
-              <th scope="col"><span class="visually-hidden">Review</span></th>
-            </tr>
-          </thead>
-          <tbody id="ap-pending-body">
-            <tr><td colspan="5" class="empty">Loading&hellip;</td></tr>
-          </tbody>
-        </table>
-      </div>
+      <section class="panel" aria-label="Waiting for your approval">
+        <h3 id="ap-pending-title">Waiting for your approval</h3>
+        <p id="ap-howto" class="note" hidden>You approve with your own Azure rights. Pressing Approve sends you to Microsoft Entra for a moment, usually without asking for anything, so Azure can check that you may make this change.</p>
+        <div class="bulk" id="ap-bulk">
+          <label class="confirm">
+            <input id="ap-select-all" type="checkbox">
+            Select all
+          </label>
+          <button id="ap-approve-selected" type="button" disabled>Approve selected</button>
+          <span id="ap-bulk-note" class="note"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col"><span class="visually-hidden">Select</span></th>
+                <th scope="col">What</th>
+                <th scope="col">Alert fires when</th>
+                <th scope="col">Cost</th>
+                <th scope="col"><span class="visually-hidden">Review</span></th>
+              </tr>
+            </thead>
+            <tbody id="ap-pending-body">
+              <tr><td colspan="5" class="empty">Loading&hellip;</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
 
-      <h3>Rules Augur manages</h3>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Resource</th>
-              <th scope="col">Alert fires when</th>
-              <th scope="col">Since</th>
-              <th scope="col">Cost</th>
-              <th scope="col"><span class="visually-hidden">Open</span></th>
-            </tr>
-          </thead>
-          <tbody id="ap-rules-body">
-            <tr><td colspan="5" class="empty">Loading&hellip;</td></tr>
-          </tbody>
-        </table>
-      </div>
-
-      <h3>Recent decisions</h3>
-      <ul id="ap-decisions" class="list decisions">
-        <li class="empty">Loading&hellip;</li>
-      </ul>
-
-      <p class="note">Augur only creates and removes these rules. When a rule fires, the alert shows up in Azure Monitor and goes to the action groups your team owns.
-        <a id="ap-link-alerts" href="#" target="_blank" rel="noopener noreferrer" hidden>Open fired alerts</a>
-        <a id="ap-link-rules" href="#" target="_blank" rel="noopener noreferrer" hidden>Open the rules group</a>
-      </p>
+      <section class="panel" aria-label="Recent decisions">
+        <h3>Recent decisions</h3>
+        <ul id="ap-decisions" class="list decisions">
+          <li class="empty">Loading&hellip;</li>
+        </ul>
+      </section>
     </section>
 
-    <section id="routes" class="panel" aria-label="Who is told and who approves" hidden>
-      <div class="panel-head">
-        <h2>Who is told and who approves</h2>
+    <section id="view-rules" class="view" data-view="rules" aria-labelledby="h-rules" hidden>
+      <div class="view-head">
+        <h2 id="h-rules" tabindex="-1">Rules Augur manages</h2>
+        <span class="head-tools">
+          <a id="ap-link-alerts" href="#" target="_blank" rel="noopener noreferrer" hidden>Open fired alerts</a>
+          <a id="ap-link-rules" href="#" target="_blank" rel="noopener noreferrer" hidden>Open the rules group</a>
+        </span>
+      </div>
+      <p class="lede">Each rule below was approved by a person and created by Augur in its own rules group. Rules only detect: when one fires, the alert shows up in Azure Monitor, under Alerts. Augur gives a rule no action group, so it does not notify anyone about a fired alert.</p>
+      <section class="panel" aria-label="Monthly cost of the rules">
+        <h3>Monthly cost</h3>
+        <div class="meter" aria-hidden="true"><span id="rules-meter" class="fill"></span></div>
+        <p id="rules-budget" class="note">Reading the rules&hellip;</p>
+      </section>
+      <section class="panel" aria-label="Rules Augur manages">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Resource</th>
+                <th scope="col">Alert fires when</th>
+                <th scope="col">Since</th>
+                <th scope="col">Cost</th>
+                <th scope="col"><span class="visually-hidden">Open</span></th>
+              </tr>
+            </thead>
+            <tbody id="ap-rules-body">
+              <tr><td colspan="5" class="empty">Loading&hellip;</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <section id="view-learning" class="view" data-view="learning" aria-labelledby="h-learning" hidden>
+      <div class="view-head">
+        <h2 id="h-learning" tabindex="-1">What Augur has learned</h2>
+        <span id="learning-asof" class="note"></span>
+      </div>
+      <p class="lede">Augur starts out knowing nothing about your resources. It learns what is worth watching from what Azure itself says about a resource type, and it keeps what it learned so it does not ask again.</p>
+      <ol class="steps">
+        <li><strong>It tells sizes apart.</strong><span>For each resource type a model picks, once, which size or tier settings matter (for example the SKU). Resources that differ in them are different classes.</span></li>
+        <li><strong>It chooses what to watch.</strong><span>For each class the model picks up to three metrics that show trouble. It never states a limit or a number it remembers, except a percentage or zero.</span></li>
+        <li><strong>It measures what is normal.</strong><span>Augur itself reads up to 14 days of a resource&rsquo;s own metrics and sets the level, then replays the rule on days it did not use.</span></li>
+      </ol>
+
+      <section id="learning-meter-panel" class="panel" aria-label="Model calls today">
+        <div class="panel-head">
+          <h3>Model calls today</h3>
+          <span id="learning-day" class="note"></span>
+        </div>
+        <div class="meter" aria-hidden="true"><span id="learning-meter" class="fill"></span></div>
+        <p id="learning-meter-note" class="note">Reading&hellip;</p>
+      </section>
+
+      <p id="learning-status" class="note" role="status"></p>
+      <div id="learning-list" class="learning"></div>
+    </section>
+
+    <section id="view-teams" class="view" data-view="teams" aria-labelledby="h-teams" hidden>
+      <div class="view-head">
+        <h2 id="h-teams" tabindex="-1">Teams and messages</h2>
         <span class="head-tools">
           <button id="route-add" type="button" class="secondary">Add a team</button>
           <button id="declaration-add" type="button" class="secondary">Declare what a team owns</button>
         </span>
       </div>
-      <p>Each team has a route: the people who may approve its monitoring changes and the places Augur tells them. A team owns the subscriptions, resource groups or resources you declare for it. A resource that no team declared can be approved by operators only. People who are named on a route see that route's proposals, rules and decisions and nobody else's; operators see everything. A message is only a pointer to this page. The decision is made here with your own Azure sign-in, and Azure must agree that you may make the change.</p>
-      <p id="routes-status" class="note" role="status"></p>
-      <p id="routes-action" class="result" role="status"></p>
+      <section id="routes" class="panel" aria-label="Who is told and who approves" hidden>
+        <p>Each team has a route: the people who may approve its monitoring changes and the places Augur tells them. A team owns the subscriptions, resource groups or resources you declare for it. A resource that no team declared can be approved by operators only. People who are named on a route see that route's proposals, rules and decisions and nobody else's; operators see everything. A message is only a pointer to this page. The decision is made here with your own Azure sign-in, and Azure must agree that you may make the change.</p>
+        <p id="routes-status" class="note" role="status"></p>
+        <p id="routes-action" class="result" role="status"></p>
 
-      <h3>Teams</h3>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Team</th>
-              <th scope="col">Who may approve</th>
-              <th scope="col">Who is told</th>
-              <th scope="col"><span class="visually-hidden">Change</span></th>
-            </tr>
-          </thead>
-          <tbody id="routes-body">
-            <tr><td colspan="4" class="empty">Loading&hellip;</td></tr>
-          </tbody>
-        </table>
+        <h3>Teams</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Team</th>
+                <th scope="col">Who may approve</th>
+                <th scope="col">Who is told</th>
+                <th scope="col"><span class="visually-hidden">Change</span></th>
+              </tr>
+            </thead>
+            <tbody id="routes-body">
+              <tr><td colspan="4" class="empty">Loading&hellip;</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>What each team owns</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Scope</th>
+                <th scope="col">Team</th>
+                <th scope="col">Importance</th>
+                <th scope="col"><span class="visually-hidden">Change</span></th>
+              </tr>
+            </thead>
+            <tbody id="declarations-body">
+              <tr><td colspan="4" class="empty">Loading&hellip;</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Messages sent</h3>
+        <p id="deliveries-status" class="note" role="status"></p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">When</th>
+                <th scope="col">Team</th>
+                <th scope="col">Where</th>
+                <th scope="col">What</th>
+                <th scope="col">Result</th>
+              </tr>
+            </thead>
+            <tbody id="deliveries-body">
+              <tr><td colspan="5" class="empty">Loading&hellip;</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <section id="view-pipeline" class="view" data-view="pipeline" aria-labelledby="h-pipeline" hidden>
+      <div class="view-head">
+        <h2 id="h-pipeline" tabindex="-1">Pipeline</h2>
       </div>
+      <p class="lede">The queues events pass through, the messages that failed, and the older review drafts. Most days there is nothing to do here.</p>
 
-      <h3>What each team owns</h3>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Scope</th>
-              <th scope="col">Team</th>
-              <th scope="col">Importance</th>
-              <th scope="col"><span class="visually-hidden">Change</span></th>
-            </tr>
-          </thead>
-          <tbody id="declarations-body">
-            <tr><td colspan="4" class="empty">Loading&hellip;</td></tr>
-          </tbody>
-        </table>
-      </div>
+      <div class="layout">
+        <div class="main-col">
+          <section class="cards" aria-label="Review drafts summary">
+            <article class="card">
+              <h3>Review drafts</h3>
+              <p id="kpi-drafts" class="big">&ndash;</p>
+              <p id="kpi-drafts-note" class="note">Reading the drafts&hellip;</p>
+            </article>
+            <article class="card">
+              <h3>Latest draft</h3>
+              <p id="kpi-latest" class="big">&ndash;</p>
+              <p id="kpi-latest-note" class="note">&nbsp;</p>
+            </article>
+          </section>
 
-      <h3>Messages sent</h3>
-      <p id="deliveries-status" class="note" role="status"></p>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">When</th>
-              <th scope="col">Team</th>
-              <th scope="col">Where</th>
-              <th scope="col">What</th>
-              <th scope="col">Result</th>
-            </tr>
-          </thead>
-          <tbody id="deliveries-body">
-            <tr><td colspan="5" class="empty">Loading&hellip;</td></tr>
-          </tbody>
-        </table>
+          <section class="panel drafts" aria-label="Review drafts">
+            <div class="panel-head">
+              <h2>Review drafts (the older path)</h2>
+              <span id="drafts-meta" class="note"></span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">When</th>
+                    <th scope="col">Proposal</th>
+                    <th scope="col">Target</th>
+                    <th scope="col">State</th>
+                  </tr>
+                </thead>
+                <tbody id="drafts-body">
+                  <tr><td colspan="4" class="empty">Loading&hellip;</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="note">Before approvals existed, Augur wrote a review draft for each change it saw, open for 15 minutes. The approvals above replace them; drafts are kept so the whole path can still be followed. Augur keeps a resource only as a hash, so a target shows as a short hash, not a name. Open a draft to see exactly what was proposed.</p>
+          </section>
+        </div>
+
+        <aside class="side">
+          <section class="panel" aria-label="Queues">
+            <h2>Queues</h2>
+            <ul id="queues" class="list">
+              <li class="empty">Loading&hellip;</li>
+            </ul>
+            <p id="queues-note" class="note" hidden>A message that failed five times is set aside here and kept for 7 days. It then disappears by itself. The dashboards show when each one failed.</p>
+          </section>
+
+          <section id="simulate-panel" class="panel" aria-label="Simulate a delivery" hidden>
+            <h2>Try it</h2>
+            <p>Place one synthetic, clearly labelled delivery in Augur&rsquo;s inbound queue, as the feed would. It enters Augur at its own queue and does not pass through the feed. A test draft should appear within a minute or two. Nothing in Azure is changed.</p>
+            <label class="confirm">
+              <input id="smoke-confirm" type="checkbox">
+              I understand this adds a simulated delivery
+            </label>
+            <button id="smoke" type="button" disabled>Simulate a delivery</button>
+            <p id="smoke-result" class="result" role="status"></p>
+          </section>
+        </aside>
       </div>
     </section>
 
-    <section class="cards" aria-label="Summary">
-      <article class="card">
-        <h2>Events waiting</h2>
-        <p id="kpi-backlog" class="big">&ndash;</p>
-        <p id="kpi-backlog-note" class="note">Reading the queues&hellip;</p>
-      </article>
-      <article id="card-failed" class="card">
-        <h2>Failed messages</h2>
-        <p id="kpi-failed" class="big">&ndash;</p>
-        <p id="kpi-failed-note" class="note">Reading the queues&hellip;</p>
-      </article>
-      <article class="card">
-        <h2>Review drafts</h2>
-        <p id="kpi-drafts" class="big">&ndash;</p>
-        <p id="kpi-drafts-note" class="note">Reading the drafts&hellip;</p>
-      </article>
-      <article class="card">
-        <h2>Latest draft</h2>
-        <p id="kpi-latest" class="big">&ndash;</p>
-        <p id="kpi-latest-note" class="note">&nbsp;</p>
-      </article>
-      <article class="card safe">
-        <h2>What this console can change</h2>
-        <p id="safe-big" class="big small">Nothing in Azure</p>
-        <p id="safe-note" class="note">It only reads Augur&rsquo;s own state.</p>
-      </article>
-    </section>
-
-    <section class="panel" aria-label="How an event travels">
-      <h2>How an event travels</h2>
-      <ol class="flow">
-        <li><strong>Feed</strong><span>Delivers an event to Augur</span></li>
-        <li class="queue"><strong id="flow-q1">&ndash;</strong><span>herald-events queue</span></li>
-        <li><strong>Brain</strong><span>Proposes a monitoring change</span></li>
-        <li class="queue"><strong id="flow-q2">&ndash;</strong><span>candidates queue</span></li>
-        <li><strong>Registrar</strong><span>Writes a review draft</span></li>
-        <li class="you"><strong>You</strong><span>Review the draft</span></li>
-      </ol>
-    </section>
-
-    <div class="layout">
-      <div class="main-col">
-        <section class="panel drafts" aria-label="Review drafts">
-          <div class="panel-head">
-            <h2>Review drafts</h2>
-            <span id="drafts-meta" class="note"></span>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th scope="col">When</th>
-                  <th scope="col">Proposal</th>
-                  <th scope="col">Target</th>
-                  <th scope="col">State</th>
-                </tr>
-              </thead>
-              <tbody id="drafts-body">
-                <tr><td colspan="4" class="empty">Loading&hellip;</td></tr>
-              </tbody>
-            </table>
-          </div>
-          <p class="note">A draft stays open for review for 15 minutes and then expires. Augur keeps a resource only as a hash, so a target shows as a short hash, not a name. Open a draft to see exactly what was proposed.</p>
-        </section>
+    <section id="view-help" class="view" data-view="help" aria-labelledby="h-help" hidden>
+      <div class="view-head">
+        <h2 id="h-help" tabindex="-1">Help</h2>
       </div>
+      <div class="layout">
+        <div class="main-col">
+          <section class="panel" aria-label="What you do">
+            <h3>What you do</h3>
+            <ol class="steps">
+              <li><strong>Look at Approvals.</strong><span>Augur proposes monitoring on its own when a resource changes, every six hours, and when you choose Check resources now.</span></li>
+              <li><strong>Read the condition and the evidence.</strong><span>Each proposal says in plain words when the alert fires, why, what the level was measured from and how often it would have fired on history it did not use.</span></li>
+              <li><strong>Review, then Approve.</strong><span>Review shows the exact request. Approving sends you to Microsoft Entra for a moment so Azure can check that you personally may make the change.</span></li>
+              <li><strong>Within a minute the rule exists.</strong><span>It appears under Rules. Recent decisions shows whether it worked, with Try again if Azure refused it.</span></li>
+            </ol>
+            <p class="note">A proposal you do not approve expires after 24 hours and Augur proposes it again. When a resource is deleted, Augur proposes removing its rule and you approve that too.</p>
+          </section>
 
-      <aside class="side">
-        <section class="panel" aria-label="Queues">
-          <h2>Queues</h2>
-          <ul id="queues" class="list">
-            <li class="empty">Loading&hellip;</li>
-          </ul>
-        </section>
+          <section class="panel" aria-label="Who can approve">
+            <h3>Who can approve</h3>
+            <p>Two things must both say yes: you are named (an operator, or a person on the route of the team that owns the resource) and Azure agrees that you may write metric alert rules at that resource. A Reader can see and approve nothing. A person in no route sees nothing.</p>
+          </section>
 
-        <section id="simulate-panel" class="panel" aria-label="Simulate a delivery" hidden>
-          <h2>Try it</h2>
-          <p>Place one synthetic, clearly labelled delivery in Augur&rsquo;s inbound queue, as the feed would. It enters Augur at its own queue and does not pass through the feed. A test draft should appear within a minute or two. Nothing in Azure is changed.</p>
-          <label class="confirm">
-            <input id="smoke-confirm" type="checkbox">
-            I understand this adds a simulated delivery
-          </label>
-          <button id="smoke" type="button" disabled>Simulate a delivery</button>
-          <p id="smoke-result" class="result" role="status"></p>
-        </section>
+          <details class="panel about">
+            <summary>About this page</summary>
+            <ul id="about-list">
+              <li>This page is served by a small Azure Function app that only the people you list can sign in to.</li>
+              <li>It reads Augur&rsquo;s own review drafts, proposals and queue depth, refreshes every 30 seconds, and never shows secrets.</li>
+              <li id="about-change">Azure Monitor changes stay disabled. A draft is a proposal only; nothing is applied from here.</li>
+              <li>For charts, failures and history, open the dashboards workbook from the links on this page.</li>
+            </ul>
+          </details>
+        </div>
 
-        <section class="panel" aria-label="Open in Azure">
-          <h2>Dashboards and Azure</h2>
-          <ul class="list links">
-            <li><a id="link-workbook" href="#" target="_blank" rel="noopener noreferrer" hidden>Open the dashboards (Azure Monitor workbook)</a></li>
-            <li><a id="link-rg" href="#" target="_blank" rel="noopener noreferrer" hidden>Open the resource group in the Azure portal</a></li>
-            <li id="links-empty" class="note">Links appear once the console can read its Azure location.</li>
-          </ul>
-        </section>
-      </aside>
-    </div>
+        <aside class="side">
+          <section class="panel safe-panel" aria-label="What this console can change">
+            <h3>What this console can change</h3>
+            <p id="safe-big" class="big small">Nothing in Azure</p>
+            <p id="safe-note" class="note">It only reads Augur&rsquo;s own state.</p>
+          </section>
 
-    <details class="panel about">
-      <summary>About this page</summary>
-      <ul id="about-list">
-        <li>This page is served by a small Azure Function app that only the people you list can sign in to.</li>
-        <li>It reads Augur&rsquo;s own review drafts, proposals and queue depth, refreshes every 30 seconds, and never shows secrets.</li>
-        <li id="about-change">Azure Monitor changes stay disabled. A draft is a proposal only; nothing is applied from here.</li>
-        <li>For charts, failures and history, open the dashboards workbook from the panel above.</li>
-      </ul>
-    </details>
+          <section class="panel" aria-label="Open in Azure">
+            <h3>Dashboards and help</h3>
+            <ul class="list links">
+              <li><a id="link-workbook" href="#" target="_blank" rel="noopener noreferrer" hidden>Open the dashboards (Azure Monitor workbook)</a></li>
+              <li><a id="link-rg" href="#" target="_blank" rel="noopener noreferrer" hidden>Open the resource group in the Azure portal</a></li>
+              <li><a id="link-docs" href="#" target="_blank" rel="noopener noreferrer" hidden>Read the documentation</a></li>
+              <li id="links-empty" class="note">Links appear once the console can read its Azure location.</li>
+            </ul>
+          </section>
+        </aside>
+      </div>
+    </section>
   </main>
 
   <dialog id="approval-dialog" aria-labelledby="approval-title">
