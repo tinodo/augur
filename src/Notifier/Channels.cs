@@ -395,7 +395,10 @@ public sealed class TeamsChannel(
     {
         // One Adaptive Card with a headline, the words of the message, the
         // closing note and one Open button. A webhook card cannot carry a
-        // decision, so the button only opens the console.
+        // decision, so the button only opens the console. The words come from
+        // a route name an operator typed, and Teams reads the text of a
+        // TextBlock as Markdown, so a name that looks like a link would turn
+        // into one. A TextRun is shown as it is.
         (string body, string footer) = message.Split();
         var blocks = new List<object>
         {
@@ -413,36 +416,15 @@ public sealed class TeamsChannel(
                         weight = "Bolder",
                         isSubtle = true,
                     },
-                    new
-                    {
-                        type = "TextBlock",
-                        text = message.Subject,
-                        size = "Medium",
-                        weight = "Bolder",
-                        wrap = true,
-                    },
+                    Words(message.Subject, size: "Medium", weight: "Bolder"),
                 },
             },
-            new
-            {
-                type = "TextBlock",
-                text = body,
-                wrap = true,
-                spacing = "Medium",
-            },
+            Words(body, spacing: "Medium"),
         };
         if (footer.Length > 0)
         {
             blocks.Add(
-                new
-                {
-                    type = "TextBlock",
-                    text = footer,
-                    wrap = true,
-                    isSubtle = true,
-                    size = "Small",
-                    spacing = "Medium",
-                });
+                Words(footer, size: "Small", subtle: true, spacing: "Medium"));
         }
 
         return JsonContent.Create(
@@ -474,6 +456,46 @@ public sealed class TeamsChannel(
                     },
                 },
             });
+    }
+
+    private static Dictionary<string, object> Words(
+        string text,
+        string? size = null,
+        string? weight = null,
+        bool subtle = false,
+        string? spacing = null)
+    {
+        var run = new Dictionary<string, object>
+        {
+            ["type"] = "TextRun",
+            ["text"] = text,
+        };
+        if (size is not null)
+        {
+            run["size"] = size;
+        }
+
+        if (weight is not null)
+        {
+            run["weight"] = weight;
+        }
+
+        if (subtle)
+        {
+            run["isSubtle"] = true;
+        }
+
+        var block = new Dictionary<string, object>
+        {
+            ["type"] = "RichTextBlock",
+            ["inlines"] = new object[] { run },
+        };
+        if (spacing is not null)
+        {
+            block["spacing"] = spacing;
+        }
+
+        return block;
     }
 
     private static string Describe(HttpStatusCode status)

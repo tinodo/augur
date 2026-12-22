@@ -208,7 +208,7 @@ event feed: the feed has its own console and workbook.
   places one clearly labelled synthetic delivery in Augur's inbound queue; it
   enters at Augur's own queue, not at the feed, and changes nothing in Azure.
 - **Azure Monitor workbook.** *Augur operations*, with a status line and tabs
-  for the overview (what Augur decided for each resource), proposals, learning
+  for the overview (how each of Augur's checks ended), proposals, learning
   activity, what people did in the console, and health. It reads only Augur's
   own Application Insights.
 

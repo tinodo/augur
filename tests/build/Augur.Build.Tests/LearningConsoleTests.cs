@@ -122,7 +122,8 @@ public sealed class LearningConsoleTests
             "\"learnedAt\":\"2026-12-21T18:23:33Z\",\"signals\":[" +
             signal("CpuPercentage", rationale: "Watch <b>CPU</b> & more.") + "," +
             signal("bad metric!") + "," +
-            signal("Latency", aggregation: "Median") + "]}]}," +
+            signal("Latency", aggregation: "Median") + "]}," +
+            "{},{\"facts\":[]},{\"signals\":[]},42]}," +
             "{\"type\":\"<script>alert(1)</script>\",\"classes\":[]}]");
 
         LearnedView? read = LearnedViewParser.TryParse(Encoding.UTF8.GetBytes(hostile));
@@ -130,6 +131,8 @@ public sealed class LearningConsoleTests
         Assert.NotNull(read);
         LearnedType type = Assert.Single(read!.Types);
         Assert.Equal(["sku.name"], type.ClassProperties);
+        // Only the object that carries both lists is a class. An empty one
+        // must not read as a class for which the model found nothing to watch.
         LearnedClass learned = Assert.Single(type.Classes);
         Assert.Equal(new LearnedFact("sku.name", "P1v3"), Assert.Single(learned.Facts));
         LearnedSignal only = Assert.Single(learned.Signals);
@@ -140,8 +143,18 @@ public sealed class LearningConsoleTests
         Assert.Null(LearnedViewParser.TryParse(Encoding.UTF8.GetBytes(Blob("[]", kind: "other"))));
         Assert.Null(LearnedViewParser.TryParse(Encoding.UTF8.GetBytes(Blob("[]", version: 2))));
         Assert.Null(LearnedViewParser.TryParse("not json"u8.ToArray()));
-        Assert.Null(LearnedViewParser.TryParse(new byte[LearnedViewParser.MaximumBytes + 1]));
         Assert.Null(LearnedViewParser.TryParse(ReadOnlyMemory<byte>.Empty));
+
+        // Valid in every other way, so only the size can be what refuses it.
+        byte[] Padded(int length)
+        {
+            string head = Blob("[]").TrimEnd('}') + ",\"pad\":\"";
+            int fill = length - Encoding.UTF8.GetByteCount(head) - 2;
+            return Encoding.UTF8.GetBytes(head + new string('x', fill) + "\"}");
+        }
+
+        Assert.NotNull(LearnedViewParser.TryParse(Padded(LearnedViewParser.MaximumBytes)));
+        Assert.Null(LearnedViewParser.TryParse(Padded(LearnedViewParser.MaximumBytes + 1)));
     }
 
     [Fact]

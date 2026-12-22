@@ -301,7 +301,9 @@ public sealed class BlobKnowledgeStore(
             cancellationToken);
     }
 
-    // Calls reserved on one UTC day. A day with no blob has had none.
+    // Calls reserved on one UTC day. A day with no blob has had none. A ledger
+    // that cannot be read counts as used up, because that is how the Brain
+    // reserves a call: it takes none until the ledger can be read.
     public async Task<int> CallsOnAsync(
         DateTimeOffset day,
         CancellationToken cancellationToken)
@@ -317,9 +319,8 @@ public sealed class BlobKnowledgeStore(
                     "calls",
                     out JsonElement calls)
                 && calls.TryGetInt32(out int parsed)
-                && parsed >= 0
-                ? parsed
-                : 0;
+                ? Math.Max(parsed, 0)
+                : options.ModelCallsPerDay;
         }
         catch (RequestFailedException exception)
             when (exception.Status == 404)
@@ -328,19 +329,20 @@ public sealed class BlobKnowledgeStore(
         }
         catch (JsonException)
         {
-            return 0;
+            return options.ModelCallsPerDay;
         }
     }
 
     // Reads one kind of kept record, up to a limit. A listing comes in name
     // order, which is by hash and says nothing about age, so a listing cut
-    // short at the limit is reported as such and never as complete.
+    // short at the limit is reported as such and never as complete. So is one
+    // in which a record was missing, too large or could not be read.
     private async Task<LearningListing<T>> ListAsync<T>(
         string prefix,
         int limit,
         CancellationToken cancellationToken)
     {
-        var names = new List<string>();
+        var names = new List<(string Name, ETag? Tag)>();
         bool truncated = false;
         await foreach (BlobItem item in container.GetBlobsAsync(
             BlobTraits.None,
@@ -356,11 +358,16 @@ public sealed class BlobKnowledgeStore(
 
             if (item.Properties.ContentLength is > 0 and <= MaximumRecordBytes)
             {
-                names.Add(item.Name);
+                names.Add((item.Name, item.Properties.ETag));
+            }
+            else
+            {
+                truncated = true;
             }
         }
 
         var results = new T?[names.Count];
+        int unreadable = 0;
         await Parallel.ForEachAsync(
             Enumerable.Range(0, names.Count),
             new ParallelOptions
@@ -372,9 +379,18 @@ public sealed class BlobKnowledgeStore(
             {
                 try
                 {
+                    // The size was checked on the listing. Asking for that
+                    // very version keeps a blob that was replaced since then
+                    // from getting past the check.
+                    var conditions = new BlobRequestConditions
+                    {
+                        IfMatch = names[index].Tag,
+                    };
                     BlobDownloadResult download = (await container
-                        .GetBlobClient(names[index])
-                        .DownloadContentAsync(token)).Value;
+                        .GetBlobClient(names[index].Name)
+                        .DownloadContentAsync(
+                            new BlobDownloadOptions { Conditions = conditions },
+                            token)).Value;
                     results[index] = JsonSerializer.Deserialize<T>(
                         download.Content.ToMemory().Span,
                         RuntimeJsonOptions.Web);
@@ -385,10 +401,15 @@ public sealed class BlobKnowledgeStore(
                 {
                     results[index] = default;
                 }
+
+                if (results[index] is null)
+                {
+                    Interlocked.Increment(ref unreadable);
+                }
             });
         return new LearningListing<T>(
             results.OfType<T>().ToArray(),
-            truncated);
+            truncated || unreadable > 0);
     }
 
     public async Task<int> CountAsync(

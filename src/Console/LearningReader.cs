@@ -201,40 +201,38 @@ public static partial class LearnedViewParser
 
     private static LearnedClass? ReadClass(JsonElement item)
     {
-        if (item.ValueKind != JsonValueKind.Object)
+        // A class always carries both lists, even when they are empty. An
+        // object without them is not a class Brain wrote.
+        if (item.ValueKind != JsonValueKind.Object
+            || !item.TryGetProperty("facts", out JsonElement list)
+            || list.ValueKind != JsonValueKind.Array
+            || !item.TryGetProperty("signals", out JsonElement entries)
+            || entries.ValueKind != JsonValueKind.Array)
         {
             return null;
         }
 
         var facts = new List<LearnedFact>();
-        if (item.TryGetProperty("facts", out JsonElement list)
-            && list.ValueKind == JsonValueKind.Array)
+        foreach (JsonElement fact in list.EnumerateArray())
         {
-            foreach (JsonElement fact in list.EnumerateArray())
+            if (facts.Count < MaximumFacts
+                && fact.ValueKind == JsonValueKind.Object
+                && Text(fact, "path") is { Length: <= 120 } path
+                && PlainPath().IsMatch(path)
+                && Text(fact, "value") is { } value
+                && PlainValue().IsMatch(value))
             {
-                if (facts.Count < MaximumFacts
-                    && fact.ValueKind == JsonValueKind.Object
-                    && Text(fact, "path") is { Length: <= 120 } path
-                    && PlainPath().IsMatch(path)
-                    && Text(fact, "value") is { } value
-                    && PlainValue().IsMatch(value))
-                {
-                    facts.Add(new LearnedFact(path, value));
-                }
+                facts.Add(new LearnedFact(path, value));
             }
         }
 
         var signals = new List<LearnedSignal>();
-        if (item.TryGetProperty("signals", out JsonElement entries)
-            && entries.ValueKind == JsonValueKind.Array)
+        foreach (JsonElement entry in entries.EnumerateArray())
         {
-            foreach (JsonElement entry in entries.EnumerateArray())
+            if (signals.Count < MaximumSignals
+                && ReadSignal(entry) is { } signal)
             {
-                if (signals.Count < MaximumSignals
-                    && ReadSignal(entry) is { } signal)
-                {
-                    signals.Add(signal);
-                }
+                signals.Add(signal);
             }
         }
 
@@ -352,12 +350,22 @@ public sealed class BlobLearningReader(BlobContainerClient container)
                 return null;
             }
 
+            // The size was checked on those properties. Asking for that very
+            // version keeps a blob replaced since then from getting past it.
             BlobDownloadResult download =
-                (await blob.DownloadContentAsync(cancellationToken)).Value;
+                (await blob.DownloadContentAsync(
+                    new BlobDownloadOptions
+                    {
+                        Conditions = new BlobRequestConditions
+                        {
+                            IfMatch = properties.ETag,
+                        },
+                    },
+                    cancellationToken)).Value;
             return LearnedViewParser.TryParse(download.Content.ToMemory());
         }
         catch (RequestFailedException exception)
-            when (exception.Status == 404)
+            when (exception.Status is 404 or 412)
         {
             return null;
         }

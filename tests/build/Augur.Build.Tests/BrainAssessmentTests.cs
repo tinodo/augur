@@ -1163,6 +1163,143 @@ public sealed class BrainAssessmentTests
     }
 
     [Fact]
+    public async Task ATimeoutInTheStorageClientIsContainedButTheCallersOwnCancellationIsNot()
+    {
+        var world = new BrainWorld();
+        LearningSummaryPublisher Publisher(Exception thrown)
+        {
+            return new LearningSummaryPublisher(
+                world.Store,
+                new CapturingSummaryStore { Throw = thrown },
+                TestOptions(),
+                new FixedTimeProvider(Now),
+                NullLogger<LearningSummaryPublisher>.Instance);
+        }
+
+        // A timeout surfaces as a cancellation nobody asked for.
+        await Publisher(new TaskCanceledException("timed out"))
+            .RefreshAsync(CancellationToken.None);
+
+        using var stop = new CancellationTokenSource();
+        await stop.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => Publisher(new OperationCanceledException(stop.Token))
+                .RefreshAsync(stop.Token));
+    }
+
+    [Fact]
+    public void WhatDoesNotFitIsLeftOutByAgeAndTheSummaryNeverGrowsPastWhatTheConsoleReads()
+    {
+        KnowledgeSignal Signal(string metric)
+        {
+            return new KnowledgeSignal(
+                metric,
+                "Microsoft.Test/things",
+                "Average",
+                "GreaterThan",
+                90,
+                "PT5M",
+                "PT1M",
+                2,
+                new string('r', 240),
+                ThresholdForms.Fixed,
+                "none",
+                0);
+        }
+
+        var start = DateTimeOffset.Parse("2026-12-01T00:00:00Z");
+        var records = new List<KnowledgeRecord>();
+        for (int type = 0; type < 100; type++)
+        {
+            for (int size = 0; size < 32; size++)
+            {
+                records.Add(new KnowledgeRecord(
+                    KnowledgeSchema.RecordSchema,
+                    "knowledge",
+                    $"knowledge-{type}-{size}",
+                    $"Microsoft.Test{type}/things",
+                    "catalog",
+                    "3",
+                    "a-model",
+                    start.AddMinutes(type).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"),
+                    [Signal("MetricOne"), Signal("MetricTwo"), Signal("MetricThree")],
+                    $"sku.name=Size{size}",
+                    [new ClassFact("sku.name", $"Size{size}")]));
+            }
+        }
+
+        LearningSummary summary = LearningSummaryBuilder.Build(
+            records,
+            [],
+            new LearningBudget("2026-12-22", 1, 60),
+            truncated: false,
+            Now);
+
+        int bytes = JsonSerializer.SerializeToUtf8Bytes(summary, RuntimeJsonOptions.Web).Length;
+        Assert.True(bytes <= LearningSummaryBuilder.MaximumBytes, $"{bytes} bytes");
+        Assert.True(summary.Truncated);
+        Assert.InRange(summary.Types.Count, 1, 99);
+        Assert.Contains(summary.Types, type => type.Type == "Microsoft.Test99/things");
+        Assert.DoesNotContain(summary.Types, type => type.Type == "Microsoft.Test0/things");
+        Assert.Equal(
+            summary.Types.Select(type => type.Type).Order(StringComparer.Ordinal).ToArray(),
+            summary.Types.Select(type => type.Type).ToArray());
+    }
+
+    [Fact]
+    public void AFactIsPublishedOnlyIfTheRulesForReadingAResourceWouldHaveLetItIn()
+    {
+        var record = new KnowledgeRecord(
+            KnowledgeSchema.RecordSchema,
+            "knowledge",
+            "knowledge-id",
+            "Microsoft.Compute/virtualMachines",
+            "catalog",
+            "3",
+            "a-model",
+            "2026-12-21T18:23:33Z",
+            [],
+            "kind=Regular",
+            [
+                new ClassFact("properties.osProfile.computerName", "vm01"),
+                new ClassFact("properties.hardwareProfile.vmSize", "Standard_D2"),
+                new ClassFact("properties.storageProfile.osDisk.diskSizeGb", "128"),
+                new ClassFact("kind", "Regular"),
+                new ClassFact("sku.name", "P1v3"),
+                new ClassFact("tags.environment", "dev"),
+                new ClassFact("other.size", "Large"),
+            ]);
+
+        LearningSummary summary = LearningSummaryBuilder.Build(
+            [record],
+            [
+                new ClassProjection(
+                    1,
+                    "class_projection",
+                    "projection-id",
+                    "Microsoft.Compute/virtualMachines",
+                    "3",
+                    "a-model",
+                    "2026-12-21T18:23:30Z",
+                    ["properties.name", "properties.hardwareProfile.vmSize"]),
+            ],
+            new LearningBudget("2026-12-22", 0, 60),
+            truncated: false,
+            Now);
+
+        LearningTypeView type = Assert.Single(summary.Types);
+        Assert.Equal(["properties.hardwareProfile.vmSize"], type.ClassProperties);
+        // At most two facts make a class, so what is kept is the first two
+        // that pass: the name of the machine is not one of them.
+        Assert.Equal(
+            [
+                new ClassFact("properties.hardwareProfile.vmSize", "Standard_D2"),
+                new ClassFact("properties.storageProfile.osDisk.diskSizeGb", "128"),
+            ],
+            Assert.Single(type.Classes).Facts);
+    }
+
+    [Fact]
     public async Task ClassPropertiesAreChosenOnceForATypeAndReadForEveryResource()
     {
         var world = new BrainWorld();
@@ -1917,10 +2054,17 @@ public sealed class BrainAssessmentTests
 
         public bool Fail { get; init; }
 
+        public Exception? Throw { get; init; }
+
         public Task PutAsync(
             LearningSummary summary,
             CancellationToken cancellationToken)
         {
+            if (Throw is not null)
+            {
+                throw Throw;
+            }
+
             if (Fail)
             {
                 throw new Azure.RequestFailedException(503, "unavailable");

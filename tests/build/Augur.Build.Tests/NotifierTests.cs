@@ -935,6 +935,72 @@ public sealed class NotifierChannelTests
     }
 
     [Fact]
+    public async Task AnOperatorsTextIsShownAsItIsAndNeverReadAsMarkdown()
+    {
+        var handler = new CaptureHandler();
+        handler.Enqueue(HttpStatusCode.Accepted);
+        var channel = new TeamsChannel(
+            Options,
+            new StaticCredential(),
+            new HttpClient(handler));
+        var message = new NotificationMessage(
+            MessageKinds.Digest,
+            "Augur: changes wait ([open](https://elsewhere.example/x))",
+            "A [link](https://elsewhere.example/y) and **bold**.\n\nA closing [note](https://elsewhere.example/z).",
+            "https://console.example.net/?view=approvals");
+
+        await channel.SendAsync(
+            new RouteDestination("team", "teams", Workflow),
+            message,
+            default);
+
+        using JsonDocument body = JsonDocument.Parse(
+            Assert.Single(handler.Requests).Body);
+        JsonElement card = body.RootElement
+            .GetProperty("attachments")[0]
+            .GetProperty("content");
+        var plain = new List<string>();
+        var markdown = new List<string>();
+        void Walk(JsonElement element)
+        {
+            if (element.ValueKind == JsonValueKind.Object)
+            {
+                string? type = element.TryGetProperty("type", out JsonElement t)
+                    ? t.GetString()
+                    : null;
+                if (element.TryGetProperty("text", out JsonElement text))
+                {
+                    (type == "TextRun" ? plain : markdown).Add(text.GetString()!);
+                }
+
+                foreach (JsonProperty property in element.EnumerateObject())
+                {
+                    Walk(property.Value);
+                }
+            }
+            else if (element.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement item in element.EnumerateArray())
+                {
+                    Walk(item);
+                }
+            }
+        }
+
+        Walk(card.GetProperty("body"));
+
+        // Teams reads a TextBlock as Markdown, so everything that varies is a
+        // TextRun, and the only TextBlock is the fixed label.
+        Assert.Equal(["AUGUR"], markdown);
+        Assert.Contains(message.Subject, plain);
+        Assert.Contains(message.Split().Body, plain);
+        Assert.Contains(message.Split().Footer, plain);
+        Assert.Equal(
+            message.Url,
+            card.GetProperty("actions")[0].GetProperty("url").GetString());
+    }
+
+    [Fact]
     public void TheEmailIsASmallPageThatEncodesEverythingAndShowsTheAddress()
     {
         var hostile = new NotificationMessage(

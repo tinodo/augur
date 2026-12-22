@@ -26,6 +26,7 @@
     loaded: false,
     snapshot: null,
     autopilot: null,
+    autopilotUnread: false,
     selected: new Set(),
     dialog: null,
     fastUntil: 0,
@@ -408,13 +409,18 @@
       const response = await api('/api/snapshot');
       render(await response.json());
       const autopilot = await autopilotRead;
+      state.autopilotUnread = !autopilot;
       let partial = false;
       if (autopilot) {
         renderAutopilot(autopilot);
         loadLearning();
-      } else if (state.autopilot && state.autopilot.enabled) {
+      } else {
+        // The answer always says whether approvals are on, so no answer is a
+        // fault. What is known stays on the page; a page for operators only
+        // stays closed until the person is known to be an operator.
         showApStatus('The proposals could not be refreshed just now.');
         partial = true;
+        enforceView();
       }
       renderOverview();
       tickAgo();
@@ -519,7 +525,7 @@
         until: Date.now() + POLL_LIMIT_MS,
       };
       setResult(`Simulated delivery ${accepted.eventId} was placed. Waiting for its draft...`, '');
-      state.pollTimer = setInterval(refresh, POLL_MS);
+      state.pollTimer = setInterval(() => refresh({ quiet: true }), POLL_MS);
       refresh();
     } catch (error) {
       if (error instanceof ApiError && error.kind === 'http' && error.response && error.response.status === 429) {
@@ -589,7 +595,7 @@
         state.fastTimer = null;
         return;
       }
-      refresh();
+      refresh({ quiet: true });
     }, POLL_MS);
   }
 
@@ -1483,10 +1489,13 @@
   }
 
   // Until the first answer arrives nothing is known about the person, so
-  // nothing is refused yet.
+  // nothing is refused yet. When the first answer failed, nothing is known
+  // either, and a page for operators only stays closed.
   function viewAllowed(name) {
     const data = state.autopilot;
-    if (name === 'learning' || name === 'teams') return !data || (data.enabled && data.operator);
+    if (name === 'learning' || name === 'teams') {
+      return data ? data.enabled && data.operator : !state.autopilotUnread;
+    }
     if (name === 'approvals' || name === 'rules') return !data || data.enabled;
     return true;
   }
@@ -1762,7 +1771,11 @@
   function renderLearning() {
     const learning = state.learning;
     const learned = learning && learning.learned;
-    const key = learning ? [learning.published, learning.unavailable, learned] : null;
+    // The day is part of the key: the meter must follow the UTC day even
+    // when nothing else changed.
+    const key = learning
+      ? [learning.published, learning.unavailable, learned, new Date().toISOString().slice(0, 10)]
+      : null;
     if (unchanged('learning', key)) return;
 
     const list = $('learning-list');
@@ -1797,7 +1810,7 @@
       : 'No model calls are allowed today, so Augur can only use what it learned before.';
     $('learning-status').textContent = learned.types.length === 0
       ? 'Augur has not learned anything yet. It asks the model the first time it meets a resource type.'
-      : `${plural(learned.types.length, 'resource type', 'resource types')} learned${learned.truncated ? '. Only the first 100 are shown' : ''}.`;
+      : `${plural(learned.types.length, 'resource type', 'resource types')} learned${learned.truncated ? '. Not all of them are listed' : ''}.`;
     for (const type of learned.types) list.append(typeCard(type));
   }
 

@@ -88,6 +88,13 @@ public static partial class LearningSummaryBuilder
     public const int MaximumTypes = 100;
     public const int MaximumSignals = KnowledgeValidator.MaximumSignals;
 
+    // The console refuses a summary over 256 KiB, so the writer stops well
+    // short of it. When what was learned does not fit, the newest types stay
+    // and the summary says it is incomplete.
+    public const int MaximumBytes = 192 * 1024;
+
+    private const int EnvelopeBytes = 2048;
+
     private static readonly string[] Aggregations =
         ["Average", "Minimum", "Maximum", "Total", "Count"];
 
@@ -137,7 +144,32 @@ public static partial class LearningSummaryBuilder
             }
         }
 
-        bool overflow = types.Count > MaximumTypes;
+        // What fits is chosen by age: when there is too much to publish, the
+        // newest types are kept. The output stays in name order either way.
+        bool overflow = false;
+        int total = EnvelopeBytes;
+        var kept = new List<(string Key, LearningTypeView View)>();
+        foreach (var candidate in types
+            .Select(pair => (
+                Key: pair.Key,
+                Newest: pair.Value.Newest,
+                View: pair.Value.ToView()))
+            .OrderByDescending(candidate => candidate.Newest)
+            .ThenBy(candidate => candidate.Key, StringComparer.Ordinal))
+        {
+            int bytes = JsonSerializer.SerializeToUtf8Bytes(
+                candidate.View,
+                RuntimeJsonOptions.Web).Length + 1;
+            if (kept.Count >= MaximumTypes || total + bytes > MaximumBytes)
+            {
+                overflow = true;
+                continue;
+            }
+
+            total += bytes;
+            kept.Add((candidate.Key, candidate.View));
+        }
+
         return new LearningSummary(
             SchemaVersion,
             Kind,
@@ -145,9 +177,9 @@ public static partial class LearningSummaryBuilder
                 "yyyy-MM-dd'T'HH:mm:ss'Z'",
                 CultureInfo.InvariantCulture),
             budget,
-            types.Values
-                .Take(MaximumTypes)
-                .Select(type => type.ToView())
+            kept
+                .OrderBy(entry => entry.Key, StringComparer.Ordinal)
+                .Select(entry => entry.View)
                 .ToArray(),
             truncated || overflow);
     }
@@ -157,9 +189,43 @@ public static partial class LearningSummaryBuilder
         return value is not null && PlainType().IsMatch(value);
     }
 
-    private static bool IsPlainPath(string? value)
+    // A fact may be published only if the rules that decide what is read from
+    // a resource would have let it in: every name in its path passes them. A
+    // record written by an older or damaged version cannot put a name or an
+    // address on the page by spelling it like a size.
+    private static bool IsPublishablePath(string? value)
     {
-        return value is { Length: <= 120 } && PlainPath().IsMatch(value);
+        if (value is not { Length: <= 120 } || !PlainPath().IsMatch(value))
+        {
+            return false;
+        }
+
+        string[] names = value.Split('.');
+        if (names.Length == 1)
+        {
+            return names[0] == "kind";
+        }
+
+        bool insideSku = names[0] == "sku";
+        if (!insideSku && names[0] != "properties")
+        {
+            return false;
+        }
+
+        foreach (string name in names.Skip(1))
+        {
+            if (!ResourceShape.AllowedKey(name, insideSku))
+            {
+                return false;
+            }
+
+            insideSku |= string.Equals(
+                name,
+                "sku",
+                StringComparison.OrdinalIgnoreCase);
+        }
+
+        return true;
     }
 
     private static TypeAccumulator Of(
@@ -203,7 +269,7 @@ public static partial class LearningSummaryBuilder
         return (facts ?? [])
             .Where(
                 fact => fact is not null
-                    && IsPlainPath(fact.Path)
+                    && IsPublishablePath(fact.Path)
                     && fact.Value is not null
                     && ResourceShape.IsClassValue(fact.Value))
             .Take(ResourceClass.MaximumFacts)
@@ -256,6 +322,8 @@ public static partial class LearningSummaryBuilder
 
         private string display = spelling;
 
+        public DateTimeOffset Newest => newest;
+
         public void Add(KnowledgeRecord record)
         {
             DateTimeOffset at = Moment(record.CreatedAt);
@@ -302,7 +370,7 @@ public static partial class LearningSummaryBuilder
             return new LearningTypeView(
                 display,
                 (projection?.Paths ?? [])
-                    .Where(IsPlainPath)
+                    .Where(IsPublishablePath)
                     .Take(ResourceClass.MaximumFacts)
                     .ToArray()!,
                 projection?.Refused ?? false,
@@ -322,18 +390,25 @@ public sealed class LearningSummaryPublisher(
     public const int RecordLimit = 600;
     public const int ProjectionLimit = 200;
 
+    // Publishing is a courtesy to the console. It gets this long, whatever
+    // the storage service is doing, and then the assessment goes on.
+    private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(30);
+
     public async Task RefreshAsync(CancellationToken cancellationToken)
     {
+        using CancellationTokenSource deadline =
+            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(Deadline);
         try
         {
             DateTimeOffset now = timeProvider.GetUtcNow();
             LearningListing<KnowledgeRecord> records =
-                await source.ListRecordsAsync(RecordLimit, cancellationToken);
+                await source.ListRecordsAsync(RecordLimit, deadline.Token);
             LearningListing<ClassProjection> projections =
                 await source.ListProjectionsAsync(
                     ProjectionLimit,
-                    cancellationToken);
-            int used = await source.CallsOnAsync(now, cancellationToken);
+                    deadline.Token);
+            int used = await source.CallsOnAsync(now, deadline.Token);
             await store.PutAsync(
                 LearningSummaryBuilder.Build(
                     records.Items,
@@ -346,7 +421,7 @@ public sealed class LearningSummaryPublisher(
                         options.ModelCallsPerDay),
                     records.Truncated || projections.Truncated,
                     now),
-                cancellationToken);
+                deadline.Token);
         }
         catch (Exception exception)
             when (exception is RequestFailedException
@@ -356,6 +431,14 @@ public sealed class LearningSummaryPublisher(
             logger.LogWarning(
                 exception,
                 "The summary of what Augur learned could not be published.");
+        }
+        catch (OperationCanceledException)
+            when (!cancellationToken.IsCancellationRequested)
+        {
+            // A timeout in the storage client looks like a cancellation. Only
+            // the caller's own cancellation is allowed to stop the work.
+            logger.LogWarning(
+                "The summary of what Augur learned took too long to publish.");
         }
     }
 }
