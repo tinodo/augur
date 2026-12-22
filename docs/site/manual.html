@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="How to use the Augur operator console: read proposals, approve changes, and understand who is told." />
+    <title>Manual | Augur</title>
+    <script>
+  (() => {
+    const param = new URLSearchParams(window.location.search).get("scoutTheme");
+    const theme =
+      param || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    document.documentElement.setAttribute("data-theme", theme);
+  })();
+</script>
+    <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+    <link rel="stylesheet" href="site.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <header class="site-header">
+      <div class="shell header-inner">
+        <a class="brand" href="index.html" aria-label="Augur documentation home">
+          <span class="brand-mark" aria-hidden="true">A</span>
+          <span>Augur</span>
+        </a>
+        <nav class="nav-links" aria-label="Documentation pages">
+          <a href="index.html">Overview</a>
+          <a href="manual.html" aria-current="page">Manual</a>
+          <a href="learning.html">How it learns</a>
+          <a href="architecture.html">Architecture</a>
+          <a href="operate.html">Operate</a>
+        </nav>
+        <button class="theme-toggle" id="theme-toggle" type="button">
+          Switch theme
+        </button>
+      </div>
+    </header>
+
+    <main id="main">
+<div class="shell">
+<header class="page-head">
+<p class="eyebrow">Manual</p>
+<h1>Using Augur</h1>
+<p class="lede">Everything you do as a user of Augur, in the order you do it. The names in the examples are invented.</p>
+</header>
+<div class="doc">
+<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#sign-in">Sign in and look around</a></li><li><a href="#approve">Approve a change</a></li><li><a href="#who-approves">Who can approve</a></li><li><a href="#who-is-told">Who is told</a></li><li><a href="#questions">Common questions</a></li></ol></nav>
+<div class="doc-body">
+<section id="sign-in">
+<h2>Sign in and look around</h2>
+<p>Open the operator console: in the Azure portal open the Augur console Function App, then <strong>Overview</strong> and <strong>Default domain</strong>. Sign in with your work account. The page refreshes itself every 30 seconds and says <em>Live</em> next to the title when everything it needs could be read.</p>
+<p>Each tab has its own address (for example <code>?view=approvals</code>), so a link in a message opens the right tab.</p><div class="table-wrap">
+<table>
+<thead><tr><th>Tab</th><th>What it shows</th><th>Who sees it</th></tr></thead>
+<tbody>
+<tr><td><strong>Overview</strong></td><td>One sentence on whether Augur is working, how many proposals wait for you, how many rules exist and what they cost against the monthly allowance, events waiting and failed messages.</td><td>Everyone who can sign in (proposal and rule counts cover only what your teams may see)</td></tr>
+<tr><td><strong>Approvals</strong></td><td>The proposals waiting for you, with <em>Review</em>, <em>Approve</em> and <em>Approve selected</em>, and the recent decisions, with <em>Try again</em> when Azure refused one.</td><td>Operators see all, teams see their own</td></tr>
+<tr><td><strong>Rules</strong></td><td>The alert rules Augur manages: resource, condition, since when, cost, and a link to each in Azure.</td><td>Operators see all, teams see their own</td></tr>
+<tr><td><strong>Learning</strong></td><td>What Augur has learned about each kind of resource, and how many model calls it has used today.</td><td>Operators</td></tr>
+<tr><td><strong>Teams</strong></td><td>Who is told and who approves: teams, their approvers, what each team owns, the places a message goes, the messages sent, and a <em>Test</em> button.</td><td>Operators</td></tr>
+<tr><td><strong>Pipeline</strong></td><td>How many events wait in Augur's queues, which messages failed, and the newest review drafts.</td><td>Everyone who can sign in</td></tr>
+<tr><td><strong>Help</strong></td><td>A short guide and links to the Azure Monitor workbook, the resource group and this documentation.</td><td>Everyone who can sign in</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+<section id="approve">
+<h2>Approve a change</h2>
+<div class="split">
+<ol class="steps">
+<li><strong>Open Approvals.</strong>Augur proposes monitoring on its own: when a resource changes, every six hours, and when you choose <em>Check resources now</em>. A press of that button looks at up to 100 resources, those never looked at first.</li>
+<li><strong>Read the proposal.</strong>It says which resource, when the alert fires in plain words, why, what the level was measured from (or that it has a meaning of its own, such as a percentage), how often it would have fired in history, and about what it costs.</li>
+<li><strong>Review, then approve.</strong>Review shows the exact request. Choose <em>Approve</em>, or select several and choose <em>Approve selected</em> (at most 25 at a time). Augur sends you to Microsoft Entra for a moment, usually without asking you for anything, so Azure can check that you personally may make that change.</li>
+<li><strong>Watch it happen.</strong>Within about a minute Hands creates the rule. It appears under Rules, and Recent decisions says <em>Done. The alert rule is in Azure.</em> or says why not, with <em>Try again</em>.</li>
+</ol>
+<div class="mock" role="img" aria-label="A sample proposal as the console shows it">
+<div class="mock-bar"><span class="mock-dots" aria-hidden="true"><span></span><span></span><span></span></span><span>Operator console · Approvals (sample with invented names)</span></div>
+<div class="mock-body">
+<div class="mock-tabs" aria-hidden="true"><span>Overview</span><span class="on">Approvals</span><span>Rules</span><span>Pipeline</span><span>Help</span></div>
+<h3>Add monitoring for stpayments01</h3>
+<p>Total Transactions is above 80 over 15 minutes, checked every 5 minutes. <span class="chip ok">About $0.10 a month</span></p>
+<div class="mock-line"><span>Resource</span><span>stpayments01 (storageAccounts, rg-payments)</span></div>
+<div class="mock-line"><span>Severity</span><span>Warning</span></div>
+<div class="mock-line"><span>Why</span><span>A sustained burst of transactions can signal runaway clients.</span></div>
+<div class="mock-line"><span>Evidence</span><span>Over the last 24 hours this would have fired 0 times in 1,435 checks that had data.</span></div>
+<span class="mock-button">Review</span> <span class="mock-button">Approve</span>
+</div>
+</div></div>
+<div class="grid two mt">
+<div class="notice"><h3>If you do nothing</h3><p>A proposal you do not approve expires after 24 hours and creates nothing. Augur proposes it again later if it still applies.</p></div>
+<div class="notice"><h3>Limits that protect you</h3><p>The console refuses an approval that would take the total cost over the monthly allowance (5 US dollars unless the deployment sets another). A rule costs roughly ten US cents a month.</p></div>
+</div>
+<p class="muted">When a resource is deleted, Augur proposes removing its rule, and you approve that too. Each resource gets one metric alert rule.</p>
+</section>
+<section id="who-approves">
+<h2>Who can approve, and who sees what</h2>
+<p>Two things decide whether you can approve a change, and both must say yes.</p>
+<div class="grid two">
+<article class="card"><h3>1. You are named</h3><p>Operators may approve any change. A team's own people may approve changes to what that team owns. An operator sets that up under <strong>Teams</strong>: add a team, name its approvers (people, or groups whose direct members count) and declare what the team owns (a subscription, a resource group or a resource; the most specific one wins). A resource no team declared can be approved by operators only.</p></article>
+<article class="card"><h3>2. Azure agrees</h3><p>You must hold, at that resource, the permission to write metric alert rules (a Contributor on its resource group does). Augur does not guess this from a list of roles: when you press <strong>Approve</strong> it asks Azure with your own sign-in, in your name, and stores nothing of that sign-in. If Azure cannot tell, nothing is approved and the console says why.</p></article>
+</div>
+<p>A Reader can see everything their team may see and approve nothing. Operators see every proposal, rule and decision. Anyone else sees only those of the teams whose route names them, so one team never reads another team's resources. A person who is in no route sees nothing.</p>
+</section>
+<section id="who-is-told">
+<h2>Who is told</h2>
+<p>A message tells the people a route names that a change waits for them. It is only a pointer to the console: it says how many changes wait and links to the right tab, and it never names a resource or carries a decision. The approval happens in the console, with your own sign-in.</p>
+<div class="split">
+<div><div class="mock mail" role="img" aria-label="A sample message as it arrives in a mailbox">
+<div class="mock-bar"><span class="mock-dots" aria-hidden="true"><span></span><span></span><span></span></span><span>Mailbox (sample with invented names)</span></div>
+<div class="mock-body">
+<div class="mail-head"><strong>Augur: 3 monitoring changes wait for approval (Payments team)</strong><br />From the shared Augur mailbox, to the team's destinations</div>
+<p>3 monitoring changes wait for approval for Payments team. The oldest was proposed 5 hours ago. A proposal that is not decided in time expires and creates nothing.</p>
+<p><span class="mock-button">Open Augur</span></p>
+<p class="muted">This message only points to the console. Nothing is approved or changed by reading it. Approving needs your own sign-in, and Azure must agree that you may make the change.</p>
+</div>
+</div></div>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Message</th><th>When</th><th>To</th></tr></thead>
+<tbody>
+<tr><td>Changes wait</td><td>The first one when work appears, then at most one per period the route sets</td><td>The team's destinations</td></tr>
+<tr><td>Overdue</td><td>Nobody answered within the escalation period (60 to 1380 minutes, 480 by default)</td><td>The team's backup</td></tr>
+<tr><td>Expired</td><td>A change expired without a decision. Nothing was created.</td><td>The team</td></tr>
+<tr><td>Carried out</td><td>An approved change was applied (or failed)</td><td>The team</td></tr>
+<tr><td>No owner</td><td>Work that no team owns</td><td>The team named <code>operators</code></td></tr>
+<tr><td>Not delivered</td><td>A message could not be delivered</td><td>The team named <code>operators</code></td></tr>
+</tbody>
+</table>
+</div>
+</div>
+<ul class="feature-list mt">
+<li>A destination gets at most 48 messages a day, tests included, so a fault can never flood anyone.</li>
+<li>Every message is recorded under <strong>Teams</strong>, in <em>Messages sent</em>. A channel that answers <em>accepted</em> has taken the message, which is not proof that anyone read it. Press <strong>Test</strong> next to a destination to send a test message.</li>
+<li><strong>Email</strong> goes out through Microsoft Graph from one shared mailbox. <strong>Teams</strong> needs no app and no bot: an ordinary Teams user creates a Workflows webhook for a channel or chat. The <a href="operate.html#turn-on">Operate</a> page lists the one-time setup.</li>
+</ul>
+</section>
+<section id="questions">
+<h2>Common questions</h2>
+<details class="faq"><summary>Is there a manual?</summary><p>This site, and the <strong>Help</strong> tab of the console, which has the same steps.</p></details>
+<details class="faq"><summary>What do I, as the user, need to do?</summary><p>Open the console, read what Augur proposes, and approve the proposals you want. That is all. Augur does the rest.</p></details>
+<details class="faq"><summary>Will new alert rules appear automatically?</summary><p>Proposals appear by themselves: when a resource changes, every six hours, and when you press <em>Check resources now</em>. Alert rules do not. A rule is created only after you approve that exact proposal.</p></details>
+<details class="faq"><summary>Do I need to approve something?</summary><p>Yes, every rule. If you do nothing, nothing is created, and a proposal you leave alone expires after 24 hours.</p></details>
+<details class="faq"><summary>Can I see what has been created?</summary><p>Yes, in three places: <strong>Rules</strong> in the console (resource, condition, since when, cost, with a link), <em>Recent decisions</em> under Approvals (did each approval work), and the alert rules themselves in the Azure portal, in the rules resource group.</p></details>
+<details class="faq"><summary>What does "failed messages" mean?</summary><p>A message that Augur could not process after several tries is moved to a failed-message queue so it does not block the others. Such messages are kept for seven days and then removed. The Pipeline tab lists how many there are, and the notes under it say whether the number grew since you last looked.</p></details>
+<details class="faq"><summary>Does Augur learn from what I approve or reject?</summary><p>Not yet. It learns only from what Azure says about a resource and from the resource's own history. See <a href="learning.html#limits">what it does not learn yet</a>.</p></details>
+<details class="faq"><summary>How do I stop it?</summary><p>Stopping the Hands Function app, or setting its <code>Hands__ExecutionEnabled</code> app setting to <code>false</code>, stops all changes at once. Stopping Brain stops new proposals. Rules that already exist stay.</p></details>
+</section>
+</div>
+</div>
+</div>
+    </main>
+
+    <footer class="footer">
+      <div class="shell footer-inner">
+        <span>Augur · Reviewable Azure monitoring automation</span>
+        <span
+          ><a href="https://github.com/tinodo/augur">Repository</a>
+          · <a href="https://github.com/tinodo/augur/blob/main/SECURITY.md">Security policy</a>
+          · MIT</span
+        >
+      </div>
+    </footer>
+
+    <script>
+      const toggle = document.querySelector("#theme-toggle");
+      const updateLabel = () => {
+        const dark = document.documentElement.dataset.theme === "dark";
+        toggle.textContent = dark ? "Use light theme" : "Use dark theme";
+        toggle.setAttribute("aria-label", toggle.textContent);
+      };
+      toggle.addEventListener("click", () => {
+        const next =
+          document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+        document.documentElement.dataset.theme = next;
+        updateLabel();
+      });
+      updateLabel();
+    </script>
+  </body>
+</html>

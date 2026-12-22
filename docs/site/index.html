@@ -3,10 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta
-      name="description"
-      content="Augur turns canonical Herald events into reviewable Azure monitoring drafts and approval-gated operations."
-    />
+    <meta name="description" content="Augur turns canonical Herald events into reviewable Azure monitoring drafts and approval-gated operations." />
     <title>Augur | Reviewable Azure monitoring automation</title>
     <script>
   (() => {
@@ -16,496 +13,23 @@
     document.documentElement.setAttribute("data-theme", theme);
   })();
 </script>
-    <style>
-:root {
-  color-scheme: light;
-  --cp-bg: #f7f4ef;
-  --cp-bg-elevated: #fcfbf8;
-  --cp-surface: #ffffff;
-  --cp-surface-soft: #f5f5f5;
-  --cp-border: #dedede;
-  --cp-border-strong: #919191;
-  --cp-text: #242424;
-  --cp-text-muted: #5c5c5c;
-  --cp-text-soft: #6f6f6f;
-  --cp-accent: #b11f4b;
-  --cp-accent-hover: #9a1a41;
-  --cp-accent-soft: rgba(177, 31, 75, 0.08);
-  --cp-accent-fg: #ffffff;
-  --cp-success: #16a34a;
-  --cp-danger: #dc2626;
-  --cp-warning: #f59e0b;
-  --cp-link: #0078d4;
-  --cp-shadow: 0 18px 48px rgba(0, 0, 0, 0.12);
-  --cp-overlay: rgba(255, 255, 255, 0.8);
-  --cp-panel: rgba(255, 255, 255, 0.86);
-  --cp-panel-strong: rgba(255, 255, 255, 0.96);
-  --cp-sheen: rgba(255, 255, 255, 0.55);
-  --cp-highlight: rgba(177, 31, 75, 0.12);
-}
-html[data-theme="dark"] {
-  color-scheme: dark;
-  --cp-bg: #3d3b3a;
-  --cp-bg-elevated: #343231;
-  --cp-surface: #292929;
-  --cp-surface-soft: #2e2e2e;
-  --cp-border: #474747;
-  --cp-border-strong: #5f5f5f;
-  --cp-text: #dedede;
-  --cp-text-muted: #919191;
-  --cp-text-soft: #b0b0b0;
-  --cp-accent: #fd8ea1;
-  --cp-accent-hover: #fb7b91;
-  --cp-accent-soft: rgba(253, 142, 161, 0.14);
-  --cp-accent-fg: #1a1a1a;
-  --cp-success: #4ade80;
-  --cp-danger: #f87171;
-  --cp-warning: #fbbf24;
-  --cp-link: #4da6ff;
-  --cp-shadow: 0 18px 48px rgba(0, 0, 0, 0.32);
-  --cp-overlay: rgba(41, 41, 41, 0.88);
-  --cp-panel: rgba(41, 41, 41, 0.72);
-  --cp-panel-strong: rgba(41, 41, 41, 0.96);
-  --cp-sheen: rgba(255, 255, 255, 0.04);
-  --cp-highlight: rgba(253, 142, 161, 0.12);
-}
-
-      * {
-        box-sizing: border-box;
-      }
-
-      html {
-        scroll-behavior: smooth;
-      }
-
-      body {
-        margin: 0;
-        background: var(--cp-bg);
-        color: var(--cp-text);
-        font-family: "Segoe UI", Aptos, Calibri, -apple-system,
-          BlinkMacSystemFont, sans-serif;
-        line-height: 1.6;
-      }
-
-      a {
-        color: var(--cp-link);
-        text-underline-offset: 0.2em;
-      }
-
-      a:hover {
-        color: var(--cp-accent-hover);
-      }
-
-      code,
-      pre {
-        font-family: Consolas, "Courier New", Courier, monospace;
-      }
-
-      code {
-        overflow-wrap: anywhere;
-      }
-
-      .skip-link {
-        position: fixed;
-        z-index: 20;
-        left: 1rem;
-        top: 1rem;
-        transform: translateY(-150%);
-        background: var(--cp-surface);
-        border: 1px solid var(--cp-border-strong);
-        border-radius: 0.625rem;
-        padding: 0.5rem 0.75rem;
-      }
-
-      .skip-link:focus {
-        transform: translateY(0);
-      }
-
-      .shell {
-        width: min(72rem, calc(100% - 2rem));
-        margin: 0 auto;
-      }
-
-      .site-header {
-        position: sticky;
-        z-index: 10;
-        top: 0;
-        background: var(--cp-panel-strong);
-        border-bottom: 1px solid var(--cp-border);
-        backdrop-filter: blur(12px);
-      }
-
-      .header-inner,
-      .brand,
-      .nav-links,
-      .actions {
-        display: flex;
-        align-items: center;
-      }
-
-      .header-inner {
-        min-height: 4.25rem;
-        justify-content: space-between;
-        gap: 1.5rem;
-      }
-
-      .brand {
-        gap: 0.75rem;
-        color: var(--cp-text);
-        font-weight: 700;
-        text-decoration: none;
-      }
-
-      .brand-mark {
-        display: grid;
-        width: 2rem;
-        height: 2rem;
-        place-items: center;
-        border-radius: 0.625rem;
-        background: var(--cp-accent);
-        color: var(--cp-accent-fg);
-        font-size: 0.85rem;
-      }
-
-      .nav-links {
-        gap: 1rem;
-        flex-wrap: wrap;
-        font-size: 0.92rem;
-      }
-
-      .nav-links a {
-        color: var(--cp-text-muted);
-        text-decoration: none;
-      }
-
-      .nav-links a:hover {
-        color: var(--cp-text);
-      }
-
-      .theme-toggle {
-        border: 1px solid var(--cp-border);
-        border-radius: 0.625rem;
-        background: var(--cp-surface);
-        color: var(--cp-text);
-        padding: 0.5rem 0.75rem;
-        font: inherit;
-        cursor: pointer;
-      }
-
-      main {
-        padding-bottom: 4rem;
-      }
-
-      .hero {
-        display: grid;
-        grid-template-columns: minmax(0, 1.5fr) minmax(17rem, 0.8fr);
-        gap: 2rem;
-        padding: 5.5rem 0 3.5rem;
-        align-items: center;
-      }
-
-      .eyebrow,
-      .section-kicker {
-        margin: 0 0 0.75rem;
-        color: var(--cp-accent);
-        font-size: 0.78rem;
-        font-weight: 750;
-        letter-spacing: 0.1em;
-        text-transform: uppercase;
-      }
-
-      h1,
-      h2,
-      h3,
-      p {
-        margin-top: 0;
-      }
-
-      h1 {
-        max-width: 14ch;
-        margin-bottom: 1.25rem;
-        font-size: clamp(2.6rem, 6vw, 5.4rem);
-        line-height: 0.98;
-        letter-spacing: -0.045em;
-      }
-
-      h2 {
-        margin-bottom: 1rem;
-        font-size: clamp(1.8rem, 3vw, 2.5rem);
-        line-height: 1.12;
-        letter-spacing: -0.025em;
-      }
-
-      h3 {
-        margin-bottom: 0.5rem;
-        font-size: 1.1rem;
-      }
-
-      .lede {
-        max-width: 46rem;
-        margin-bottom: 1.75rem;
-        color: var(--cp-text-muted);
-        font-size: clamp(1.05rem, 2vw, 1.3rem);
-      }
-
-      .actions {
-        gap: 0.75rem;
-        flex-wrap: wrap;
-      }
-
-      .button {
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        min-height: 2.75rem;
-        padding: 0.6rem 1rem;
-        border: 1px solid var(--cp-border-strong);
-        border-radius: 0.625rem;
-        color: var(--cp-text);
-        font-weight: 650;
-        text-decoration: none;
-      }
-
-      .button.primary {
-        border-color: var(--cp-accent);
-        background: var(--cp-accent);
-        color: var(--cp-accent-fg);
-      }
-
-      .button.primary:hover {
-        background: var(--cp-accent-hover);
-      }
-
-      .hero-card,
-      .card,
-      .notice,
-      .table-wrap {
-        border: 1px solid var(--cp-border);
-        background: var(--cp-surface);
-        box-shadow: var(--cp-shadow);
-      }
-
-      .hero-card {
-        border-radius: 1rem;
-        padding: 1.25rem;
-      }
-
-      .status {
-        display: inline-flex;
-        align-items: center;
-        gap: 0.45rem;
-        margin-bottom: 1rem;
-        border-radius: 999px;
-        background: var(--cp-accent-soft);
-        color: var(--cp-accent);
-        padding: 0.35rem 0.65rem;
-        font-size: 0.78rem;
-        font-weight: 700;
-      }
-
-      .status-dot {
-        width: 0.5rem;
-        height: 0.5rem;
-        border-radius: 50%;
-        background: var(--cp-success);
-      }
-
-      .status-list {
-        display: grid;
-        gap: 0.85rem;
-        margin: 0;
-        padding: 0;
-        list-style: none;
-      }
-
-      .status-list li {
-        border-top: 1px solid var(--cp-border);
-        padding-top: 0.85rem;
-      }
-
-      .status-list strong {
-        display: block;
-        margin-bottom: 0.15rem;
-      }
-
-      .status-list span,
-      .muted {
-        color: var(--cp-text-muted);
-      }
-
-      .section {
-        padding: 3.5rem 0;
-        border-top: 1px solid var(--cp-border);
-      }
-
-      .section-head {
-        max-width: 52rem;
-        margin-bottom: 2rem;
-      }
-
-      .section-head p {
-        color: var(--cp-text-muted);
-      }
-
-      .grid {
-        display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 1rem;
-      }
-
-      .card {
-        min-height: 100%;
-        border-radius: 1rem;
-        padding: 1.25rem;
-      }
-
-      .card-number {
-        display: grid;
-        width: 2rem;
-        height: 2rem;
-        margin-bottom: 1rem;
-        place-items: center;
-        border-radius: 0.625rem;
-        background: var(--cp-highlight);
-        color: var(--cp-accent);
-        font-weight: 750;
-      }
-
-      .split {
-        display: grid;
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 1.25rem;
-      }
-
-      .notice {
-        border-left: 4px solid var(--cp-accent);
-        border-radius: 0.625rem;
-        padding: 1.1rem 1.25rem;
-      }
-
-      .notice.success {
-        border-left-color: var(--cp-success);
-      }
-
-      .notice.warning {
-        border-left-color: var(--cp-warning);
-      }
-
-      .notice p:last-child,
-      .card p:last-child {
-        margin-bottom: 0;
-      }
-
-      .feature-list,
-      .boundary-list {
-        margin: 0;
-        padding-left: 1.25rem;
-      }
-
-      .feature-list li,
-      .boundary-list li {
-        margin-bottom: 0.65rem;
-      }
-
-      .table-wrap {
-        overflow-x: auto;
-        border-radius: 1rem;
-      }
-
-      table {
-        width: 100%;
-        border-collapse: collapse;
-      }
-
-      th,
-      td {
-        border-bottom: 1px solid var(--cp-border);
-        padding: 0.9rem 1rem;
-        text-align: left;
-        vertical-align: top;
-      }
-
-      th {
-        background: var(--cp-surface-soft);
-        color: var(--cp-text-muted);
-        font-size: 0.8rem;
-        letter-spacing: 0.05em;
-        text-transform: uppercase;
-      }
-
-      tr:last-child td {
-        border-bottom: 0;
-      }
-
-      pre {
-        overflow-x: auto;
-        margin: 0;
-        border: 1px solid var(--cp-border);
-        border-radius: 0.625rem;
-        background: var(--cp-surface-soft);
-        color: var(--cp-text);
-        padding: 1rem;
-        font-size: 0.88rem;
-        line-height: 1.55;
-      }
-
-      .footer {
-        padding: 2rem 0;
-        border-top: 1px solid var(--cp-border);
-        color: var(--cp-text-muted);
-        font-size: 0.9rem;
-      }
-
-      .footer-inner {
-        display: flex;
-        justify-content: space-between;
-        gap: 1rem;
-        flex-wrap: wrap;
-      }
-
-      :focus-visible {
-        outline: 3px solid var(--cp-highlight);
-        outline-offset: 3px;
-      }
-
-      @media (max-width: 52rem) {
-        .hero,
-        .grid,
-        .split {
-          grid-template-columns: 1fr;
-        }
-
-        .nav-links {
-          display: none;
-        }
-
-        .hero {
-          padding-top: 3.5rem;
-        }
-      }
-
-      @media (prefers-reduced-motion: reduce) {
-        html {
-          scroll-behavior: auto;
-        }
-      }
-    </style>
+    <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+    <link rel="stylesheet" href="site.css" />
   </head>
   <body>
     <a class="skip-link" href="#main">Skip to content</a>
     <header class="site-header">
       <div class="shell header-inner">
-        <a class="brand" href="#overview" aria-label="Augur documentation home">
+        <a class="brand" href="index.html" aria-label="Augur documentation home">
           <span class="brand-mark" aria-hidden="true">A</span>
           <span>Augur</span>
         </a>
-        <nav class="nav-links" aria-label="Documentation sections">
-          <a href="#workflow">How it works</a>
-          <a href="#operations">Observe</a>
-          <a href="#components">Components</a>
-          <a href="#contracts">Inputs</a>
-          <a href="#security">Security</a>
-          <a href="#quickstart">Build</a>
+        <nav class="nav-links" aria-label="Documentation pages">
+          <a href="index.html" aria-current="page">Overview</a>
+          <a href="manual.html">Manual</a>
+          <a href="learning.html">How it learns</a>
+          <a href="architecture.html">Architecture</a>
+          <a href="operate.html">Operate</a>
         </nav>
         <button class="theme-toggle" id="theme-toggle" type="button">
           Switch theme
@@ -514,468 +38,89 @@ html[data-theme="dark"] {
     </header>
 
     <main id="main">
-      <section class="shell hero" id="overview">
-        <div>
-          <p class="eyebrow">Reviewable Azure monitoring automation</p>
-          <h1>Monitoring proposals, ready for review.</h1>
-          <p class="lede">
-            Augur consumes canonical resource changes from Herald, creates
-            versioned monitoring drafts, proposes an alert rule for each
-            resource that needs one, and creates it in Azure only after you
-            approve it in the operator console.
-          </p>
-          <div class="actions">
-            <a class="button primary" href="https://github.com/tinodo/augur"
-              >View the repository</a
-            >
-            <a class="button" href="#operations">See what is running</a>
-          </div>
-        </div>
-        <aside class="hero-card" aria-label="Current Augur status">
-          <div class="status">
-            <span class="status-dot"></span>Running development runtime
-          </div>
-          <ul class="status-list">
-            <li>
-              <strong>Input</strong>
-              <span>Pinned Herald v2 resource-change events</span>
-            </li>
-            <li>
-              <strong>Review</strong>
-              <span>Versioned monitoring drafts and authenticated reads</span>
-            </li>
-            <li>
-              <strong>Execution</strong>
-              <span>Only after you approve, bound to exact scope and hashes</span>
-            </li>
-          </ul>
-        </aside>
-      </section>
-
-      <section class="section" id="workflow">
-        <div class="shell">
-          <div class="section-head">
-            <p class="section-kicker">How it works</p>
-            <h2>From resource change to a reviewable decision.</h2>
-            <p>
-              Augur keeps event intake, candidate registration, review records
-              and execution in separate workers so each decision remains
-              inspectable.
-            </p>
-          </div>
-          <div class="grid">
-            <article class="card">
-              <span class="card-number">1</span>
-              <h3>Ingest and classify</h3>
-              <p>
-                Brain validates the Herald v2 envelope and emits a bounded
-                monitoring candidate for successful resource changes.
-              </p>
-            </article>
-            <article class="card">
-              <span class="card-number">2</span>
-              <h3>Register the draft</h3>
-              <p>
-                Registrar validates the candidate and stores a versioned
-                review draft. ScopeController and Librarian provide exact,
-                bounded records for scope and supporting evidence.
-              </p>
-            </article>
-            <article class="card">
-              <span class="card-number">3</span>
-              <h3>Propose, approve, create</h3>
-              <p>
-                Brain asks a model which metric is worth watching, once per
-                resource type and size class. It measures what is normal for
-                the resource from up to 14 days of its own metrics, tests the
-                rule on history it did not use to choose the level and writes a
-                proposal. You approve it in the console, and Hands creates
-                exactly that alert rule. Invalid or incomplete authority is
-                rejected.
-              </p>
-            </article>
-          </div>
-        </div>
-      </section>
-
-      <section class="section" id="runtime">
-        <div class="shell">
-          <div class="section-head">
-            <p class="section-kicker">Runtime controls</p>
-            <h2>Proposals are available; changes need your approval.</h2>
-          </div>
-          <div class="split">
-            <div class="notice success">
-              <h3>Review workflow</h3>
-              <ul class="feature-list">
-                <li>Canonical Herald events enter Brain through a queue.</li>
-                <li>Invalid candidates are rejected before registration.</li>
-                <li>Registrar persists versioned review drafts.</li>
-                <li>Draft, scope and evidence reads use Function authorization.</li>
-              </ul>
-            </div>
-            <div class="notice">
-              <h3>Approval-gated execution</h3>
-              <ul class="feature-list">
-                <li>Nothing is created until you approve it in the console.</li>
-                <li>Approving uses your own Azure rights: you must be named for the resource, and Azure must say you may write monitoring rules there.</li>
-                <li>Your approval is recorded where only the console can write; Hands reads it.</li>
-                <li>The team that owns a resource is told by email or Teams that a change waits. A message only points to the console and never carries a decision.</li>
-                <li>Exact scope and approval records are required, and operation, card and metric plan hashes are bound.</li>
-                <li>Only metric alert rules, only in the rules resource group, only for enrolled resources.</li>
-              </ul>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section class="section" id="operations">
-        <div class="shell">
-          <div class="section-head">
-            <p class="section-kicker">Operational visibility</p>
-            <h2>See worker health, draft results and controlled denials.</h2>
-            <p>
-              The deployed reference ships two views of the Augur runtime: a
-              sign-in protected operator console and an Azure Monitor
-              workbook. The console reads the queues and Blob container that
-              belong to Augur. The workbook reads the Augur Application
-              Insights resource. Neither shows anything that belongs to the
-              event feed, which has its own console and workbook.
-            </p>
-          </div>
-          <div class="split" style="margin-bottom: 1rem">
-            <div class="notice success">
-              <h3>Operator console</h3>
-              <ul class="feature-list">
-                <li>One page, signed in with Microsoft Entra ID; only the people you list can open it.</li>
-                <li>Live queue depth, failed messages and the newest review drafts, refreshed every 30 seconds. Augur keeps a resource only as a hash, so drafts show a short hash, not a name.</li>
-                <li>The proposals waiting for you, with Approve, Approve selected and a plain-words condition; the rules Augur manages; and what happened to each approval, with Try again.</li>
-                <li>An optional, development-only button places one clearly labelled simulated delivery in the Augur inbound queue. It enters at that queue, not at the feed, and changes nothing in Azure.</li>
-              </ul>
-            </div>
-            <div class="notice">
-              <h3>Azure Monitor workbook</h3>
-              <ul class="feature-list">
-                <li>A funnel from feed event to review draft, with runs and failures for each stage.</li>
-                <li>Throughput over time, failed runs, exceptions and messages moved to failed queues.</li>
-                <li>The Function App inventory.</li>
-              </ul>
-            </div>
-          </div>
-          <div class="grid">
-            <article class="card">
-              <span class="card-number">1</span>
-              <h3>Worker health</h3>
-              <p>
-                In the resource group containing the Augur workers and
-                Application Insights, filter to Function App resources. Open Brain, Hands,
-                ScopeController, Librarian or Registrar to inspect its
-                Functions, invocation history and Log stream.
-              </p>
-            </article>
-            <article class="card">
-              <span class="card-number">2</span>
-              <h3>Queue flow</h3>
-              <p>
-                The <code>herald-events</code> queue receives canonical input.
-                The <code>augur-monitoring-candidates</code> queue hands
-                validated candidates to Registrar. Healthy workers drain both.
-              </p>
-            </article>
-            <article class="card">
-              <span class="card-number">3</span>
-              <h3>Review result</h3>
-              <p>
-                Review drafts are stored in <code>augur-drafts</code>. Scope,
-                evidence and approval records have dedicated Blob containers.
-                A waiting draft is not an executed Azure Monitor change.
-              </p>
-            </article>
-          </div>
-          <div class="table-wrap" style="margin-top: 1rem">
-            <table>
-              <thead>
-                <tr>
-                  <th>Azure resource</th>
-                  <th>Portal path</th>
-                  <th>What to inspect</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><strong>Operator console</strong></td>
-                  <td>Function App → Overview → Default domain</td>
-                  <td>Proposals to approve, managed rules, decisions, live queues, failed messages, review drafts and, in development, the simulated delivery</td>
-                </tr>
-                <tr>
-                  <td><strong>Azure Monitor workbook</strong></td>
-                  <td>Resource group → Augur operations, or Monitor → Workbooks</td>
-                  <td>Pipeline funnel, throughput, failures and exceptions</td>
-                </tr>
-                <tr>
-                  <td><strong>Augur Function Apps</strong></td>
-                  <td>Resource group → Function App → Functions, Monitor, Log stream</td>
-                  <td>Registered workers, live logs, successful and failed invocations</td>
-                </tr>
-                <tr>
-                  <td><strong>Application Insights</strong></td>
-                  <td>Live metrics, Failures, Logs</td>
-                  <td>Worker requests, exceptions, dependencies and processing traces</td>
-                </tr>
-                <tr>
-                  <td><strong>Augur Storage queues</strong></td>
-                  <td>Data storage → Queues</td>
-                  <td>
-                    <code>herald-events</code>,
-                    <code>augur-monitoring-candidates</code>,
-                    <code>augur-assessments</code>,
-                    <code>augur-reconcile</code> and
-                    <code>augur-approved-operations</code>
-                  </td>
-                </tr>
-                <tr>
-                  <td><strong>Augur Storage containers</strong></td>
-                  <td>Data storage → Containers</td>
-                  <td>
-                    <code>augur-drafts</code>, <code>augur-proposals</code>,
-                    <code>augur-knowledge</code>, <code>augur-scopes</code>,
-                    <code>augur-evidence</code>, and <code>augur-approvals</code>.
-                    The console's own storage holds your approvals and the
-                    executor's outcomes.
-                  </td>
-                </tr>
-                <tr>
-                  <td><strong>GitHub Actions</strong></td>
-                  <td>Repository → Actions → validate, runtime or docs</td>
-                  <td>
-                    Build and policy checks, protected main runtime deployment
-                    through workload federation, and Pages deployment
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <p class="muted" style="margin-top: 1rem">
-            In the Augur Application Insights resource, run this in Logs to
-            summarize the last 24 hours:
-          </p>
-          <pre><code>requests
-| where timestamp &gt; ago(24h)
-| summarize invocations = count(), failures = countif(success == false)
-    by cloud_RoleName, operation_Name
-| order by failures desc, invocations desc</code></pre>
-          <p class="muted" style="margin-top: 1rem">
-            Find recent exceptions with:
-          </p>
-          <pre><code>exceptions
-| where timestamp &gt; ago(24h)
-| project timestamp, cloud_RoleName, operation_Name, type, outerMessage
-| order by timestamp desc</code></pre>
-          <div class="notice warning" style="margin-top: 1rem">
-            <strong>Nothing is created until you approve it.</strong> A
-            proposal can wait in the console without any Azure Monitor
-            resource being changed. A rule appears in the rules resource group
-            only after you approve it and exact scope, approval, operation and
-            content bindings pass. Rules only detect: fired alerts show up in
-            Azure Monitor, Alerts.
-          </div>
-          <div class="notice" style="margin-top: 1rem">
-            <strong>Private Storage.</strong> Runtime Storage accounts disable
-            public network access. Use an authorized host or network path that
-            can reach the private endpoints when inspecting queues or Blobs.
-          </div>
-        </div>
-      </section>
-
-      <section class="section" id="components">
-        <div class="shell">
-          <div class="section-head">
-            <p class="section-kicker">Responsibility map</p>
-            <h2>Six workers, from event to approved operation.</h2>
-            <p>
-              Each worker owns a single review or execution stage. Storage
-              records and queues are the explicit handoffs between them.
-            </p>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Worker</th>
-                  <th>Owned responsibility</th>
-                  <th>Primary interface</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><strong>Brain</strong></td>
-                  <td>Validate Herald events, create candidates, and draft monitoring proposals</td>
-                  <td><code>herald-events</code> to <code>augur-monitoring-candidates</code> and <code>augur-assessments</code></td>
-                </tr>
-                <tr>
-                  <td><strong>Hands</strong></td>
-                  <td>Create or remove one alert rule after you approved it</td>
-                  <td>Queue <code>augur-approved-operations</code>, its own identity</td>
-                </tr>
-                <tr>
-                  <td><strong>ScopeController</strong></td>
-                  <td>Store and serve the admitted scope boundary</td>
-                  <td>Function-authenticated <code>GET /scope/{scopeId}</code></td>
-                </tr>
-                <tr>
-                  <td><strong>Librarian</strong></td>
-                  <td>Store and serve bounded supporting evidence</td>
-                  <td>Function-authenticated <code>GET /evidence/{evidenceId}</code></td>
-                </tr>
-                <tr>
-                  <td><strong>Registrar</strong></td>
-                  <td>Persist and retrieve versioned review drafts</td>
-                  <td>Candidate queue and <code>GET /draft/{id}/{version}</code></td>
-                </tr>
-                <tr>
-                  <td><strong>Notifier</strong></td>
-                  <td>Tell the team that owns a resource that a change waits for approval, by email or a Teams webhook, and record what it sent</td>
-                  <td>A five-minute timer and queue <code>augur-notifier-requests</code>, its own identity</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <p class="muted" style="margin-top: 1rem">
-            A seventh app, the operator console, is where you decide. It has its
-            own managed identity, reads the proposals, drafts and queue depth,
-            records your approvals in its own storage, and can optionally
-            place one clearly labelled simulated delivery in the Augur inbound
-            queue. It holds no role on Azure Monitor or on the data of any
-            other product.
-          </p>
-        </div>
-      </section>
-
-      <section class="section" id="contracts">
-        <div class="shell">
-          <div class="section-head">
-            <p class="section-kicker">Contracts and review records</p>
-            <h2>A versioned input. A traceable decision. An exact operation.</h2>
-            <p>
-              Every stage uses an explicit document. Events identify the
-              change, drafts describe the proposed decision, and execution
-              records bind the approved action to its scope and content.
-            </p>
-          </div>
-          <div class="grid">
-            <article class="card">
-              <h3><code>feed.resource.changed.v2</code></h3>
-              <p>
-                A canonical successful write or action for one bounded Azure
-                resource.
-              </p>
-            </article>
-            <article class="card">
-              <h3><code>feed.resource.deleted.v2</code></h3>
-              <p>
-                A canonical successful delete. The event records the operation;
-                it does not imply that consumers already rebuilt current state.
-              </p>
-            </article>
-            <article class="card">
-              <h3><code>feed.subscription.connected.v2</code></h3>
-              <p>
-                A control event confirming that a verified subscription
-                connection is active.
-              </p>
-            </article>
-          </div>
-          <div class="split" style="margin-top: 1rem">
-            <article class="card">
-              <h3><code>rule_operation</code></h3>
-              <p>
-                Versioned upsert and cleanup documents bind the card, rule,
-                operation and review data. Public fixtures demonstrate valid
-                and invalid boundary cases.
-              </p>
-            </article>
-            <article class="card">
-              <h3>Execution records</h3>
-              <p>
-                An operation carries its package, operation scope, approval,
-                expiry, and artifact hashes. Hands compares every binding
-                before it can call Azure Monitor.
-              </p>
-            </article>
-          </div>
-          <p class="muted" style="margin-top: 1rem">
-            Source contracts:
-            <a href="https://github.com/tinodo/augur/tree/main/contracts"
-              >rule operations and pinned feed bundle</a
-            >
-            ·
-            <a href="https://github.com/tinodo/augur/tree/main/docs/plan"
-              >execution-verifier documentation</a
-            >.
-          </p>
-        </div>
-      </section>
-
-      <section class="section" id="security">
-        <div class="shell">
-          <div class="section-head">
-            <p class="section-kicker">Trust boundaries</p>
-            <h2>Execution stays inside an approved boundary.</h2>
-          </div>
-          <div class="split">
-            <article class="card">
-              <h3>Drafting path</h3>
-              <ul class="boundary-list">
-                <li>validates canonical Herald events;</li>
-                <li>creates bounded monitoring candidates;</li>
-                <li>persists versioned review drafts;</li>
-                <li>serves scope and evidence reads with Function keys.</li>
-              </ul>
-            </article>
-            <article class="card">
-              <h3>Execution path</h3>
-              <ul class="boundary-list">
-                <li>starts only from an operation you approved;</li>
-                <li>requires current scope and owner approval records written by the console;</li>
-                <li>compares operation, card, metric plan and artifact hashes;</li>
-                <li>uses managed identity for the Azure Monitor operation.</li>
-              </ul>
-            </article>
-          </div>
-          <div class="notice" style="margin-top: 1rem">
-            <strong>No approval, no change.</strong> Hands acts only on an
-            operation whose exact scope, approval and operation bindings the
-            console recorded; otherwise it returns a controlled denial. It
-            signs in as its own managed identity, which can only read, write
-            and delete metric alert rules in the rules resource group.
-          </div>
-        </div>
-      </section>
-
-      <section class="section" id="quickstart">
-        <div class="shell">
-          <div class="section-head">
-            <p class="section-kicker">Reproduce the public checks</p>
-            <h2>Build and verify from the checked-out source.</h2>
-          </div>
-          <pre><code>git clone https://github.com/tinodo/augur.git
-cd augur
-dotnet restore Augur.slnx --locked-mode
-dotnet build Augur.slnx -c Release --no-restore
-dotnet test Augur.slnx -c Release --no-build
-python -B tools/contract/check_contract.py verify-feed-pin
-python -B tools/hygiene/check.py --verify-only</code></pre>
-        </div>
-      </section>
+<section class="shell hero" id="overview">
+<div>
+<p class="eyebrow">Reviewable Azure monitoring automation</p>
+<h1>Monitoring proposals, ready for review.</h1>
+<p class="lede">Augur reads the changes Azure reports through Herald, works out which metric is worth watching for each resource, tests the alert rule on history it did not use, and proposes it. It creates the rule in Azure only after you approve it in the operator console.</p>
+<div class="actions">
+<a class="button primary" href="manual.html">Read the manual</a>
+<a class="button" href="learning.html">How Augur learns</a>
+<a class="button" href="https://github.com/tinodo/augur">View the repository</a>
+</div>
+</div>
+<aside class="hero-card" aria-label="Current Augur status">
+<div class="status"><span class="status-dot"></span>Running development runtime</div>
+<ul class="status-list">
+<li><strong>Input</strong><span>Pinned Herald v2 resource-change events</span></li>
+<li><strong>Review</strong><span>Versioned monitoring drafts and proposals, with the evidence for each</span></li>
+<li><strong>Execution</strong><span>Approval-gated execution, bound to the exact scope and hashes you approved</span></li>
+</ul>
+</aside>
+</section>
+<section class="section" id="how">
+<div class="shell">
+<div class="section-head">
+<p class="section-kicker">How it works</p>
+<h2>From a resource change to a decision you can inspect.</h2>
+<p>Augur keeps intake, thinking, deciding and acting in separate workers, so each step can be looked at, stopped or repeated on its own.</p>
+</div>
+<figure class="diagram">
+<svg viewBox="0 0 960 140" role="img" aria-label="From an Azure change to an alert rule"><title>From an Azure change to an alert rule</title><defs><marker id="augur-flow-head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="d-head" d="M0,0 L10,5 L0,10 z" /></marker></defs><rect class="d-box" x="0" y="30" width="118" height="84" rx="12" /><text class="d-title" x="59.0" y="61.0" text-anchor="middle">Azure change</text><text class="d-sub" x="59.0" y="81.0" text-anchor="middle">a resource is</text><text class="d-sub" x="59.0" y="95.0" text-anchor="middle">created or changed</text><rect class="d-box" x="140" y="30" width="118" height="84" rx="12" /><text class="d-title" x="199.0" y="61.0" text-anchor="middle">Herald</text><text class="d-sub" x="199.0" y="81.0" text-anchor="middle">cleans the event</text><text class="d-sub" x="199.0" y="95.0" text-anchor="middle">and archives it</text><line class="d-line" x1="120" y1="72" x2="138" y2="72" marker-end="url(#augur-flow-head)" /><rect class="d-accent" x="280" y="30" width="118" height="84" rx="12" /><text class="d-title" x="339.0" y="61.0" text-anchor="middle">Brain</text><text class="d-sub" x="339.0" y="81.0" text-anchor="middle">learns, measures,</text><text class="d-sub" x="339.0" y="95.0" text-anchor="middle">tests on history</text><line class="d-line" x1="260" y1="72" x2="278" y2="72" marker-end="url(#augur-flow-head)" /><rect class="d-store" x="420" y="30" width="118" height="84" rx="12" /><text class="d-title" x="479.0" y="61.0" text-anchor="middle">Proposal</text><text class="d-sub" x="479.0" y="81.0" text-anchor="middle">waits up to</text><text class="d-sub" x="479.0" y="95.0" text-anchor="middle">24 hours</text><line class="d-line" x1="400" y1="72" x2="418" y2="72" marker-end="url(#augur-flow-head)" /><rect class="d-you" x="560" y="30" width="118" height="84" rx="12" /><text class="d-title" x="619.0" y="61.0" text-anchor="middle">You approve</text><text class="d-sub" x="619.0" y="81.0" text-anchor="middle">in the console,</text><text class="d-sub" x="619.0" y="95.0" text-anchor="middle">signed in</text><line class="d-line" x1="540" y1="72" x2="558" y2="72" marker-end="url(#augur-flow-head)" /><rect class="d-accent" x="700" y="30" width="118" height="84" rx="12" /><text class="d-title" x="759.0" y="61.0" text-anchor="middle">Hands</text><text class="d-sub" x="759.0" y="81.0" text-anchor="middle">creates exactly</text><text class="d-sub" x="759.0" y="95.0" text-anchor="middle">that rule</text><line class="d-line" x1="680" y1="72" x2="698" y2="72" marker-end="url(#augur-flow-head)" /><rect class="d-store" x="840" y="30" width="118" height="84" rx="12" /><text class="d-title" x="899.0" y="61.0" text-anchor="middle">Alert rule</text><text class="d-sub" x="899.0" y="81.0" text-anchor="middle">in its own</text><text class="d-sub" x="899.0" y="95.0" text-anchor="middle">resource group</text><line class="d-line" x1="820" y1="72" x2="838" y2="72" marker-end="url(#augur-flow-head)" /></svg>
+<figcaption>The path of one change. Only the step in the middle needs a person.</figcaption>
+</figure>
+<div class="grid">
+<article class="card"><span class="card-number">1</span><h3>It notices</h3>
+<p>Brain reads each canonical event Herald publishes. When a resource changes, every six hours, and when you choose <strong>Check resources now</strong>, it looks at the resources that need a decision.</p></article>
+<article class="card"><span class="card-number">2</span><h3>It proposes</h3>
+<p>A model is asked which metric is worth watching, once per kind of resource. Augur then measures what is normal from the resource's own history and tests the rule on days it did not use. <a href="learning.html">How Augur learns</a> has the detail.</p></article>
+<article class="card"><span class="card-number">3</span><h3>You decide</h3>
+<p>The proposal waits in the console with its evidence. You approve it with your own Azure sign-in, and Hands creates exactly that alert rule. A proposal you leave alone expires after 24 hours and creates nothing.</p></article>
+</div>
+</div>
+</section>
+<section class="section" id="what-you-do">
+<div class="shell">
+<div class="section-head">
+<p class="section-kicker">What you do</p>
+<h2>Open the console, read, approve what you want.</h2>
+</div>
+<div class="split">
+<ol class="steps">
+<li><strong>Open the operator console and sign in.</strong>Use your normal work account. Only the people the deployment lists can open it.</li>
+<li><strong>Read what is waiting under Approvals.</strong>Each proposal says in plain words when the alert fires, why, how often it would have fired in history, and about what it costs.</li>
+<li><strong>Choose Review, then Approve.</strong>Azure checks, for you personally, that you may make that change. Within about a minute the rule exists.</li>
+<li><strong>Look under Rules.</strong>Every rule Augur manages is listed with a link to it in Azure.</li>
+</ol>
+<div class="stack">
+<div class="notice warning"><strong>Nothing is created until you approve it.</strong> A proposal can wait in the console without any Azure Monitor resource being changed. Augur never approves anything for you.</div>
+<div class="notice"><strong>Rules only detect.</strong> When one fires, the alert appears in Azure Monitor under Alerts. Augur tells the people a route names that a <em>proposal</em> waits; it does not page anyone about a fired alert.</div>
+</div>
+</div>
+</div>
+</section>
+<section class="section" id="next">
+<div class="shell">
+<div class="section-head">
+<p class="section-kicker">Read next</p>
+<h2>Pick the page that answers your question.</h2>
+</div>
+<div class="grid four">
+<a class="card" href="manual.html"><h3>The manual</h3><p>What you see in the console, how to approve, who approves and who is told.</p></a>
+<a class="card" href="learning.html"><h3>How Augur learns</h3><p>What it asks the model, what it measures itself and how it tests a rule.</p></a>
+<a class="card" href="architecture.html"><h3>Architecture</h3><p>The workers, queues, records, contracts and trust boundaries.</p></a>
+<a class="card" href="operate.html"><h3>Operate</h3><p>Turn it on, watch it, find out why something is quiet, stop it.</p></a>
+</div>
+</div>
+</section>
     </main>
 
     <footer class="footer">
       <div class="shell footer-inner">
         <span>Augur · Reviewable Azure monitoring automation</span>
         <span
-          ><a href="https://github.com/tinodo/augur/blob/main/SECURITY.md"
-            >Security policy</a
-          >
+          ><a href="https://github.com/tinodo/augur">Repository</a>
+          · <a href="https://github.com/tinodo/augur/blob/main/SECURITY.md">Security policy</a>
           · MIT</span
         >
       </div>
