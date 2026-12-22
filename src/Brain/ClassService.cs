@@ -116,7 +116,8 @@ public sealed class ClassService(
     IModelBudget budget,
     BrainOptions options,
     TimeProvider timeProvider,
-    ILogger<ClassService> logger)
+    ILogger<ClassService> logger,
+    ILearningSummaryPublisher? summary = null)
 {
     // A type whose choice was refused is asked about again after this, so a
     // refusal is not repeated for every resource.
@@ -275,6 +276,11 @@ public sealed class ClassService(
             "Chose {Count} class properties for resource type {Type}.",
             kept.Paths.Count,
             resourceType);
+        if (summary is not null)
+        {
+            await summary.RefreshAsync(cancellationToken);
+        }
+
         return kept;
     }
 }

@@ -12,6 +12,10 @@
   const SAVE_ROUTES = 'save-routes';
   const TEST_DESTINATION = 'test-destination';
   const PORTAL = 'https://portal.azure.com/';
+  const DOCS = 'https://tinodo.github.io/augur/';
+  const VIEWS = ['overview', 'approvals', 'rules', 'learning', 'teams', 'pipeline', 'help'];
+  const VIEW_KEY = 'augur.view';
+  const FAILED_SEEN_KEY = 'augur.failed.seen';
 
   const $ = (id) => document.getElementById(id);
   const state = {
@@ -27,6 +31,10 @@
     fastUntil: 0,
     fastTimer: null,
     notifier: null,
+    view: 'overview',
+    rendered: {},
+    learning: null,
+    failedTotal: 0,
   };
 
   const dateTime = new Intl.DateTimeFormat(undefined, {
@@ -95,6 +103,33 @@
     return `${Math.round(hours / 24)} days ago`;
   }
 
+  // A relative time that keeps itself right: rows are only rebuilt when their
+  // data changes, so the words are refreshed from the stored time instead.
+  function agoSpan(value, className) {
+    const node = make('span', className || '', ago(value));
+    node.dataset.ts = String(value);
+    return node;
+  }
+
+  function tickAgo() {
+    for (const node of document.querySelectorAll('[data-ts]')) {
+      node.textContent = ago(node.dataset.ts);
+    }
+  }
+
+  function plural(count, one, many) {
+    return `${count} ${count === 1 ? one : many}`;
+  }
+
+  // Rebuilding a table throws away the keyboard focus inside it, so a section
+  // is rebuilt only when what it shows has changed.
+  function unchanged(key, value) {
+    const text = JSON.stringify(value);
+    if (state.rendered[key] === text) return true;
+    state.rendered[key] = text;
+    return false;
+  }
+
   function operationLabel(operation) {
     if (operation === 'upsert') return 'Add or update monitoring';
     if (operation === 'cleanup') return 'Remove monitoring';
@@ -116,8 +151,8 @@
     return { name: shortTarget(draft.target), detail: sourceLabel(draft.sourceKind) || 'hashed resource id' };
   }
 
-  function setLive(ok, text) {
-    $('live-dot').className = ok ? 'dot ok' : 'dot bad';
+  function setLive(ok, text, partial) {
+    $('live-dot').className = partial ? 'dot warn' : ok ? 'dot ok' : 'dot bad';
     $('live-text').textContent = text;
   }
 
@@ -131,6 +166,33 @@
     $('banner').hidden = true;
   }
 
+  // Failed messages are kept for seven days and then go by themselves, so a
+  // count that has not grown since the owner last looked at the Pipeline is
+  // something to know, not an alarm. What was last seen is kept in this
+  // browser only.
+  function readSeen() {
+    try {
+      const value = Number.parseInt(window.localStorage.getItem(FAILED_SEEN_KEY), 10);
+      return Number.isFinite(value) ? value : null;
+    } catch (ignored) {
+      return null;
+    }
+  }
+
+  function writeSeen(count) {
+    try {
+      window.localStorage.setItem(FAILED_SEEN_KEY, String(count));
+    } catch (ignored) {
+      // Storage is switched off; the count then shows as a note each time.
+    }
+  }
+
+  function setCount(id, count) {
+    const node = $(id);
+    node.textContent = count > 0 ? String(count) : '';
+    node.hidden = count <= 0;
+  }
+
   function renderCards(snapshot) {
     const queues = snapshot.queues;
     const drafts = snapshot.drafts;
@@ -140,6 +202,13 @@
       const failed = queues.items.filter((item) => item.failed);
       const total = waiting.reduce((sum, item) => sum + item.approximateMessages, 0);
       const failedTotal = failed.reduce((sum, item) => sum + item.approximateMessages, 0);
+      state.failedTotal = failedTotal;
+      let seen = readSeen();
+      if (seen === null || failedTotal < seen || (state.view === 'pipeline' && failedTotal > seen)) {
+        seen = failedTotal;
+        writeSeen(seen);
+      }
+      const fresh = failedTotal - seen;
       $('kpi-backlog').textContent = String(total);
       $('kpi-backlog-note').textContent = total === 0
         ? 'All caught up. Nothing is waiting.'
@@ -147,14 +216,20 @@
       $('kpi-failed').textContent = String(failedTotal);
       $('kpi-failed-note').textContent = failedTotal === 0
         ? 'Nothing has failed.'
-        : 'Messages the system could not process. They are kept for 7 days.';
-      $('card-failed').className = failedTotal === 0 ? 'card' : 'card alert';
+        : fresh > 0
+          ? `${plural(fresh, 'message', 'messages')} failed since you last looked. See Pipeline.`
+          : 'Set aside after failing five times and kept for 7 days. Nothing new since you last looked.';
+      $('card-failed').className = failedTotal === 0 ? 'card' : fresh > 0 ? 'card alert' : 'card watch';
+      $('queues-note').hidden = failedTotal === 0;
+      setCount('nav-pipeline-count', fresh);
     } else {
       $('kpi-backlog').textContent = '?';
       $('kpi-backlog-note').textContent = 'The queues could not be read.';
       $('kpi-failed').textContent = '?';
       $('kpi-failed-note').textContent = 'The queues could not be read.';
       $('card-failed').className = 'card';
+      $('queues-note').hidden = true;
+      setCount('nav-pipeline-count', 0);
     }
 
     if (drafts.ok) {
@@ -183,12 +258,12 @@
   }
 
   function renderQueues(snapshot) {
-    const list = $('queues');
-    clear(list);
     const queues = snapshot.queues;
     const byName = new Map(queues.items.map((item) => [item.name, item]));
     $('flow-q1').textContent = byName.has('herald-events') ? String(byName.get('herald-events').approximateMessages) : '?';
-    $('flow-q2').textContent = byName.has('augur-monitoring-candidates') ? String(byName.get('augur-monitoring-candidates').approximateMessages) : '?';
+    if (unchanged('queues', queues)) return;
+    const list = $('queues');
+    clear(list);
     if (!queues.ok || queues.items.length === 0) {
       list.append(make('li', 'empty', 'The queues could not be read.'));
       return;
@@ -213,9 +288,10 @@
   }
 
   function renderDrafts(snapshot) {
+    const drafts = snapshot.drafts;
+    if (unchanged('drafts', [drafts, snapshot.simulationEnabled])) return;
     const body = $('drafts-body');
     clear(body);
-    const drafts = snapshot.drafts;
     if (!drafts.ok) {
       $('drafts-meta').textContent = '';
       const row = make('tr');
@@ -246,7 +322,7 @@
       state.known.add(key);
 
       const when = make('td');
-      when.append(make('span', '', ago(draft.observedAt)));
+      when.append(agoSpan(draft.observedAt));
       when.append(make('span', 'sub', formatTime(draft.observedAt)));
       row.append(when);
 
@@ -275,9 +351,9 @@
     state.loaded = true;
   }
 
-  function setLink(id, href) {
+  function setLink(id, href, prefix) {
     const link = $(id);
-    if (typeof href === 'string' && href.startsWith(PORTAL)) {
+    if (typeof href === 'string' && href.startsWith(prefix || PORTAL)) {
       link.href = href;
       link.hidden = false;
       return true;
@@ -288,7 +364,11 @@
 
   function renderLinks(snapshot) {
     const links = snapshot.links || {};
-    const any = [setLink('link-workbook', links.workbook), setLink('link-rg', links.resourceGroup)].some(Boolean);
+    const any = [
+      setLink('link-workbook', links.workbook),
+      setLink('link-rg', links.resourceGroup),
+      setLink('link-docs', DOCS, DOCS),
+    ].some(Boolean);
     $('links-empty').hidden = any;
   }
 
@@ -314,8 +394,11 @@
     }
   }
 
-  async function refresh() {
+  // A timer refresh never redraws under an open window, and "Live" is said
+  // only when everything on the page was refreshed.
+  async function refresh(options) {
     if (state.busy) return;
+    if (options && options.quiet && document.querySelector('dialog[open]')) return;
     state.busy = true;
     $('refresh').disabled = true;
     const autopilotRead = api('/api/autopilot')
@@ -325,13 +408,22 @@
       const response = await api('/api/snapshot');
       render(await response.json());
       const autopilot = await autopilotRead;
+      let partial = false;
       if (autopilot) {
         renderAutopilot(autopilot);
+        loadLearning();
       } else if (state.autopilot && state.autopilot.enabled) {
         showApStatus('The proposals could not be refreshed just now.');
+        partial = true;
       }
+      renderOverview();
+      tickAgo();
       hideBanner();
-      setLive(true, `Live. Updated ${clock.format(new Date())}`);
+      if (partial) {
+        setLive(false, 'Partly live: the proposals could not be refreshed', true);
+      } else {
+        setLive(true, `Live. Updated ${clock.format(new Date())}`);
+      }
     } catch (error) {
       handleError(error);
     } finally {
@@ -555,9 +647,7 @@
       : `${chosen.length} selected, about ${money(total)} a month`;
   }
 
-  function renderPending(data) {
-    const body = $('ap-pending-body');
-    clear(body);
+  function renderPending(data, force) {
     const pending = data.proposals;
     const routing = new Map((data.routing || []).map((entry) => [entry.id, entry]));
     const known = new Set(pending.map((item) => item.id));
@@ -567,6 +657,12 @@
     $('ap-pending-title').textContent = pending.length === 0
       ? 'Waiting for your approval'
       : `Waiting for your approval (${pending.length})`;
+    if (!force && unchanged('pending', [data.ok, data.proposals, data.routing])) {
+      updateBulk();
+      return;
+    }
+    const body = $('ap-pending-body');
+    clear(body);
     if (!data.ok) {
       emptyRow(body, 5, 'The proposals could not be read right now.');
     } else if (pending.length === 0) {
@@ -617,6 +713,7 @@
   }
 
   function renderRules(data) {
+    if (unchanged('rules', [data.ok, data.rules])) return;
     const body = $('ap-rules-body');
     clear(body);
     if (!data.ok) {
@@ -635,7 +732,7 @@
       row.append(what);
       row.append(make('td', '', rule.condition || 'Details are not available.'));
       const since = make('td');
-      since.append(make('span', '', ago(rule.since)));
+      since.append(agoSpan(rule.since));
       since.append(make('span', 'sub', formatTime(rule.since)));
       row.append(since);
       row.append(make('td', 'num', `${money(rule.costMicrosUsd)} a month`));
@@ -648,14 +745,14 @@
     }
   }
 
-  function renderDecisions(data) {
-    const list = $('ap-decisions');
+  function decisionRows(list, data, limit) {
     clear(list);
-    if (data.decisions.length === 0) {
+    const shown = data.decisions.slice(0, limit);
+    if (shown.length === 0) {
       list.append(make('li', 'empty', 'Nothing has been approved yet.'));
       return;
     }
-    for (const decision of data.decisions) {
+    for (const decision of shown) {
       const row = make('li');
       const text = make('div', 'text');
       const head = make('span');
@@ -663,7 +760,7 @@
       head.append(make('strong', '', decision.headline));
       text.append(head);
       text.append(make('span', 'sub', decision.message));
-      text.append(make('span', 'when', ago(decision.at)));
+      text.append(agoSpan(decision.at, 'when'));
       row.append(text);
       if (decision.canRetry && data.operator) {
         const retry = make('button', 'secondary', 'Try again');
@@ -675,10 +772,33 @@
     }
   }
 
+  function renderDecisions(data) {
+    if (unchanged('decisions', [data.decisions, data.operator])) return;
+    decisionRows($('ap-decisions'), data, data.decisions.length);
+    decisionRows($('ov-decisions'), data, 3);
+  }
+
+  // The share of the monthly allowance that rules use, drawn as a bar that
+  // turns amber near the limit and red at it.
+  function setMeter(fillId, fraction) {
+    const fill = $(fillId);
+    const share = Math.max(0, Math.min(1, Number.isFinite(fraction) ? fraction : 0));
+    fill.style.width = `${Math.round(share * 100)}%`;
+    fill.parentElement.className = share >= 1 ? 'meter full' : share >= 0.8 ? 'meter near' : 'meter';
+  }
+
   function renderAutopilot(data) {
     state.autopilot = data;
-    $('autopilot').hidden = !data.enabled;
-    if (!data.enabled) return;
+    const enabled = Boolean(data.enabled);
+    $('nav-approvals').hidden = !enabled;
+    $('nav-rules').hidden = !enabled;
+    $('nav-learning').hidden = !(enabled && data.operator);
+    $('nav-teams').hidden = !(enabled && data.operator);
+    setCount('nav-approvals-count', enabled ? data.proposals.length : 0);
+    if (!enabled) {
+      enforceView();
+      return;
+    }
 
     $('safe-big').textContent = 'Only what you approve';
     $('safe-note').textContent = 'Augur creates an alert rule only after you approve it, and only in its own rules group.';
@@ -686,6 +806,10 @@
 
     const budget = data.budget;
     $('ap-budget').textContent = `Rules cost about ${money(budget.committedMicrosUsd)} of ${money(budget.allowanceMicrosUsd)} a month`;
+    const share = budget.allowanceMicrosUsd > 0 ? budget.committedMicrosUsd / budget.allowanceMicrosUsd : 0;
+    setMeter('ov-meter', share);
+    setMeter('rules-meter', share);
+    $('rules-budget').textContent = `${money(budget.committedMicrosUsd)} of ${money(budget.allowanceMicrosUsd)} a month is committed to ${plural(data.rules.length, 'rule', 'rules')}. A rule costs roughly ten US cents a month, and Augur refuses an approval that would go over the allowance.`;
     $('assess').hidden = !data.operator;
     $('ap-bulk').hidden = !data.canApprove;
     $('ap-howto').hidden = !data.canApprove;
@@ -704,6 +828,7 @@
     const links = data.links || {};
     setLink('ap-link-alerts', links.alerts);
     setLink('ap-link-rules', links.rulesGroup);
+    enforceView();
   }
 
   function addFact(list, label, value) {
@@ -1290,7 +1415,7 @@
     const params = new URLSearchParams(window.location.search);
     const id = params.get('decision');
     if (!id) return;
-    window.history.replaceState(null, '', window.location.pathname);
+    window.history.replaceState({ view: 'approvals' }, '', '?view=approvals');
     let results;
     try {
       const response = await api(`/api/decision/${encodeURIComponent(id)}`);
@@ -1327,6 +1452,370 @@
     refresh();
   }
 
+  // ---- Views: one page of the console at a time, chosen by ?view= ----------
+  //
+  // The address, not the fragment, names the view: the sign-in redirect keeps
+  // a query and drops a fragment. After a sign-in the address has no view, so
+  // the one in use is remembered for this tab.
+
+  const VIEW_TITLES = {
+    overview: 'Overview',
+    approvals: 'Approvals',
+    rules: 'Rules',
+    learning: 'Learning',
+    teams: 'Teams',
+    pipeline: 'Pipeline',
+    help: 'Help',
+  };
+
+  function viewFromLocation() {
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('decision')) return 'approvals';
+    const asked = params.get('view');
+    if (VIEWS.includes(asked)) return asked;
+    try {
+      const kept = window.sessionStorage.getItem(VIEW_KEY);
+      if (VIEWS.includes(kept)) return kept;
+    } catch (ignored) {
+      // Session storage is off; the page then opens on the overview.
+    }
+    return 'overview';
+  }
+
+  // Until the first answer arrives nothing is known about the person, so
+  // nothing is refused yet.
+  function viewAllowed(name) {
+    const data = state.autopilot;
+    if (name === 'learning' || name === 'teams') return !data || (data.enabled && data.operator);
+    if (name === 'approvals' || name === 'rules') return !data || data.enabled;
+    return true;
+  }
+
+  function showView(name, options) {
+    const target = VIEWS.includes(name) && viewAllowed(name) ? name : 'overview';
+    state.view = target;
+    for (const id of VIEWS) $(`view-${id}`).hidden = id !== target;
+    for (const link of document.querySelectorAll('.tabs a')) {
+      if (link.dataset.view === target) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    }
+    document.title = target === 'overview' ? 'Augur operations' : `${VIEW_TITLES[target]} \u00b7 Augur operations`;
+    try {
+      window.sessionStorage.setItem(VIEW_KEY, target);
+    } catch (ignored) {
+      // Session storage is off; the view is simply not remembered.
+    }
+    if (options && options.push) {
+      window.history.pushState({ view: target }, '', `?view=${target}`);
+    }
+    if (options && options.focus) $(`h-${target}`).focus();
+    if (target === 'pipeline') {
+      writeSeen(state.failedTotal);
+      if (state.snapshot) renderCards(state.snapshot);
+    }
+    if (target === 'learning') loadLearning();
+  }
+
+  function enforceView() {
+    if (!viewAllowed(state.view)) {
+      showView('overview', { push: false });
+      window.history.replaceState({ view: 'overview' }, '', '?view=overview');
+    }
+  }
+
+  function onViewLink(event) {
+    const link = event.target instanceof Element ? event.target.closest('a[data-view], a[data-view-link]') : null;
+    if (!link || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    showView(link.dataset.view || link.dataset.viewLink, { push: true, focus: true });
+  }
+
+  // ---- Overview ------------------------------------------------------------
+
+  function summarize() {
+    const snapshot = state.snapshot;
+    const data = state.autopilot;
+    const unreadable = [];
+    if (!snapshot.queues.ok) unreadable.push('the queues');
+    if (data && data.enabled && !data.ok) unreadable.push('the proposals');
+    if (unreadable.length > 0) {
+      return {
+        tone: 'problem',
+        icon: '!',
+        title: 'Part of this page could not be read',
+        detail: `Augur could not read ${unreadable.join(' and ')} just now. Try again in a moment; if it stays, open the dashboards from Help.`,
+      };
+    }
+
+    const attention = [];
+    const seen = readSeen();
+    const fresh = seen === null ? 0 : Math.max(0, state.failedTotal - seen);
+    if (fresh > 0) {
+      attention.push(`${plural(fresh, 'message has', 'messages have')} failed since you last looked. See Pipeline.`);
+    }
+    if (data && data.enabled && data.canApprove && !data.signInReady) {
+      attention.push('Approving is switched off until an operator sets up the Azure sign-in for this console.');
+    }
+    if (attention.length > 0) {
+      return { tone: 'attention', icon: '!', title: 'Augur is working, and something needs a look', detail: attention.join(' ') };
+    }
+
+    const parts = [];
+    if (!data || !data.enabled) {
+      parts.push('Monitoring changes are not switched on for this Augur, so nothing is proposed for approval.');
+    } else {
+      const waiting = data.proposals.length;
+      parts.push(waiting === 0
+        ? 'Nothing waits for your approval.'
+        : `${plural(waiting, 'change waits', 'changes wait')} for your approval.`);
+      parts.push(`${plural(data.rules.length, 'alert rule is', 'alert rules are')} in place.`);
+    }
+    if (state.failedTotal > 0) {
+      parts.push(`${plural(state.failedTotal, 'older failed message', 'older failed messages')} will disappear by themselves.`);
+    }
+    return { tone: 'good', icon: '\u2713', title: 'Augur is working', detail: parts.join(' ') };
+  }
+
+  function renderOverviewPending(data) {
+    const list = $('ov-pending');
+    const routing = new Map((data.routing || []).map((entry) => [entry.id, entry]));
+    if (unchanged('ov-pending', [data.ok, data.proposals.slice(0, 3), data.routing])) return;
+    clear(list);
+    if (!data.ok) {
+      list.append(make('li', 'empty', 'The proposals could not be read right now.'));
+      return;
+    }
+    if (data.proposals.length === 0) {
+      list.append(make('li', 'empty', 'Nothing is waiting for you.'));
+      return;
+    }
+    for (const item of data.proposals.slice(0, 3)) {
+      const row = make('li');
+      const text = make('div', 'text');
+      text.append(make('strong', '', item.resource));
+      text.append(make('span', 'sub', `${typeLabel(item.resourceType)} \u00b7 ${item.condition}`));
+      row.append(text);
+      const route = routing.get(item.id) || {};
+      if (route.mayApprove) {
+        const review = make('button', 'secondary', 'Review');
+        review.type = 'button';
+        review.addEventListener('click', () => reviewProposal(item));
+        row.append(review);
+      }
+      list.append(row);
+    }
+  }
+
+  function renderOverviewLearning(data) {
+    const operator = Boolean(data && data.enabled && data.operator);
+    $('card-model').hidden = !operator;
+    $('card-learned').hidden = !operator;
+    if (!operator) return;
+    const learning = state.learning;
+    const learned = learning && learning.learned;
+    if (!learned) {
+      const note = !learning
+        ? 'Reading what Augur learned\u2026'
+        : learning.unavailable
+          ? 'What Augur learned could not be read just now.'
+          : 'Augur has not published what it learned yet.';
+      $('ov-model').textContent = '\u2013';
+      $('ov-model-note').textContent = note;
+      $('ov-learned').textContent = '\u2013';
+      $('ov-learned-note').textContent = note;
+      return;
+    }
+    const today = new Date().toISOString().slice(0, 10);
+    const calls = learned.modelCalls;
+    const used = calls.day === today ? calls.used : 0;
+    $('ov-model').textContent = calls.limit > 0 ? `${used} of ${calls.limit}` : String(used);
+    $('ov-model-note').textContent = 'Questions to the model today (UTC). Learned answers are reused.';
+    const classes = learned.types.reduce((sum, type) => sum + type.classes.length, 0);
+    $('ov-learned').textContent = String(learned.types.length);
+    $('ov-learned-note').textContent = `${plural(classes, 'class', 'classes')} of size or tier. See Learning.`;
+  }
+
+  function renderOverview() {
+    const snapshot = state.snapshot;
+    if (!snapshot) return;
+    const data = state.autopilot;
+    const summary = summarize();
+    $('status').className = `status ${summary.tone}`;
+    $('status-icon').textContent = summary.icon;
+    $('status-title').textContent = summary.title;
+    $('status-detail').textContent = summary.detail;
+
+    if (data && data.enabled) {
+      const waiting = data.proposals.length;
+      $('ov-waiting').textContent = String(waiting);
+      $('ov-waiting-note').textContent = waiting === 0
+        ? 'Nothing is waiting for you.'
+        : data.canApprove
+          ? 'Open Approvals to review them.'
+          : 'Only a named approver can approve them.';
+      $('ov-rules').textContent = String(data.rules.length);
+      $('ov-rules-note').textContent = `${money(data.budget.committedMicrosUsd)} of ${money(data.budget.allowanceMicrosUsd)} a month`;
+      $('flow-proposals').textContent = String(waiting);
+      $('flow-rules').textContent = String(data.rules.length);
+      renderOverviewPending(data);
+    } else {
+      $('ov-waiting').textContent = '\u2013';
+      $('ov-waiting-note').textContent = 'Monitoring changes are not switched on.';
+      $('ov-rules').textContent = '\u2013';
+      $('ov-rules-note').textContent = 'Nothing is created from here.';
+      $('flow-proposals').textContent = '\u2013';
+      $('flow-rules').textContent = '\u2013';
+      const list = $('ov-pending');
+      clear(list);
+      list.append(make('li', 'empty', 'Approvals are not switched on for this Augur.'));
+    }
+    renderOverviewLearning(data);
+  }
+
+  // ---- Learning --------------------------------------------------------------
+
+  const OPERATOR_WORDS = {
+    GreaterThan: 'above',
+    GreaterThanOrEqual: 'at or above',
+    LessThan: 'below',
+    LessThanOrEqual: 'at or below',
+  };
+
+  const STATISTIC_WORDS = {
+    median: 'the middle value',
+    p95: 'the 95th percentile',
+    p99: 'the 99th percentile',
+    max: 'the highest value',
+  };
+
+  function number(value) {
+    return Number(value).toLocaleString(undefined, { maximumFractionDigits: 4 });
+  }
+
+  function duration(text) {
+    const match = /^PT(\d+)([MH])$/.exec(text) || /^P(\d+)(D)$/.exec(text);
+    if (!match) return text;
+    const unit = { M: 'minute', H: 'hour', D: 'day' }[match[2]];
+    const count = Number(match[1]);
+    return `${count} ${unit}${count === 1 ? '' : 's'}`;
+  }
+
+  // The rule in plain words. A level that is measured is described by how it
+  // is measured, because the number depends on the resource.
+  function ruleSentence(signal) {
+    const level = signal.form === 'fixed'
+      ? number(signal.threshold)
+      : `${number(signal.factor)} times ${STATISTIC_WORDS[signal.statistic] || signal.statistic} of the resource\u2019s own last 14 days`;
+    return `${signal.aggregation} ${signal.metric} is ${OPERATOR_WORDS[signal.operator] || signal.operator} ${level} over ${duration(signal.window)}, checked every ${duration(signal.frequency)}.`;
+  }
+
+  function classTitle(learned) {
+    return learned.facts.length === 0
+      ? 'Every resource of this type'
+      : learned.facts.map((entry) => `${entry.path} = ${entry.value}`).join(', ');
+  }
+
+  function typeCard(type) {
+    const card = make('details', 'panel type-card');
+    const head = make('summary');
+    const name = make('span', 'type-title');
+    name.append(make('span', 'type-name', typeLabel(type.type)));
+    name.append(make('span', 'sub mono', type.type));
+    head.append(name);
+    const chips = make('span');
+    chips.append(make('span', 'chip info', plural(type.classes.length, 'class', 'classes')));
+    const signals = type.classes.reduce((sum, item) => sum + item.signals.length, 0);
+    chips.append(make('span', 'chip expired', plural(signals, 'rule idea', 'rule ideas')));
+    head.append(chips);
+    card.append(head);
+
+    const body = make('div', 'type-body');
+    body.append(make('p', 'note', type.classProperties.length > 0
+      ? `Told apart by: ${type.classProperties.join(', ')}.`
+      : type.projectionRefused
+        ? 'The model could not choose which settings tell sizes apart; Augur asks again after a day. Until then one answer covers every resource of this type.'
+        : 'Not split into classes: one answer covers every resource of this type.'));
+    for (const learned of type.classes) {
+      const block = make('div', 'class-block');
+      const top = make('div', 'class-head');
+      top.append(make('strong', '', classTitle(learned)));
+      if (learned.learnedAt) top.append(agoSpan(learned.learnedAt, 'note'));
+      block.append(top);
+      if (learned.signals.length === 0) {
+        block.append(make('p', 'note', 'The model found no metric worth a rule for this class.'));
+      }
+      for (const signal of learned.signals) {
+        const line = make('div', 'rule-line');
+        line.append(make('span', 'sentence', ruleSentence(signal)));
+        const how = signal.form === 'fixed'
+          ? 'The level has a meaning of its own.'
+          : 'The level is measured by Augur for each resource, not stated by the model.';
+        line.append(make('span', 'why', signal.rationale ? `${signal.rationale} ${how}` : how));
+        block.append(line);
+      }
+      body.append(block);
+    }
+    card.append(body);
+    return card;
+  }
+
+  function renderLearning() {
+    const learning = state.learning;
+    const learned = learning && learning.learned;
+    const key = learning ? [learning.published, learning.unavailable, learned] : null;
+    if (unchanged('learning', key)) return;
+
+    const list = $('learning-list');
+    clear(list);
+    $('learning-asof').textContent = '';
+    $('learning-day').textContent = '';
+    setMeter('learning-meter', 0);
+    if (!learning) {
+      $('learning-status').textContent = 'Reading what Augur has learned\u2026';
+      $('learning-meter-note').textContent = 'Reading\u2026';
+      return;
+    }
+    if (learning.unavailable) {
+      $('learning-status').textContent = 'What Augur has learned could not be read just now. Try again in a moment.';
+      $('learning-meter-note').textContent = 'Not known right now.';
+      return;
+    }
+    if (!learned) {
+      $('learning-status').textContent = 'Augur has not published what it learned yet. It does so when it learns something new and at each of its six-hourly checks, so look again later.';
+      $('learning-meter-note').textContent = 'Not known yet.';
+      return;
+    }
+
+    const today = new Date().toISOString().slice(0, 10);
+    const calls = learned.modelCalls;
+    const used = calls.day === today ? calls.used : 0;
+    $('learning-asof').textContent = `As of ${formatTime(learned.asOf)}`;
+    $('learning-day').textContent = `UTC day ${today}`;
+    setMeter('learning-meter', calls.limit > 0 ? used / calls.limit : 0);
+    $('learning-meter-note').textContent = calls.limit > 0
+      ? `${used} of ${calls.limit} model calls reserved today. Every question counts, including one the model could not answer. Answers are kept and reused, so a quiet day needs none.`
+      : 'No model calls are allowed today, so Augur can only use what it learned before.';
+    $('learning-status').textContent = learned.types.length === 0
+      ? 'Augur has not learned anything yet. It asks the model the first time it meets a resource type.'
+      : `${plural(learned.types.length, 'resource type', 'resource types')} learned${learned.truncated ? '. Only the first 100 are shown' : ''}.`;
+    for (const type of learned.types) list.append(typeCard(type));
+  }
+
+  async function loadLearning() {
+    if (!state.autopilot || !state.autopilot.enabled || !state.autopilot.operator) {
+      state.learning = null;
+      return;
+    }
+    try {
+      const response = await api('/api/learning');
+      state.learning = await response.json();
+    } catch (error) {
+      state.learning = { published: false, unavailable: true, learned: null };
+    }
+    renderLearning();
+    renderOverviewLearning(state.autopilot);
+  }
+
   function start() {
     $('route-add').addEventListener('click', () => openRouteDialog(null));
     $('route-save').addEventListener('click', saveRoute);
@@ -1346,7 +1835,7 @@
       if ($('ap-select-all').checked) {
         for (const item of pending) state.selected.add(item.id);
       }
-      renderPending(state.autopilot);
+      renderPending(state.autopilot, true);
     });
     $('approval-confirm').addEventListener('click', confirmApproval);
     $('approval-cancel').addEventListener('click', () => $('approval-dialog').close());
@@ -1356,12 +1845,15 @@
     });
     $('smoke').addEventListener('click', sendTest);
     $('draft-close').addEventListener('click', () => $('draft-dialog').close());
+    document.addEventListener('click', onViewLink);
+    window.addEventListener('popstate', () => showView(viewFromLocation(), { focus: true }));
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && $('auto').checked) refresh();
+      if (!document.hidden && $('auto').checked) refresh({ quiet: true });
     });
     setInterval(() => {
-      if (!document.hidden && $('auto').checked) refresh();
+      if (!document.hidden && $('auto').checked) refresh({ quiet: true });
     }, REFRESH_MS);
+    showView(viewFromLocation(), { push: false });
     showReturnedDecision();
     refresh();
   }

@@ -82,6 +82,13 @@ public sealed class BrainAssessFunctions(
         logger.LogInformation(
             "Reconcile planned {Count} assessments.",
             planned.Count);
+        ILearningSummaryPublisher? summary =
+            services.GetService<ILearningSummaryPublisher>();
+        if (summary is not null)
+        {
+            await summary.RefreshAsync(cancellationToken);
+        }
+
         return planned.Select(item => item.ToJson()).ToArray();
     }
 }

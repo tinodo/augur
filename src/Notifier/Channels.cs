@@ -153,8 +153,8 @@ public sealed class MailChannel(
                         subject = message.Subject,
                         body = new
                         {
-                            contentType = "Text",
-                            content = message.Text + "\n\n" + message.Url,
+                            contentType = "HTML",
+                            content = MailLayout.Render(message),
                         },
                         toRecipients = new[]
                         {
@@ -393,8 +393,58 @@ public sealed class TeamsChannel(
 
     public static JsonContent Card(NotificationMessage message)
     {
-        // One Adaptive Card with the summary and one Open button. A webhook
-        // card cannot carry a decision, so the button only opens the console.
+        // One Adaptive Card with a headline, the words of the message, the
+        // closing note and one Open button. A webhook card cannot carry a
+        // decision, so the button only opens the console.
+        (string body, string footer) = message.Split();
+        var blocks = new List<object>
+        {
+            new
+            {
+                type = "Container",
+                style = "emphasis",
+                items = new object[]
+                {
+                    new
+                    {
+                        type = "TextBlock",
+                        text = "AUGUR",
+                        size = "Small",
+                        weight = "Bolder",
+                        isSubtle = true,
+                    },
+                    new
+                    {
+                        type = "TextBlock",
+                        text = message.Subject,
+                        size = "Medium",
+                        weight = "Bolder",
+                        wrap = true,
+                    },
+                },
+            },
+            new
+            {
+                type = "TextBlock",
+                text = body,
+                wrap = true,
+                spacing = "Medium",
+            },
+        };
+        if (footer.Length > 0)
+        {
+            blocks.Add(
+                new
+                {
+                    type = "TextBlock",
+                    text = footer,
+                    wrap = true,
+                    isSubtle = true,
+                    size = "Small",
+                    spacing = "Medium",
+                });
+        }
+
         return JsonContent.Create(
             new
             {
@@ -409,22 +459,8 @@ public sealed class TeamsChannel(
                         {
                             type = "AdaptiveCard",
                             version = "1.4",
-                            body = new object[]
-                            {
-                                new
-                                {
-                                    type = "TextBlock",
-                                    text = message.Subject,
-                                    weight = "Bolder",
-                                    wrap = true,
-                                },
-                                new
-                                {
-                                    type = "TextBlock",
-                                    text = message.Text,
-                                    wrap = true,
-                                },
-                            },
+                            msteams = new { width = "Full" },
+                            body = blocks,
                             actions = new[]
                             {
                                 new

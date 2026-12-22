@@ -4,7 +4,7 @@
     {
       "type": 1,
       "content": {
-        "json": "# Augur operations\nA live view of the deployed proposal pipeline: Augur receives events from the feed, proposes monitoring changes and writes review drafts. Everything below is read from Augur's own Application Insights, so it shows what really happened, not what the design intends.\n\n**How to read it:** the funnel shows every stage an event passes through inside Augur. If a stage shows runs but the next one shows none, that is where events stop. *Failed* should be 0. Anything under *Messages moved to failed queues* needs a look."
+        "json": "# Augur operations\nAugur reads the Azure change feed, learns what is worth watching for each kind of resource, and proposes monitoring changes for people to approve. This page reads Augur's own Application Insights, so it shows what really happened, not what the design intends.\n\n**Start with the status line.** It says whether Augur is working in the time range you pick. *Overview* shows what Augur decided for each resource. *Proposals* shows what it proposed. *Learning* shows what it learned and when. *Approvals* shows what people did in the console. *Health* lists failures and the function apps."
       },
       "name": "intro"
     },
@@ -21,18 +21,37 @@
             "type": 4,
             "isRequired": true,
             "value": {
-              "durationMs": 3600000
+              "durationMs": 86400000
             },
             "typeSettings": {
               "selectableValues": [
-                { "durationMs": 900000 },
-                { "durationMs": 3600000 },
-                { "durationMs": 21600000 },
-                { "durationMs": 86400000 },
-                { "durationMs": 604800000 }
+                {
+                  "durationMs": 900000
+                },
+                {
+                  "durationMs": 3600000
+                },
+                {
+                  "durationMs": 21600000
+                },
+                {
+                  "durationMs": 86400000
+                },
+                {
+                  "durationMs": 604800000
+                }
               ],
               "allowCustom": true
             }
+          },
+          {
+            "id": "tab-parameter",
+            "version": "KqlParameterItem/1.0",
+            "name": "Tab",
+            "type": 1,
+            "isRequired": true,
+            "isHiddenWhenLocked": true,
+            "value": "overview"
           }
         ],
         "style": "pills",
@@ -42,264 +61,790 @@
       "name": "parameters"
     },
     {
-      "type": 3,
+      "type": 11,
       "content": {
-        "version": "KqlItem/1.0",
-        "query": "let received = toscalar(requests | where cloud_RoleName startswith 'func-augur-brain' and operation_Name == 'brain-herald-v2' | summarize sum(itemCount));\nlet drafts = toscalar(requests | where cloud_RoleName startswith 'func-augur-registrar' and operation_Name == 'registrar-monitoring-candidate' and success == true | summarize sum(itemCount));\nlet failures = toscalar(requests | where success == false | summarize sum(itemCount));\nlet parked = toscalar(traces | where message has 'Moving message to queue' | summarize count());\nprint Metric = 'Feed events received', Value = tolong(coalesce(received, 0))\n| union (print Metric = 'Review drafts written', Value = tolong(coalesce(drafts, 0)))\n| union (print Metric = 'Failed function runs', Value = tolong(coalesce(failures, 0)))\n| union (print Metric = 'Messages moved to failed queues', Value = tolong(coalesce(parked, 0)))",
-        "size": 4,
-        "title": "At a glance",
-        "timeContext": {
-          "durationMs": 0
-        },
-        "timeContextFromParameter": "TimeRange",
-        "queryType": 0,
-        "resourceType": "microsoft.insights/components",
-        "crossComponentResources": [
-          "__COMPONENT_ID__"
-        ],
-        "visualization": "tiles",
-        "tileSettings": {
-          "titleContent": {
-            "columnMatch": "Metric",
-            "formatter": 1
+        "version": "LinkItem/1.0",
+        "style": "tabs",
+        "links": [
+          {
+            "id": "tab-overview",
+            "cellValue": "Tab",
+            "linkTarget": "parameter",
+            "linkLabel": "Overview",
+            "subTarget": "overview",
+            "style": "link"
           },
-          "leftContent": {
-            "columnMatch": "Value",
-            "formatter": 12,
-            "formatOptions": {
-              "palette": "auto"
-            },
-            "numberFormat": {
-              "unit": 17,
-              "options": {
-                "maximumSignificantDigits": 3,
-                "maximumFractionDigits": 2
-              }
-            }
+          {
+            "id": "tab-proposals",
+            "cellValue": "Tab",
+            "linkTarget": "parameter",
+            "linkLabel": "Proposals",
+            "subTarget": "proposals",
+            "style": "link"
           },
-          "showBorder": true,
-          "size": "auto"
-        }
+          {
+            "id": "tab-learning",
+            "cellValue": "Tab",
+            "linkTarget": "parameter",
+            "linkLabel": "Learning",
+            "subTarget": "learning",
+            "style": "link"
+          },
+          {
+            "id": "tab-approvals",
+            "cellValue": "Tab",
+            "linkTarget": "parameter",
+            "linkLabel": "Approvals",
+            "subTarget": "approvals",
+            "style": "link"
+          },
+          {
+            "id": "tab-health",
+            "cellValue": "Tab",
+            "linkTarget": "parameter",
+            "linkLabel": "Health",
+            "subTarget": "health",
+            "style": "link"
+          }
+        ]
       },
-      "name": "tiles"
+      "name": "tabs"
     },
     {
-      "type": 3,
+      "type": 12,
       "content": {
-        "version": "KqlItem/1.0",
-        "query": "let stages = datatable(Order:int, Stage:string, Role:string, Operation:string) [\n  1, 'Feed event received (Brain)', 'func-augur-brain', 'brain-herald-v2',\n  2, 'Review draft written (Registrar)', 'func-augur-registrar', 'registrar-monitoring-candidate'\n];\nlet seen = requests\n| summarize Runs = sum(itemCount), Failed = sumif(itemCount, success == false), P95 = percentile(duration, 95), LastRun = max(timestamp) by cloud_RoleName, operation_Name;\nstages\n| join kind=leftouter seen on $left.Operation == $right.operation_Name\n| where isempty(cloud_RoleName) or cloud_RoleName startswith Role\n| project Order, Stage, Runs = coalesce(Runs, 0), Failed = coalesce(Failed, 0), ['Slowest typical (ms)'] = round(P95), ['Last run'] = LastRun\n| order by Order asc",
-        "size": 4,
-        "title": "Proposal pipeline: every stage an event passes through",
-        "timeContext": {
-          "durationMs": 0
-        },
-        "timeContextFromParameter": "TimeRange",
-        "queryType": 0,
-        "resourceType": "microsoft.insights/components",
-        "crossComponentResources": [
-          "__COMPONENT_ID__"
-        ],
-        "visualization": "table",
-        "gridSettings": {
-          "formatters": [
-            {
-              "columnMatch": "Order",
-              "formatter": 5
-            },
-            {
-              "columnMatch": "Failed",
-              "formatter": 18,
-              "formatOptions": {
-                "thresholdsOptions": "colors",
-                "thresholdsGrid": [
+        "version": "NotebookGroup/1.0",
+        "groupType": "editable",
+        "items": [
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "let failedRuns = coalesce(toscalar(requests | where success == false | summarize sum(itemCount)), 0);\nlet faults = coalesce(toscalar(exceptions | summarize sum(itemCount)), 0);\nlet parked = coalesce(toscalar(traces | where message has 'Moving message to queue' | summarize count()), 0);\nlet received = coalesce(toscalar(requests | where cloud_RoleName startswith 'func-augur-brain' and operation_Name == 'brain-herald-v2' | summarize sum(itemCount)), 0);\nlet lastEvent = toscalar(requests | where cloud_RoleName startswith 'func-augur-brain' and operation_Name == 'brain-herald-v2' | summarize max(timestamp));\nprint Status = case(failedRuns + faults > 0, 'Needs a look', parked > 0, 'Working, with a note', received == 0, 'Quiet', 'Working')\n| extend Detail = case(\n    Status == 'Needs a look', 'A function run failed. The Health tab shows which.',\n    Status == 'Working, with a note', 'Messages were moved to a failed queue. The Health tab lists them.',\n    Status == 'Quiet', 'No feed event arrived in this time range. Try a longer range before worrying.',\n    'Feed events arrived and were assessed.')\n| project Status, Detail, ['Last feed event'] = lastEvent, ['Failed runs'] = failedRuns, Exceptions = faults, ['Moved to failed queues'] = parked",
+              "size": 4,
+              "title": "Is Augur working?",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "table",
+              "gridSettings": {
+                "formatters": [
                   {
-                    "operator": "==",
-                    "thresholdValue": "0",
-                    "representation": "green",
-                    "text": "{0}{1}"
+                    "columnMatch": "Status",
+                    "formatter": 18,
+                    "formatOptions": {
+                      "thresholdsOptions": "colors",
+                      "thresholdsGrid": [
+                        {
+                          "operator": "==",
+                          "thresholdValue": "Working",
+                          "representation": "green",
+                          "text": "{0}{1}"
+                        },
+                        {
+                          "operator": "==",
+                          "thresholdValue": "Working, with a note",
+                          "representation": "orange",
+                          "text": "{0}{1}"
+                        },
+                        {
+                          "operator": "==",
+                          "thresholdValue": "Quiet",
+                          "representation": "blue",
+                          "text": "{0}{1}"
+                        },
+                        {
+                          "operator": "Default",
+                          "representation": "redBright",
+                          "text": "{0}{1}"
+                        }
+                      ]
+                    }
                   },
                   {
-                    "operator": "Default",
-                    "representation": "redBright",
-                    "text": "{0}{1}"
+                    "columnMatch": "Last feed event",
+                    "formatter": 6
                   }
-                ]
+                ],
+                "rowLimit": 1
               }
             },
-            {
-              "columnMatch": "Last run",
-              "formatter": 6
-            }
-          ],
-          "rowLimit": 20
-        }
-      },
-      "name": "funnel"
-    },
-    {
-      "type": 3,
-      "content": {
-        "version": "KqlItem/1.0",
-        "query": "requests\n| where operation_Name in ('brain-herald-v2', 'registrar-monitoring-candidate')\n| summarize Runs = sum(itemCount) by bin(timestamp, {TimeRange:grain}), Stage = operation_Name\n| order by timestamp asc",
-        "size": 0,
-        "title": "Throughput over time",
-        "timeContext": {
-          "durationMs": 0
-        },
-        "timeContextFromParameter": "TimeRange",
-        "queryType": 0,
-        "resourceType": "microsoft.insights/components",
-        "crossComponentResources": [
-          "__COMPONENT_ID__"
-        ],
-        "visualization": "timechart"
-      },
-      "name": "throughput"
-    },
-    {
-      "type": 3,
-      "content": {
-        "version": "KqlItem/1.0",
-        "query": "traces\n| where cloud_RoleName startswith 'func-augur-registrar' and message startswith 'Review draft'\n| extend Draft = extract('(draft:[0-9a-f]+)', 1, message), Version = toint(extract('version ([0-9]+)', 1, message))\n| summarize Written = min(timestamp) by Draft, Version\n| order by Written desc\n| take 50",
-        "size": 4,
-        "title": "Review drafts Augur wrote",
-        "timeContext": {
-          "durationMs": 0
-        },
-        "timeContextFromParameter": "TimeRange",
-        "queryType": 0,
-        "resourceType": "microsoft.insights/components",
-        "crossComponentResources": [
-          "__COMPONENT_ID__"
-        ],
-        "visualization": "table",
-        "noDataMessage": "No review draft was written in this time range.",
-        "noDataMessageStyle": 3,
-        "gridSettings": {
-          "rowLimit": 50
-        }
-      },
-      "name": "drafts"
-    },
-    {
-      "type": 3,
-      "content": {
-        "version": "KqlItem/1.0",
-        "query": "traces\n| where message has 'Moving message to queue' or message startswith 'Rejected'\n| project Time = timestamp, Worker = cloud_RoleName, Event = substring(message, 0, 220)\n| order by Time desc\n| take 50",
-        "size": 4,
-        "title": "Rejected events and messages moved to failed queues",
-        "timeContext": {
-          "durationMs": 0
-        },
-        "timeContextFromParameter": "TimeRange",
-        "queryType": 0,
-        "resourceType": "microsoft.insights/components",
-        "crossComponentResources": [
-          "__COMPONENT_ID__"
-        ],
-        "visualization": "table",
-        "noDataMessage": "Nothing was rejected or moved to a failed queue in this time range.",
-        "noDataMessageStyle": 3,
-        "gridSettings": {
-          "rowLimit": 50
-        }
-      },
-      "name": "parked"
-    },
-    {
-      "type": 3,
-      "content": {
-        "version": "KqlItem/1.0",
-        "query": "requests\n| where success == false\n| summarize Failed = sum(itemCount), Last = max(timestamp) by Worker = cloud_RoleName, ['Function'] = operation_Name, Result = resultCode\n| order by Failed desc",
-        "size": 4,
-        "title": "Failed function runs",
-        "timeContext": {
-          "durationMs": 0
-        },
-        "timeContextFromParameter": "TimeRange",
-        "queryType": 0,
-        "resourceType": "microsoft.insights/components",
-        "crossComponentResources": [
-          "__COMPONENT_ID__"
-        ],
-        "visualization": "table",
-        "noDataMessage": "No function run failed in this time range.",
-        "noDataMessageStyle": 3,
-        "gridSettings": {
-          "rowLimit": 30
-        }
-      },
-      "name": "failed-runs"
-    },
-    {
-      "type": 3,
-      "content": {
-        "version": "KqlItem/1.0",
-        "query": "exceptions\n| summarize Count = sum(itemCount), Last = max(timestamp) by Worker = cloud_RoleName, ['Exception'] = type, Reason = substring(outerMessage, 0, 200)\n| order by Count desc\n| take 20",
-        "size": 4,
-        "title": "Exceptions",
-        "timeContext": {
-          "durationMs": 0
-        },
-        "timeContextFromParameter": "TimeRange",
-        "queryType": 0,
-        "resourceType": "microsoft.insights/components",
-        "crossComponentResources": [
-          "__COMPONENT_ID__"
-        ],
-        "visualization": "table",
-        "noDataMessage": "No exceptions in this time range.",
-        "noDataMessageStyle": 3,
-        "gridSettings": {
-          "rowLimit": 20
-        }
-      },
-      "name": "exceptions"
-    },
-    {
-      "type": 3,
-      "content": {
-        "version": "KqlItem/1.0",
-        "query": "resources\n| where type =~ 'microsoft.web/sites'\n| where resourceGroup =~ '__RESOURCE_GROUP__'\n| where tostring(tags.product) == 'augur'\n| project Worker = tostring(tags.worker), ['App'] = name, State = tostring(properties.state), Location = location\n| order by Worker asc",
-        "size": 4,
-        "title": "Function apps: is every Augur app running?",
-        "queryType": 1,
-        "resourceType": "microsoft.resourcegraph/resources",
-        "visualization": "table",
-        "gridSettings": {
-          "formatters": [
-            {
-              "columnMatch": "State",
-              "formatter": 18,
-              "formatOptions": {
-                "thresholdsOptions": "colors",
-                "thresholdsGrid": [
+            "name": "status"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "let received = toscalar(requests | where cloud_RoleName startswith 'func-augur-brain' and operation_Name == 'brain-herald-v2' | summarize sum(itemCount));\nlet assessed = toscalar(requests | where cloud_RoleName startswith 'func-augur-brain' and operation_Name == 'brain-assess' | summarize sum(itemCount));\nlet proposed = toscalar(traces | where cloud_RoleName startswith 'func-augur-brain' and operation_Name != '' and message startswith 'Proposal proposal-' and message has ' was written for a ' | summarize sum(itemCount));\nlet drafts = toscalar(requests | where cloud_RoleName startswith 'func-augur-registrar' and operation_Name == 'registrar-monitoring-candidate' and success == true | summarize sum(itemCount));\nlet approved = toscalar(traces | where cloud_RoleName startswith 'func-augur-console' and operation_Name != '' and message has ' was approved for operation ' | summarize sum(itemCount));\nlet applied = toscalar(traces | where cloud_RoleName startswith 'func-augur-hands' and operation_Name != '' and message has ' finished as applied' | summarize sum(itemCount));\nlet failures = toscalar(requests | where success == false | summarize sum(itemCount));\nlet parked = toscalar(traces | where message has 'Moving message to queue' | summarize count());\nprint Metric = 'Feed events received', Value = tolong(coalesce(received, 0))\n| union (print Metric = 'Resources assessed', Value = tolong(coalesce(assessed, 0)))\n| union (print Metric = 'Proposals written', Value = tolong(coalesce(proposed, 0)))\n| union (print Metric = 'Review drafts written', Value = tolong(coalesce(drafts, 0)))\n| union (print Metric = 'Approved by people', Value = tolong(coalesce(approved, 0)))\n| union (print Metric = 'Applied in Azure', Value = tolong(coalesce(applied, 0)))\n| union (print Metric = 'Failed function runs', Value = tolong(coalesce(failures, 0)))\n| union (print Metric = 'Messages moved to failed queues', Value = tolong(coalesce(parked, 0)))",
+              "size": 4,
+              "title": "At a glance",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "tiles",
+              "tileSettings": {
+                "titleContent": {
+                  "columnMatch": "Metric",
+                  "formatter": 1
+                },
+                "leftContent": {
+                  "columnMatch": "Value",
+                  "formatter": 12,
+                  "formatOptions": {
+                    "palette": "auto"
+                  },
+                  "numberFormat": {
+                    "unit": 17,
+                    "options": {
+                      "maximumSignificantDigits": 3,
+                      "maximumFractionDigits": 2
+                    }
+                  }
+                },
+                "showBorder": true,
+                "size": "auto"
+              }
+            },
+            "name": "tiles"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "let meaning = datatable(Outcome:string, ['What it means']:string) [\n  'Proposed', 'Augur wrote a monitoring change for someone to approve.',\n  'RuleActive', 'An Augur alert rule already covers this resource.',\n  'ProposalOpen', 'A proposal for this resource is already waiting.',\n  'Recent', 'Checked recently, so nothing is done until the wait is over.',\n  'NoMetrics', 'The resource offers no metrics to alert on. It is checked again later.',\n  'NoViableSignal', 'Metrics exist, but none was good enough to propose.',\n  'ModelBudget', 'The daily model allowance was used up, so the check was put off.',\n  'ModelRefused', 'The model declined to answer. It is tried again later.',\n  'NotEnrolled', 'The resource is outside the scopes Augur is enrolled for.',\n  'NothingToRemove', 'A resource was deleted and Augur had nothing to remove.',\n  'ResourceStillExists', 'A delete event arrived, but the resource is still there.',\n  'Invalid', 'The request was not a valid assessment request.'\n];\ntraces\n| where cloud_RoleName startswith 'func-augur-brain' and operation_Name != '' and message startswith 'Assessment finished:'\n| extend Outcome = extract(@'Assessment finished: (\\w+)', 1, message)\n| summarize Assessments = sum(itemCount), Last = max(timestamp) by Outcome\n| join kind=leftouter meaning on Outcome\n| project Outcome, ['What it means'] = coalesce(['What it means'], 'Not described here.'), Assessments, Last\n| order by Assessments desc",
+              "size": 4,
+              "title": "What Augur decided for each resource it looked at",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "table",
+              "noDataMessage": "Augur assessed no resource in this time range.",
+              "noDataMessageStyle": 3,
+              "gridSettings": {
+                "formatters": [
                   {
-                    "operator": "==",
-                    "thresholdValue": "Running",
-                    "representation": "green",
-                    "text": "{0}{1}"
+                    "columnMatch": "Assessments",
+                    "formatter": 3,
+                    "formatOptions": {
+                      "palette": "blue"
+                    }
                   },
                   {
-                    "operator": "Default",
-                    "representation": "redBright",
-                    "text": "{0}{1}"
+                    "columnMatch": "Last",
+                    "formatter": 6
                   }
-                ]
+                ],
+                "rowLimit": 20
               }
-            }
-          ],
-          "rowLimit": 20
-        }
+            },
+            "name": "outcomes"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "requests\n| where operation_Name in ('brain-herald-v2', 'brain-assess', 'registrar-monitoring-candidate')\n| summarize Runs = sum(itemCount) by bin(timestamp, {TimeRange:grain}), Stage = operation_Name\n| order by timestamp asc",
+              "size": 0,
+              "title": "Throughput over time",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "timechart"
+            },
+            "name": "throughput"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "let stages = datatable(Order:int, Stage:string, Role:string, Operation:string) [\n  1, 'Feed event received (Brain)', 'func-augur-brain', 'brain-herald-v2',\n  2, 'Resource assessed (Brain)', 'func-augur-brain', 'brain-assess',\n  3, 'Review draft written (Registrar)', 'func-augur-registrar', 'registrar-monitoring-candidate'\n];\nlet seen = requests\n| summarize Runs = sum(itemCount), Failed = sumif(itemCount, success == false), P95 = percentile(duration, 95), LastRun = max(timestamp) by cloud_RoleName, operation_Name;\nstages\n| join kind=leftouter seen on $left.Operation == $right.operation_Name\n| where isempty(cloud_RoleName) or cloud_RoleName startswith Role\n| project Order, Stage, Runs = coalesce(Runs, 0), Failed = coalesce(Failed, 0), ['Slowest typical (ms)'] = round(P95), ['Last run'] = LastRun\n| order by Order asc",
+              "size": 4,
+              "title": "Proposal pipeline: every stage an event passes through",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "table",
+              "gridSettings": {
+                "formatters": [
+                  {
+                    "columnMatch": "Order",
+                    "formatter": 5
+                  },
+                  {
+                    "columnMatch": "Failed",
+                    "formatter": 18,
+                    "formatOptions": {
+                      "thresholdsOptions": "colors",
+                      "thresholdsGrid": [
+                        {
+                          "operator": "==",
+                          "thresholdValue": "0",
+                          "representation": "green",
+                          "text": "{0}{1}"
+                        },
+                        {
+                          "operator": "Default",
+                          "representation": "redBright",
+                          "text": "{0}{1}"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "columnMatch": "Last run",
+                    "formatter": 6
+                  }
+                ],
+                "rowLimit": 20
+              }
+            },
+            "name": "funnel"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "traces\n| where cloud_RoleName startswith 'func-augur-brain' and operation_Name != '' and message startswith 'Reconcile planned'\n| extend Queued = toint(extract(@'planned (\\d+)', 1, message))\n| project Time = timestamp, ['Resources queued for a check'] = Queued\n| order by Time desc\n| take 20",
+              "size": 4,
+              "title": "Sweeps of your resources",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "table",
+              "noDataMessage": "Augur made no sweep of your resources in this time range.",
+              "noDataMessageStyle": 3,
+              "gridSettings": {
+                "formatters": [
+                  {
+                    "columnMatch": "Time",
+                    "formatter": 6
+                  }
+                ],
+                "rowLimit": 20
+              }
+            },
+            "name": "sweeps"
+          }
+        ]
       },
-      "name": "inventory"
+      "conditionalVisibility": {
+        "parameterName": "Tab",
+        "comparison": "isEqualTo",
+        "value": "overview"
+      },
+      "name": "tab-overview"
     },
     {
-      "type": 1,
+      "type": 12,
       "content": {
-        "json": "**Notes.** Counts come from Application Insights request telemetry, which is never sampled. Live queue depths and the review drafts themselves are in the Augur operator console, because queue depth is not available as a live Azure Monitor metric (storage reports it once a day). Augur keeps a resource only as a hash, so this workbook, like the console, identifies drafts by id."
+        "version": "NotebookGroup/1.0",
+        "groupType": "editable",
+        "items": [
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "traces\n| where cloud_RoleName startswith 'func-augur-brain' and operation_Name != '' and message startswith 'Proposal proposal-' and message has ' was written for a '\n| extend ResourceType = extract(@' was written for a (\\S+) resource', 1, message)\n| summarize Proposals = sum(itemCount) by ResourceType\n| order by Proposals desc",
+              "size": 0,
+              "title": "Proposals written, by kind of resource",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "barchart",
+              "noDataMessage": "Augur wrote no proposal in this time range.",
+              "noDataMessageStyle": 3
+            },
+            "name": "proposals-by-type",
+            "customWidth": "50"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "traces\n| where cloud_RoleName startswith 'func-augur-brain' and operation_Name != '' and message startswith 'Proposal proposal-' and message has ' was written for a '\n| summarize Proposals = sum(itemCount) by bin(timestamp, {TimeRange:grain})\n| order by timestamp asc",
+              "size": 0,
+              "title": "Proposals written over time",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "timechart",
+              "noDataMessage": "Augur wrote no proposal in this time range.",
+              "noDataMessageStyle": 3
+            },
+            "name": "proposals-over-time",
+            "customWidth": "50"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "traces\n| where cloud_RoleName startswith 'func-augur-registrar' and operation_Name != '' and message startswith 'Review draft'\n| extend Draft = extract('(draft:[0-9a-f]+)', 1, message), Version = toint(extract('version ([0-9]+)', 1, message))\n| summarize Written = min(timestamp) by Draft, Version\n| order by Written desc\n| take 50",
+              "size": 4,
+              "title": "Review drafts Augur wrote",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "table",
+              "noDataMessage": "No review draft was written in this time range.",
+              "noDataMessageStyle": 3,
+              "gridSettings": {
+                "formatters": [
+                  {
+                    "columnMatch": "Written",
+                    "formatter": 6
+                  }
+                ],
+                "rowLimit": 50
+              }
+            },
+            "name": "drafts"
+          }
+        ]
       },
-      "name": "notes"
+      "conditionalVisibility": {
+        "parameterName": "Tab",
+        "comparison": "isEqualTo",
+        "value": "proposals"
+      },
+      "name": "tab-proposals"
+    },
+    {
+      "type": 12,
+      "content": {
+        "version": "NotebookGroup/1.0",
+        "groupType": "editable",
+        "items": [
+          {
+            "type": 1,
+            "content": {
+              "json": "**What Augur learns.** For each *kind* of Azure resource it asks the model once which metrics are worth watching, checks the answer, and keeps it, so the next resource of that kind needs no new question. It also learns which properties of a resource change how those metrics should be read, for example a size or a tier. This tab shows when that happened. What it learned, in full, is on the *Learning* tab of the Augur operator console."
+            },
+            "name": "learning-note"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "traces\n| where cloud_RoleName startswith 'func-augur-brain' and operation_Name != '' and (message startswith 'Learned ' or message startswith 'Chose ')\n| extend Count = toint(extract(@'^(?:Learned|Chose) (\\d+) ', 1, message)), ResourceType = extract(@'(?:resource type|for a) (\\S+?)(?: class)?\\.$', 1, message)\n| extend Step = case(message startswith 'Chose', 'Chose the properties that tell resources apart', message has ' class.', 'Learned signals for a class of resources', 'Learned signals for a kind of resource')\n| extend Result = iff(message startswith 'Chose', strcat(Count, ' properties chosen'), strcat(Count, ' signals learned'))\n| project Time = timestamp, Step, ['Resource type'] = ResourceType, Result\n| order by Time desc\n| take 50",
+              "size": 4,
+              "title": "What Augur learned, newest first",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "table",
+              "noDataMessage": "Augur learned nothing new in this time range.",
+              "noDataMessageStyle": 3,
+              "gridSettings": {
+                "formatters": [
+                  {
+                    "columnMatch": "Time",
+                    "formatter": 6
+                  }
+                ],
+                "rowLimit": 50
+              }
+            },
+            "name": "learning-activity"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "traces\n| where cloud_RoleName startswith 'func-augur-brain' and operation_Name != '' and (message startswith 'Learned ' or message startswith 'Chose ')\n| summarize Steps = sum(itemCount) by bin(timestamp, {TimeRange:grain})\n| order by timestamp asc",
+              "size": 0,
+              "title": "Model-assisted learning steps over time",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "timechart",
+              "noDataMessage": "Augur learned nothing new in this time range.",
+              "noDataMessageStyle": 3
+            },
+            "name": "learning-over-time",
+            "customWidth": "50"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "traces\n| where cloud_RoleName startswith 'func-augur-brain' and operation_Name != '' and message startswith 'The daily model allowance is used up'\n| summarize ['Checks put off'] = sum(itemCount), Last = max(timestamp) by Day = bin(timestamp, 1d)\n| order by Day desc",
+              "size": 4,
+              "title": "Days the model allowance ran out",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "table",
+              "noDataMessage": "The daily model allowance did not run out in this time range.",
+              "noDataMessageStyle": 3,
+              "gridSettings": {
+                "formatters": [
+                  {
+                    "columnMatch": "Last",
+                    "formatter": 6
+                  }
+                ],
+                "rowLimit": 14
+              }
+            },
+            "name": "allowance",
+            "customWidth": "50"
+          }
+        ]
+      },
+      "conditionalVisibility": {
+        "parameterName": "Tab",
+        "comparison": "isEqualTo",
+        "value": "learning"
+      },
+      "name": "tab-learning"
+    },
+    {
+      "type": 12,
+      "content": {
+        "version": "NotebookGroup/1.0",
+        "groupType": "editable",
+        "items": [
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "requests\n| where cloud_RoleName startswith 'func-augur-console' and operation_Name in ('autopilot-approve', 'autopilot-return', 'autopilot-decision', 'autopilot-retry', 'autopilot-assess', 'autopilot-routes-save', 'autopilot-destination-test', 'autopilot-proposal')\n| extend Action = case(\n    operation_Name == 'autopilot-approve', 'Approved a proposal',\n    operation_Name == 'autopilot-return', 'Came back from the Azure sign-in to finish an approval',\n    operation_Name == 'autopilot-decision', 'Read the result of a decision',\n    operation_Name == 'autopilot-retry', 'Retried an approved change',\n    operation_Name == 'autopilot-assess', 'Asked Augur to check resources now',\n    operation_Name == 'autopilot-routes-save', 'Saved who is told and who approves',\n    operation_Name == 'autopilot-destination-test', 'Sent a test message',\n    'Opened the details of a proposal')\n| summarize Times = sum(itemCount), Failed = sumif(itemCount, success == false), Last = max(timestamp) by Action\n| order by Times desc",
+              "size": 4,
+              "title": "What people did in the console",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "table",
+              "noDataMessage": "Nobody changed anything in the console in this time range.",
+              "noDataMessageStyle": 3,
+              "gridSettings": {
+                "formatters": [
+                  {
+                    "columnMatch": "Times",
+                    "formatter": 3,
+                    "formatOptions": {
+                      "palette": "blue"
+                    }
+                  },
+                  {
+                    "columnMatch": "Failed",
+                    "formatter": 18,
+                    "formatOptions": {
+                      "thresholdsOptions": "colors",
+                      "thresholdsGrid": [
+                        {
+                          "operator": "==",
+                          "thresholdValue": "0",
+                          "representation": "green",
+                          "text": "{0}{1}"
+                        },
+                        {
+                          "operator": "Default",
+                          "representation": "redBright",
+                          "text": "{0}{1}"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "columnMatch": "Last",
+                    "formatter": 6
+                  }
+                ],
+                "rowLimit": 20
+              }
+            },
+            "name": "console-actions"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "traces\n| where operation_Name != '' and ((cloud_RoleName startswith 'func-augur-console' and message has ' was approved for operation ') or (cloud_RoleName startswith 'func-augur-hands' and message has ' finished as '))\n| extend Step = iff(cloud_RoleName startswith 'func-augur-console', 'Approved', 'Carried out'), Result = iff(cloud_RoleName startswith 'func-augur-console', 'approved', extract(@' finished as (\\w+)', 1, message)), Proposal = extract(@'(proposal-[0-9a-f]+)', 1, message), Operation = extract(@'(operation-[0-9a-f]+)', 1, message)\n| project Time = timestamp, Step, Result, Proposal, Operation\n| order by Time desc\n| take 50",
+              "size": 4,
+              "title": "Approvals and what became of them",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "table",
+              "noDataMessage": "No proposal was approved or carried out in this time range.",
+              "noDataMessageStyle": 3,
+              "gridSettings": {
+                "formatters": [
+                  {
+                    "columnMatch": "Time",
+                    "formatter": 6
+                  }
+                ],
+                "rowLimit": 50
+              }
+            },
+            "name": "approval-trail"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "traces\n| where cloud_RoleName startswith 'func-augur-console' and operation_Name != '' and message startswith 'Console request denied:'\n| extend Reason = extract(@'denied: (.*)$', 1, message)\n| summarize Requests = sum(itemCount), Last = max(timestamp) by Reason\n| order by Requests desc",
+              "size": 4,
+              "title": "Console requests that were turned away",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "table",
+              "noDataMessage": "No console request was turned away in this time range.",
+              "noDataMessageStyle": 3,
+              "gridSettings": {
+                "formatters": [
+                  {
+                    "columnMatch": "Last",
+                    "formatter": 6
+                  }
+                ],
+                "rowLimit": 10
+              }
+            },
+            "name": "denied"
+          }
+        ]
+      },
+      "conditionalVisibility": {
+        "parameterName": "Tab",
+        "comparison": "isEqualTo",
+        "value": "approvals"
+      },
+      "name": "tab-approvals"
+    },
+    {
+      "type": 12,
+      "content": {
+        "version": "NotebookGroup/1.0",
+        "groupType": "editable",
+        "items": [
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "traces\n| where message has 'Moving message to queue' or (operation_Name != '' and message startswith 'Rejected')\n| project Time = timestamp, Worker = cloud_RoleName, Event = substring(message, 0, 220)\n| order by Time desc\n| take 50",
+              "size": 4,
+              "title": "Rejected events and messages moved to failed queues",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "table",
+              "noDataMessage": "Nothing was rejected or moved to a failed queue in this time range.",
+              "noDataMessageStyle": 3,
+              "gridSettings": {
+                "formatters": [
+                  {
+                    "columnMatch": "Time",
+                    "formatter": 6
+                  }
+                ],
+                "rowLimit": 50
+              }
+            },
+            "name": "parked"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "requests\n| where success == false\n| summarize Failed = sum(itemCount), Last = max(timestamp) by Worker = cloud_RoleName, ['Function'] = operation_Name, Result = resultCode\n| order by Failed desc",
+              "size": 4,
+              "title": "Failed function runs",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "table",
+              "noDataMessage": "No function run failed in this time range.",
+              "noDataMessageStyle": 3,
+              "gridSettings": {
+                "rowLimit": 30
+              }
+            },
+            "name": "failed-runs"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "exceptions\n| summarize Count = sum(itemCount), Last = max(timestamp) by Worker = cloud_RoleName, ['Exception'] = type, Reason = substring(outerMessage, 0, 200)\n| order by Count desc\n| take 20",
+              "size": 4,
+              "title": "Exceptions",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "table",
+              "noDataMessage": "No exceptions in this time range.",
+              "noDataMessageStyle": 3,
+              "gridSettings": {
+                "rowLimit": 20
+              }
+            },
+            "name": "exceptions"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "resources\n| where type =~ 'microsoft.web/sites'\n| where resourceGroup =~ '__RESOURCE_GROUP__'\n| where tostring(tags.product) == 'augur'\n| project Worker = tostring(tags.worker), ['App'] = name, State = tostring(properties.state), Location = location\n| order by Worker asc",
+              "size": 4,
+              "title": "Function apps: is every Augur app running?",
+              "queryType": 1,
+              "resourceType": "microsoft.resourcegraph/resources",
+              "visualization": "table",
+              "gridSettings": {
+                "formatters": [
+                  {
+                    "columnMatch": "State",
+                    "formatter": 18,
+                    "formatOptions": {
+                      "thresholdsOptions": "colors",
+                      "thresholdsGrid": [
+                        {
+                          "operator": "==",
+                          "thresholdValue": "Running",
+                          "representation": "green",
+                          "text": "{0}{1}"
+                        },
+                        {
+                          "operator": "Default",
+                          "representation": "redBright",
+                          "text": "{0}{1}"
+                        }
+                      ]
+                    }
+                  }
+                ],
+                "rowLimit": 20
+              }
+            },
+            "name": "inventory"
+          },
+          {
+            "type": 1,
+            "content": {
+              "json": "**Notes.** Counts of runs come from Application Insights request telemetry, which is never sampled. Counts from log lines can be thinned when many arrive at once; they are scaled back up. Live queue depths and the review drafts themselves are in the Augur operator console, because queue depth is not available as a live Azure Monitor metric (storage reports it once a day). Augur keeps a resource only as a hash, so this workbook, like the console, identifies drafts by id."
+            },
+            "name": "notes"
+          }
+        ]
+      },
+      "conditionalVisibility": {
+        "parameterName": "Tab",
+        "comparison": "isEqualTo",
+        "value": "health"
+      },
+      "name": "tab-health"
     }
   ],
   "fallbackResourceIds": [

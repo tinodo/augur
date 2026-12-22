@@ -1021,6 +1021,17 @@ internal sealed class AutopilotWorld
         return Service(new MutableClock(now));
     }
 
+    public LearningService LearningService(
+        ILearningReader reader,
+        DateTimeOffset now)
+    {
+        return new LearningService(
+            reader,
+            Service(now),
+            new MutableClock(now),
+            NullLogger<LearningService>.Instance);
+    }
+
     public AutopilotService Service(
         TimeProvider clock,
         IRouteStore? routes = null,

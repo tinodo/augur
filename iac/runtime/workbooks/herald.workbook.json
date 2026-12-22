@@ -4,7 +4,7 @@
     {
       "type": 1,
       "content": {
-        "json": "# Herald operations\nA live view of the deployed event feed: Azure resource changes come in, are cleaned, archived and delivered to consumers. Everything below is read from Herald's own Application Insights, so it shows what really happened, not what the design intends.\n\n**How to read it:** the funnel shows every stage an event passes through. *Failed* means a fault: a run that did not finish. A change that Herald reads and refuses on purpose is counted as *Rejected by Herald*, and *Why events are rejected* says why and what kind of change it was. Anything under *Messages moved to failed queues* needs a look."
+        "json": "# Herald operations\nHerald turns the changes Azure reports into a clean, archived feed that other systems can read. This page reads Herald's own Application Insights, so it shows what really happened, not what the design intends.\n\n**Start with the status line.** It says whether Herald is working in the time range you pick. *Overview* shows what came in and where it went. *Refused changes* explains what Herald refuses on purpose and why. *Faults* lists anything that really failed. *Platform* shows Azure Event Grid and the function apps."
       },
       "name": "intro"
     },
@@ -21,18 +21,37 @@
             "type": 4,
             "isRequired": true,
             "value": {
-              "durationMs": 3600000
+              "durationMs": 86400000
             },
             "typeSettings": {
               "selectableValues": [
-                { "durationMs": 900000 },
-                { "durationMs": 3600000 },
-                { "durationMs": 21600000 },
-                { "durationMs": 86400000 },
-                { "durationMs": 604800000 }
+                {
+                  "durationMs": 900000
+                },
+                {
+                  "durationMs": 3600000
+                },
+                {
+                  "durationMs": 21600000
+                },
+                {
+                  "durationMs": 86400000
+                },
+                {
+                  "durationMs": 604800000
+                }
               ],
               "allowCustom": true
             }
+          },
+          {
+            "id": "tab-parameter",
+            "version": "KqlParameterItem/1.0",
+            "name": "Tab",
+            "type": 1,
+            "isRequired": true,
+            "isHiddenWhenLocked": true,
+            "value": "overview"
           }
         ],
         "style": "pills",
@@ -42,313 +61,593 @@
       "name": "parameters"
     },
     {
-      "type": 3,
+      "type": 11,
       "content": {
-        "version": "KqlItem/1.0",
-        "query": "let received = toscalar(requests | where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' | summarize sum(itemCount));\nlet rejected = toscalar(traces | where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' and message startswith 'Rejected Event Grid input:' and message has ', shape ' | summarize sum(itemCount));\nlet archived = toscalar(requests | where cloud_RoleName startswith 'func-herald-archive' and operation_Name == 'ArchiveCanonicalEvent' and success == true | summarize sum(itemCount));\nlet parked = toscalar(traces | where message has 'Moving message to queue' | summarize count());\nprint Metric = 'Azure changes received', Value = tolong(coalesce(received, 0))\n| union (print Metric = 'Rejected by Herald', Value = tolong(coalesce(rejected, 0)))\n| union (print Metric = 'Archived and delivered', Value = tolong(coalesce(archived, 0)))\n| union (print Metric = 'Messages moved to failed queues', Value = tolong(coalesce(parked, 0)))",
-        "size": 4,
-        "title": "At a glance",
-        "timeContext": {
-          "durationMs": 0
-        },
-        "timeContextFromParameter": "TimeRange",
-        "queryType": 0,
-        "resourceType": "microsoft.insights/components",
-        "crossComponentResources": [
-          "__COMPONENT_ID__"
-        ],
-        "visualization": "tiles",
-        "tileSettings": {
-          "titleContent": {
-            "columnMatch": "Metric",
-            "formatter": 1
-          },
-          "leftContent": {
-            "columnMatch": "Value",
-            "formatter": 12,
-            "formatOptions": {
-              "palette": "auto"
-            },
-            "numberFormat": {
-              "unit": 17,
-              "options": {
-                "maximumSignificantDigits": 3,
-                "maximumFractionDigits": 2
-              }
-            }
-          },
-          "showBorder": true,
-          "size": "auto"
-        }
-      },
-      "name": "tiles"
-    },
-    {
-      "type": 3,
-      "content": {
-        "version": "KqlItem/1.0",
-        "query": "let stages = datatable(Order:int, Stage:string, Role:string, Operation:string) [\n  1, 'Azure change received (intake)', 'func-herald-feed', 'ResourceGroupEventGrid',\n  2, 'Event sanitized', 'func-herald-sanitize', 'SanitizeCanonicalEvent',\n  3, 'Event archived and delivered', 'func-herald-archive', 'ArchiveCanonicalEvent'\n];\nlet seen = requests\n| summarize Runs = sum(itemCount), Failed = sumif(itemCount, success == false), P95 = percentile(duration, 95), LastRun = max(timestamp) by cloud_RoleName, operation_Name;\nstages\n| join kind=leftouter seen on $left.Operation == $right.operation_Name\n| where isempty(cloud_RoleName) or cloud_RoleName startswith Role\n| project Order, Stage, Runs = coalesce(Runs, 0), Failed = coalesce(Failed, 0), ['Slowest typical (ms)'] = round(P95), ['Last run'] = LastRun\n| order by Order asc",
-        "size": 4,
-        "title": "Event pipeline: every stage an event passes through",
-        "timeContext": {
-          "durationMs": 0
-        },
-        "timeContextFromParameter": "TimeRange",
-        "queryType": 0,
-        "resourceType": "microsoft.insights/components",
-        "crossComponentResources": [
-          "__COMPONENT_ID__"
-        ],
-        "visualization": "table",
-        "gridSettings": {
-          "formatters": [
-            {
-              "columnMatch": "Order",
-              "formatter": 5
-            },
-            {
-              "columnMatch": "Failed",
-              "formatter": 18,
-              "formatOptions": {
-                "thresholdsOptions": "colors",
-                "thresholdsGrid": [
-                  {
-                    "operator": "==",
-                    "thresholdValue": "0",
-                    "representation": "green",
-                    "text": "{0}{1}"
-                  },
-                  {
-                    "operator": "Default",
-                    "representation": "redBright",
-                    "text": "{0}{1}"
-                  }
-                ]
-              }
-            },
-            {
-              "columnMatch": "Last run",
-              "formatter": 6
-            }
-          ],
-          "rowLimit": 20
-        }
-      },
-      "name": "funnel"
-    },
-    {
-      "type": 3,
-      "content": {
-        "version": "KqlItem/1.0",
-        "query": "requests\n| where operation_Name in ('ResourceGroupEventGrid', 'SanitizeCanonicalEvent', 'ArchiveCanonicalEvent')\n| summarize Runs = sum(itemCount) by bin(timestamp, {TimeRange:grain}), Stage = operation_Name\n| order by timestamp asc",
-        "size": 0,
-        "title": "Throughput over time",
-        "timeContext": {
-          "durationMs": 0
-        },
-        "timeContextFromParameter": "TimeRange",
-        "queryType": 0,
-        "resourceType": "microsoft.insights/components",
-        "crossComponentResources": [
-          "__COMPONENT_ID__"
-        ],
-        "visualization": "timechart"
-      },
-      "name": "throughput"
-    },
-    {
-      "type": 3,
-      "content": {
-        "version": "KqlItem/1.0",
-        "query": "traces\n| where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' and message startswith 'Rejected Event Grid input:' and message has ', shape '\n| extend Reason = extract(@'^Rejected Event Grid input: (.*) \\(event ', 1, message), Operation = extract(@', operation (.*), shape ', 1, message), Shape = trim_start('/', extract(@', shape (.*)\\)$', 1, message))\n| summarize Changes = sum(itemCount), Last = max(timestamp) by Reason, Operation, ['Shape of the resource ID'] = Shape\n| order by Changes desc",
-        "size": 4,
-        "title": "Why events are rejected",
-        "timeContext": {
-          "durationMs": 0
-        },
-        "timeContextFromParameter": "TimeRange",
-        "queryType": 0,
-        "resourceType": "microsoft.insights/components",
-        "crossComponentResources": [
-          "__COMPONENT_ID__"
-        ],
-        "visualization": "table",
-        "noDataMessage": "Herald rejected nothing in this time range.",
-        "noDataMessageStyle": 3,
-        "gridSettings": {
-          "rowLimit": 20
-        }
-      },
-      "name": "rejections"
-    },
-    {
-      "type": 3,
-      "content": {
-        "version": "KqlItem/1.0",
-        "query": "traces\n| where message has 'Moving message to queue' or (message startswith 'Rejected' and not(message startswith 'Rejected Event Grid input:' and message has ', shape '))\n| project Time = timestamp, Worker = cloud_RoleName, Event = substring(message, 0, 220)\n| order by Time desc\n| take 50",
-        "size": 4,
-        "title": "Messages moved to failed queues",
-        "timeContext": {
-          "durationMs": 0
-        },
-        "timeContextFromParameter": "TimeRange",
-        "queryType": 0,
-        "resourceType": "microsoft.insights/components",
-        "crossComponentResources": [
-          "__COMPONENT_ID__"
-        ],
-        "visualization": "table",
-        "noDataMessage": "Nothing was moved to a failed queue in this time range.",
-        "noDataMessageStyle": 3,
-        "gridSettings": {
-          "rowLimit": 50
-        }
-      },
-      "name": "parked"
-    },
-    {
-      "type": 3,
-      "content": {
-        "version": "KqlItem/1.0",
-        "query": "requests\n| where success == false\n| summarize Failed = sum(itemCount), Last = max(timestamp) by Worker = cloud_RoleName, ['Function'] = operation_Name, Result = resultCode\n| order by Failed desc",
-        "size": 4,
-        "title": "Failed function runs",
-        "timeContext": {
-          "durationMs": 0
-        },
-        "timeContextFromParameter": "TimeRange",
-        "queryType": 0,
-        "resourceType": "microsoft.insights/components",
-        "crossComponentResources": [
-          "__COMPONENT_ID__"
-        ],
-        "visualization": "table",
-        "noDataMessage": "No function run failed in this time range.",
-        "noDataMessageStyle": 3,
-        "gridSettings": {
-          "rowLimit": 30
-        }
-      },
-      "name": "failed-runs"
-    },
-    {
-      "type": 3,
-      "content": {
-        "version": "KqlItem/1.0",
-        "query": "exceptions\n| summarize Count = sum(itemCount), Last = max(timestamp) by Worker = cloud_RoleName, ['Exception'] = type, Reason = substring(outerMessage, 0, 200)\n| order by Count desc\n| take 20",
-        "size": 4,
-        "title": "Exceptions",
-        "timeContext": {
-          "durationMs": 0
-        },
-        "timeContextFromParameter": "TimeRange",
-        "queryType": 0,
-        "resourceType": "microsoft.insights/components",
-        "crossComponentResources": [
-          "__COMPONENT_ID__"
-        ],
-        "visualization": "table",
-        "noDataMessage": "No exceptions in this time range.",
-        "noDataMessageStyle": 3,
-        "gridSettings": {
-          "rowLimit": 20
-        }
-      },
-      "name": "exceptions"
-    },
-    {
-      "type": 10,
-      "content": {
-        "version": "MetricsItem/2.0",
-        "size": 2,
-        "chartType": 0,
-        "metricScope": 0,
-        "resourceIds": [
-          "__EVENT_GRID_TOPIC_ID__"
-        ],
-        "timeContext": {
-          "durationMs": 0
-        },
-        "timeContextFromParameter": "TimeRange",
-        "resourceType": "microsoft.eventgrid/systemtopics",
-        "metrics": [
+        "version": "LinkItem/1.0",
+        "style": "tabs",
+        "links": [
           {
-            "namespace": "microsoft.eventgrid/systemtopics",
-            "metric": "microsoft.eventgrid/systemtopics--PublishSuccessCount",
-            "aggregation": 1
+            "id": "tab-overview",
+            "cellValue": "Tab",
+            "linkTarget": "parameter",
+            "linkLabel": "Overview",
+            "subTarget": "overview",
+            "style": "link"
           },
           {
-            "namespace": "microsoft.eventgrid/systemtopics",
-            "metric": "microsoft.eventgrid/systemtopics--DeliverySuccessCount",
-            "aggregation": 1
+            "id": "tab-refused",
+            "cellValue": "Tab",
+            "linkTarget": "parameter",
+            "linkLabel": "Refused changes",
+            "subTarget": "refused",
+            "style": "link"
           },
           {
-            "namespace": "microsoft.eventgrid/systemtopics",
-            "metric": "microsoft.eventgrid/systemtopics--DeliveryAttemptFailCount",
-            "aggregation": 1
+            "id": "tab-faults",
+            "cellValue": "Tab",
+            "linkTarget": "parameter",
+            "linkLabel": "Faults",
+            "subTarget": "faults",
+            "style": "link"
           },
           {
-            "namespace": "microsoft.eventgrid/systemtopics",
-            "metric": "microsoft.eventgrid/systemtopics--DroppedEventCount",
-            "aggregation": 1
-          },
-          {
-            "namespace": "microsoft.eventgrid/systemtopics",
-            "metric": "microsoft.eventgrid/systemtopics--DeadLetteredCount",
-            "aggregation": 1
+            "id": "tab-platform",
+            "cellValue": "Tab",
+            "linkTarget": "parameter",
+            "linkLabel": "Platform",
+            "subTarget": "platform",
+            "style": "link"
           }
-        ],
-        "title": "Azure Event Grid: events published, delivered, failed or dropped",
-        "gridSettings": {
-          "rowLimit": 10000
-        }
+        ]
       },
-      "name": "eventgrid"
+      "name": "tabs"
     },
     {
-      "type": 3,
+      "type": 12,
       "content": {
-        "version": "KqlItem/1.0",
-        "query": "resources\n| where type =~ 'microsoft.web/sites'\n| where resourceGroup =~ '__RESOURCE_GROUP__'\n| where tostring(tags.product) == 'herald'\n| project Worker = tostring(tags.worker), ['App'] = name, State = tostring(properties.state), Location = location\n| order by Worker asc",
-        "size": 4,
-        "title": "Function apps: is every Herald app running?",
-        "queryType": 1,
-        "resourceType": "microsoft.resourcegraph/resources",
-        "visualization": "table",
-        "gridSettings": {
-          "formatters": [
-            {
-              "columnMatch": "State",
-              "formatter": 18,
-              "formatOptions": {
-                "thresholdsOptions": "colors",
-                "thresholdsGrid": [
+        "version": "NotebookGroup/1.0",
+        "groupType": "editable",
+        "items": [
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "let failedRuns = coalesce(toscalar(requests | where success == false | summarize sum(itemCount)), 0);\nlet faults = coalesce(toscalar(exceptions | summarize sum(itemCount)), 0);\nlet parked = coalesce(toscalar(traces | where message has 'Moving message to queue' | summarize count()), 0);\nlet received = coalesce(toscalar(requests | where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' | summarize sum(itemCount)), 0);\nlet refused = coalesce(toscalar(traces | where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' and message startswith 'Rejected Event Grid input:' and message has ', shape ' | summarize sum(itemCount)), 0);\nlet archived = coalesce(toscalar(requests | where cloud_RoleName startswith 'func-herald-archive' and operation_Name == 'ArchiveCanonicalEvent' and success == true | summarize sum(itemCount)), 0);\nlet lastArchived = toscalar(requests | where cloud_RoleName startswith 'func-herald-archive' and operation_Name == 'ArchiveCanonicalEvent' and success == true | summarize max(timestamp));\nprint Status = case(failedRuns + faults > 0, 'Needs a look', received - refused > 0 and archived == 0, 'Needs a look', parked > 0, 'Working, with a note', received == 0, 'Quiet', 'Working')\n| extend Detail = case(\n    Status == 'Needs a look', 'A run failed, or accepted changes were not archived. The Faults tab shows what.',\n    Status == 'Working, with a note', 'Messages were moved to a failed queue. The Faults tab lists them.',\n    Status == 'Quiet', 'No Azure change arrived in this time range. Try a longer range before worrying.',\n    'Changes arrived, were cleaned and archived.')\n| project Status, Detail, ['Last event archived'] = lastArchived, ['Failed runs'] = failedRuns, Exceptions = faults, ['Moved to failed queues'] = parked",
+              "size": 4,
+              "title": "Is Herald working?",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "table",
+              "gridSettings": {
+                "formatters": [
                   {
-                    "operator": "==",
-                    "thresholdValue": "Running",
-                    "representation": "green",
-                    "text": "{0}{1}"
+                    "columnMatch": "Status",
+                    "formatter": 18,
+                    "formatOptions": {
+                      "thresholdsOptions": "colors",
+                      "thresholdsGrid": [
+                        {
+                          "operator": "==",
+                          "thresholdValue": "Working",
+                          "representation": "green",
+                          "text": "{0}{1}"
+                        },
+                        {
+                          "operator": "==",
+                          "thresholdValue": "Working, with a note",
+                          "representation": "orange",
+                          "text": "{0}{1}"
+                        },
+                        {
+                          "operator": "==",
+                          "thresholdValue": "Quiet",
+                          "representation": "blue",
+                          "text": "{0}{1}"
+                        },
+                        {
+                          "operator": "Default",
+                          "representation": "redBright",
+                          "text": "{0}{1}"
+                        }
+                      ]
+                    }
                   },
                   {
-                    "operator": "Default",
-                    "representation": "redBright",
-                    "text": "{0}{1}"
+                    "columnMatch": "Last event archived",
+                    "formatter": 6
                   }
-                ]
+                ],
+                "rowLimit": 1
               }
-            }
-          ],
-          "rowLimit": 20
-        }
+            },
+            "name": "status"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "let received = toscalar(requests | where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' | summarize sum(itemCount));\nlet rejected = toscalar(traces | where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' and message startswith 'Rejected Event Grid input:' and message has ', shape ' | summarize sum(itemCount));\nlet archived = toscalar(requests | where cloud_RoleName startswith 'func-herald-archive' and operation_Name == 'ArchiveCanonicalEvent' and success == true | summarize sum(itemCount));\nlet parked = toscalar(traces | where message has 'Moving message to queue' | summarize count());\nprint Metric = 'Azure changes received', Value = tolong(coalesce(received, 0))\n| union (print Metric = 'Rejected by Herald', Value = tolong(coalesce(rejected, 0)))\n| union (print Metric = 'Archived and delivered', Value = tolong(coalesce(archived, 0)))\n| union (print Metric = 'Messages moved to failed queues', Value = tolong(coalesce(parked, 0)))",
+              "size": 4,
+              "title": "At a glance",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "tiles",
+              "tileSettings": {
+                "titleContent": {
+                  "columnMatch": "Metric",
+                  "formatter": 1
+                },
+                "leftContent": {
+                  "columnMatch": "Value",
+                  "formatter": 12,
+                  "formatOptions": {
+                    "palette": "auto"
+                  },
+                  "numberFormat": {
+                    "unit": 17,
+                    "options": {
+                      "maximumSignificantDigits": 3,
+                      "maximumFractionDigits": 2
+                    }
+                  }
+                },
+                "showBorder": true,
+                "size": "auto"
+              }
+            },
+            "name": "tiles"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "let received = coalesce(toscalar(requests | where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' | summarize sum(itemCount)), 0);\nlet refused = coalesce(toscalar(traces | where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' and message startswith 'Rejected Event Grid input:' and message has ', shape ' | summarize sum(itemCount)), 0);\nlet sanitized = coalesce(toscalar(requests | where cloud_RoleName startswith 'func-herald-sanitize' and operation_Name == 'SanitizeCanonicalEvent' | summarize sum(itemCount)), 0);\nlet archived = coalesce(toscalar(requests | where cloud_RoleName startswith 'func-herald-archive' and operation_Name == 'ArchiveCanonicalEvent' and success == true | summarize sum(itemCount)), 0);\ndatatable(Order:int, Stage:string) [1, 'Received from Azure', 2, 'Refused on purpose', 3, 'Cleaned', 4, 'Archived and delivered']\n| extend Events = tolong(case(Order == 1, received, Order == 2, refused, Order == 3, sanitized, archived))\n| order by Order asc\n| project Stage, Events",
+              "size": 0,
+              "title": "Where the changes Azure sent went",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "barchart"
+            },
+            "name": "flow",
+            "customWidth": "50"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "requests\n| where operation_Name in ('ResourceGroupEventGrid', 'SanitizeCanonicalEvent', 'ArchiveCanonicalEvent')\n| summarize Runs = sum(itemCount) by bin(timestamp, {TimeRange:grain}), Stage = operation_Name\n| order by timestamp asc",
+              "size": 0,
+              "title": "Throughput over time",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "timechart"
+            },
+            "name": "throughput",
+            "customWidth": "50"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "let stages = datatable(Order:int, Stage:string, Role:string, Operation:string) [\n  1, 'Azure change received (intake)', 'func-herald-feed', 'ResourceGroupEventGrid',\n  2, 'Event sanitized', 'func-herald-sanitize', 'SanitizeCanonicalEvent',\n  3, 'Event archived and delivered', 'func-herald-archive', 'ArchiveCanonicalEvent'\n];\nlet seen = requests\n| summarize Runs = sum(itemCount), Failed = sumif(itemCount, success == false), P95 = percentile(duration, 95), LastRun = max(timestamp) by cloud_RoleName, operation_Name;\nstages\n| join kind=leftouter seen on $left.Operation == $right.operation_Name\n| where isempty(cloud_RoleName) or cloud_RoleName startswith Role\n| project Order, Stage, Runs = coalesce(Runs, 0), Failed = coalesce(Failed, 0), ['Slowest typical (ms)'] = round(P95), ['Last run'] = LastRun\n| order by Order asc",
+              "size": 4,
+              "title": "Event pipeline: every stage an event passes through",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "table",
+              "gridSettings": {
+                "formatters": [
+                  {
+                    "columnMatch": "Order",
+                    "formatter": 5
+                  },
+                  {
+                    "columnMatch": "Failed",
+                    "formatter": 18,
+                    "formatOptions": {
+                      "thresholdsOptions": "colors",
+                      "thresholdsGrid": [
+                        {
+                          "operator": "==",
+                          "thresholdValue": "0",
+                          "representation": "green",
+                          "text": "{0}{1}"
+                        },
+                        {
+                          "operator": "Default",
+                          "representation": "redBright",
+                          "text": "{0}{1}"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "columnMatch": "Last run",
+                    "formatter": 6
+                  }
+                ],
+                "rowLimit": 20
+              }
+            },
+            "name": "funnel"
+          }
+        ]
       },
-      "name": "inventory"
+      "conditionalVisibility": {
+        "parameterName": "Tab",
+        "comparison": "isEqualTo",
+        "value": "overview"
+      },
+      "name": "tab-overview"
     },
     {
-      "type": 1,
+      "type": 12,
       "content": {
-        "json": "**Notes.** Counts of runs come from Application Insights request telemetry, which is never sampled. The count of rejected changes comes from log lines, which Application Insights can thin out when many arrive at once; the count is scaled back up. Live queue depths, the newest archived events and the consumer registry are in the Herald operator console, because queue depth is not available as a live Azure Monitor metric (storage reports it once a day).\n\n**Rejected Azure events.** Herald accepts a change to one resource, in any casing of its ID, and refuses on purpose what its contract does not carry: changes to nested items such as a role assignment on a resource, a lock or a diagnostic setting, and events that disagree with themselves. A refusal is logged as *Rejected Event Grid input* and answered as received, so Azure does not send it again. It is counted under *Rejected by Herald* and *Why events are rejected*, not as a failed run, and Azure's own *delivered* count includes the changes Herald refused. Before 21 December 2026 a refusal was an error: Azure sent each refused change up to 7 times in an hour and then dropped it, so older failed runs and *EventGridInputException* lines count those attempts and not changes. Herald also refused any change whose ID carried *resourcegroups* in lower case, which is how Azure reports many template deployments; it accepts them now."
+        "version": "NotebookGroup/1.0",
+        "groupType": "editable",
+        "items": [
+          {
+            "type": 1,
+            "content": {
+              "json": "**A refusal is on purpose.** Herald accepts a change to one resource, in any casing of its ID, and refuses what its contract does not carry: changes to nested items such as a role assignment on a resource, a lock or a diagnostic setting, and events that disagree with themselves. A refusal is logged as *Rejected Event Grid input* and answered as received, so Azure does not send it again. It is not a failed run."
+            },
+            "name": "refusal-note"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "traces\n| where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' and message startswith 'Rejected Event Grid input:' and message has ', shape '\n| extend Reason = extract(@'^Rejected Event Grid input: (.*) \\(event ', 1, message)\n| summarize Changes = sum(itemCount) by Reason\n| order by Changes desc",
+              "size": 0,
+              "title": "Why Herald refuses a change",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "barchart",
+              "noDataMessage": "Herald refused nothing in this time range.",
+              "noDataMessageStyle": 3
+            },
+            "name": "rejection-reasons",
+            "customWidth": "50"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "traces\n| where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' and message startswith 'Rejected Event Grid input:' and message has ', shape '\n| extend Operation = extract(@', operation (.*), shape ', 1, message)\n| summarize Changes = sum(itemCount) by Operation\n| top 10 by Changes desc",
+              "size": 0,
+              "title": "What kind of change was refused",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "barchart",
+              "noDataMessage": "Herald refused nothing in this time range.",
+              "noDataMessageStyle": 3
+            },
+            "name": "rejection-operations",
+            "customWidth": "50"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "traces\n| where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' and message startswith 'Rejected Event Grid input:' and message has ', shape '\n| summarize Changes = sum(itemCount) by bin(timestamp, {TimeRange:grain})\n| order by timestamp asc",
+              "size": 0,
+              "title": "Refused changes over time",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "timechart",
+              "noDataMessage": "Herald refused nothing in this time range.",
+              "noDataMessageStyle": 3
+            },
+            "name": "rejections-over-time",
+            "customWidth": "50"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "traces\n| where cloud_RoleName startswith 'func-herald-feed' and operation_Name == 'ResourceGroupEventGrid' and message startswith 'Rejected Event Grid input:' and message has ', shape '\n| extend Reason = extract(@'^Rejected Event Grid input: (.*) \\(event ', 1, message), Operation = extract(@', operation (.*), shape ', 1, message), Shape = trim_start('/', extract(@', shape (.*)\\)$', 1, message))\n| summarize Changes = sum(itemCount), Last = max(timestamp) by Reason, Operation, ['Shape of the resource ID'] = Shape\n| order by Changes desc",
+              "size": 4,
+              "title": "Why events are rejected",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "table",
+              "noDataMessage": "Herald rejected nothing in this time range.",
+              "noDataMessageStyle": 3,
+              "gridSettings": {
+                "formatters": [
+                  {
+                    "columnMatch": "Last",
+                    "formatter": 6
+                  },
+                  {
+                    "columnMatch": "Changes",
+                    "formatter": 3,
+                    "formatOptions": {
+                      "palette": "blue"
+                    }
+                  }
+                ],
+                "rowLimit": 20
+              }
+            },
+            "name": "rejections"
+          }
+        ]
       },
-      "name": "notes"
+      "conditionalVisibility": {
+        "parameterName": "Tab",
+        "comparison": "isEqualTo",
+        "value": "refused"
+      },
+      "name": "tab-refused"
+    },
+    {
+      "type": 12,
+      "content": {
+        "version": "NotebookGroup/1.0",
+        "groupType": "editable",
+        "items": [
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "traces\n| where message has 'Moving message to queue' or (operation_Name != '' and message startswith 'Rejected' and not(message startswith 'Rejected Event Grid input:' and message has ', shape '))\n| project Time = timestamp, Worker = cloud_RoleName, Event = substring(message, 0, 220)\n| order by Time desc\n| take 50",
+              "size": 4,
+              "title": "Messages moved to failed queues",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "table",
+              "noDataMessage": "Nothing was moved to a failed queue in this time range.",
+              "noDataMessageStyle": 3,
+              "gridSettings": {
+                "formatters": [
+                  {
+                    "columnMatch": "Time",
+                    "formatter": 6
+                  }
+                ],
+                "rowLimit": 50
+              }
+            },
+            "name": "parked"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "requests\n| where success == false\n| summarize Failed = sum(itemCount), Last = max(timestamp) by Worker = cloud_RoleName, ['Function'] = operation_Name, Result = resultCode\n| order by Failed desc",
+              "size": 4,
+              "title": "Failed function runs",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "table",
+              "noDataMessage": "No function run failed in this time range.",
+              "noDataMessageStyle": 3,
+              "gridSettings": {
+                "rowLimit": 30
+              }
+            },
+            "name": "failed-runs"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "exceptions\n| summarize Count = sum(itemCount), Last = max(timestamp) by Worker = cloud_RoleName, ['Exception'] = type, Reason = substring(outerMessage, 0, 200)\n| order by Count desc\n| take 20",
+              "size": 4,
+              "title": "Exceptions",
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "queryType": 0,
+              "resourceType": "microsoft.insights/components",
+              "crossComponentResources": [
+                "__COMPONENT_ID__"
+              ],
+              "visualization": "table",
+              "noDataMessage": "No exceptions in this time range.",
+              "noDataMessageStyle": 3,
+              "gridSettings": {
+                "rowLimit": 20
+              }
+            },
+            "name": "exceptions"
+          }
+        ]
+      },
+      "conditionalVisibility": {
+        "parameterName": "Tab",
+        "comparison": "isEqualTo",
+        "value": "faults"
+      },
+      "name": "tab-faults"
+    },
+    {
+      "type": 12,
+      "content": {
+        "version": "NotebookGroup/1.0",
+        "groupType": "editable",
+        "items": [
+          {
+            "type": 10,
+            "content": {
+              "version": "MetricsItem/2.0",
+              "size": 2,
+              "chartType": 0,
+              "metricScope": 0,
+              "resourceIds": [
+                "__EVENT_GRID_TOPIC_ID__"
+              ],
+              "timeContext": {
+                "durationMs": 0
+              },
+              "timeContextFromParameter": "TimeRange",
+              "resourceType": "microsoft.eventgrid/systemtopics",
+              "metrics": [
+                {
+                  "namespace": "microsoft.eventgrid/systemtopics",
+                  "metric": "microsoft.eventgrid/systemtopics--PublishSuccessCount",
+                  "aggregation": 1
+                },
+                {
+                  "namespace": "microsoft.eventgrid/systemtopics",
+                  "metric": "microsoft.eventgrid/systemtopics--DeliverySuccessCount",
+                  "aggregation": 1
+                },
+                {
+                  "namespace": "microsoft.eventgrid/systemtopics",
+                  "metric": "microsoft.eventgrid/systemtopics--DeliveryAttemptFailCount",
+                  "aggregation": 1
+                },
+                {
+                  "namespace": "microsoft.eventgrid/systemtopics",
+                  "metric": "microsoft.eventgrid/systemtopics--DroppedEventCount",
+                  "aggregation": 1
+                },
+                {
+                  "namespace": "microsoft.eventgrid/systemtopics",
+                  "metric": "microsoft.eventgrid/systemtopics--DeadLetteredCount",
+                  "aggregation": 1
+                }
+              ],
+              "title": "Azure Event Grid: events published, delivered, failed or dropped",
+              "gridSettings": {
+                "rowLimit": 10000
+              }
+            },
+            "name": "eventgrid"
+          },
+          {
+            "type": 3,
+            "content": {
+              "version": "KqlItem/1.0",
+              "query": "resources\n| where type =~ 'microsoft.web/sites'\n| where resourceGroup =~ '__RESOURCE_GROUP__'\n| where tostring(tags.product) == 'herald'\n| project Worker = tostring(tags.worker), ['App'] = name, State = tostring(properties.state), Location = location\n| order by Worker asc",
+              "size": 4,
+              "title": "Function apps: is every Herald app running?",
+              "queryType": 1,
+              "resourceType": "microsoft.resourcegraph/resources",
+              "visualization": "table",
+              "gridSettings": {
+                "formatters": [
+                  {
+                    "columnMatch": "State",
+                    "formatter": 18,
+                    "formatOptions": {
+                      "thresholdsOptions": "colors",
+                      "thresholdsGrid": [
+                        {
+                          "operator": "==",
+                          "thresholdValue": "Running",
+                          "representation": "green",
+                          "text": "{0}{1}"
+                        },
+                        {
+                          "operator": "Default",
+                          "representation": "redBright",
+                          "text": "{0}{1}"
+                        }
+                      ]
+                    }
+                  }
+                ],
+                "rowLimit": 20
+              }
+            },
+            "name": "inventory"
+          },
+          {
+            "type": 1,
+            "content": {
+              "json": "**Notes.** Counts of runs come from Application Insights request telemetry, which is never sampled. The count of refused changes comes from log lines, which Application Insights can thin out when many arrive at once; the count is scaled back up. Live queue depths, the newest archived events and the consumer registry are in the Herald operator console, because queue depth is not available as a live Azure Monitor metric (storage reports it once a day).\n\nAzure's own *delivered* count includes the changes Herald refused. Before 21 December 2026 a refusal was an error: Azure sent each refused change up to 7 times in an hour and then dropped it, so older failed runs and *EventGridInputException* lines count those attempts and not changes. Herald also refused any change whose ID carried *resourcegroups* in lower case, which is how Azure reports many template deployments; it accepts them now."
+            },
+            "name": "notes"
+          }
+        ]
+      },
+      "conditionalVisibility": {
+        "parameterName": "Tab",
+        "comparison": "isEqualTo",
+        "value": "platform"
+      },
+      "name": "tab-platform"
     }
   ],
   "fallbackResourceIds": [

@@ -270,15 +270,126 @@ public sealed class BlobProposalStore(BlobContainerClient container)
 public sealed class BlobKnowledgeStore(
     BlobContainerClient container,
     BrainOptions options)
-    : IKnowledgeStore, IClassStore, IModelBudget
+    : IKnowledgeStore, IClassStore, IModelBudget, ILearningSource
 {
     private const int Attempts = 5;
+    private const int MaximumRecordBytes = 32 * 1024;
 
     // A lock is leased for a minute, which is longer than a model call is
     // allowed to take, and an instance that wants it waits this long for it.
     private static readonly TimeSpan LockLease = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan LockWait = TimeSpan.FromSeconds(40);
     private static readonly TimeSpan LockPoll = TimeSpan.FromSeconds(1);
+
+    public async Task<LearningListing<KnowledgeRecord>> ListRecordsAsync(
+        int limit,
+        CancellationToken cancellationToken)
+    {
+        return await ListAsync<KnowledgeRecord>(
+            "records/",
+            limit,
+            cancellationToken);
+    }
+
+    public async Task<LearningListing<ClassProjection>> ListProjectionsAsync(
+        int limit,
+        CancellationToken cancellationToken)
+    {
+        return await ListAsync<ClassProjection>(
+            "projections/",
+            limit,
+            cancellationToken);
+    }
+
+    // Calls reserved on one UTC day. A day with no blob has had none.
+    public async Task<int> CallsOnAsync(
+        DateTimeOffset day,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            BlobDownloadResult download = (await container
+                .GetBlobClient($"budget/{day.UtcDateTime:yyyyMMdd}.json")
+                .DownloadContentAsync(cancellationToken)).Value;
+            using JsonDocument json =
+                JsonDocument.Parse(download.Content.ToMemory());
+            return json.RootElement.TryGetProperty(
+                    "calls",
+                    out JsonElement calls)
+                && calls.TryGetInt32(out int parsed)
+                && parsed >= 0
+                ? parsed
+                : 0;
+        }
+        catch (RequestFailedException exception)
+            when (exception.Status == 404)
+        {
+            return 0;
+        }
+        catch (JsonException)
+        {
+            return 0;
+        }
+    }
+
+    // Reads one kind of kept record, up to a limit. A listing comes in name
+    // order, which is by hash and says nothing about age, so a listing cut
+    // short at the limit is reported as such and never as complete.
+    private async Task<LearningListing<T>> ListAsync<T>(
+        string prefix,
+        int limit,
+        CancellationToken cancellationToken)
+    {
+        var names = new List<string>();
+        bool truncated = false;
+        await foreach (BlobItem item in container.GetBlobsAsync(
+            BlobTraits.None,
+            BlobStates.None,
+            prefix,
+            cancellationToken))
+        {
+            if (names.Count >= limit)
+            {
+                truncated = true;
+                break;
+            }
+
+            if (item.Properties.ContentLength is > 0 and <= MaximumRecordBytes)
+            {
+                names.Add(item.Name);
+            }
+        }
+
+        var results = new T?[names.Count];
+        await Parallel.ForEachAsync(
+            Enumerable.Range(0, names.Count),
+            new ParallelOptions
+            {
+                MaxDegreeOfParallelism = 6,
+                CancellationToken = cancellationToken,
+            },
+            async (index, token) =>
+            {
+                try
+                {
+                    BlobDownloadResult download = (await container
+                        .GetBlobClient(names[index])
+                        .DownloadContentAsync(token)).Value;
+                    results[index] = JsonSerializer.Deserialize<T>(
+                        download.Content.ToMemory().Span,
+                        RuntimeJsonOptions.Web);
+                }
+                catch (Exception exception)
+                    when (exception is JsonException
+                        or RequestFailedException)
+                {
+                    results[index] = default;
+                }
+            });
+        return new LearningListing<T>(
+            results.OfType<T>().ToArray(),
+            truncated);
+    }
 
     public async Task<int> CountAsync(
         string classPrefix,

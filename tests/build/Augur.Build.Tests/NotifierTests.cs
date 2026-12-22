@@ -348,7 +348,7 @@ public sealed class NotificationServiceTests
         Assert.Equal(MessageKinds.Digest, first.Kind);
         Assert.Contains("2 monitoring changes wait", first.Subject);
         Assert.Contains("Payments team", first.Subject);
-        Assert.Equal("https://console.example.net/", first.Url);
+        Assert.Equal("https://console.example.net/?view=approvals", first.Url);
         Assert.Equal(2, rig.Store.Records.Count);
         Assert.All(
             rig.Store.Records,
@@ -844,7 +844,10 @@ public sealed class NotifierChannelTests
         Assert.Equal("assertion-token", request.Authorization.Parameter);
         using JsonDocument body = JsonDocument.Parse(request.Body);
         JsonElement message = body.RootElement.GetProperty("message");
-        Assert.Equal("Text", message.GetProperty("body").GetProperty("contentType").GetString());
+        Assert.Equal("HTML", message.GetProperty("body").GetProperty("contentType").GetString());
+        string page = message.GetProperty("body").GetProperty("content").GetString()!;
+        Assert.Contains("Open Augur", page);
+        Assert.Contains("https://console.example.net/", page);
         Assert.Equal(
             "lead" + "@" + "example.net",
             message.GetProperty("toRecipients")[0].GetProperty("emailAddress").GetProperty("address").GetString());
@@ -925,8 +928,66 @@ public sealed class NotifierChannelTests
         JsonElement actions = card.GetProperty("content").GetProperty("actions");
         Assert.Equal(1, actions.GetArrayLength());
         Assert.Equal("Action.OpenUrl", actions[0].GetProperty("type").GetString());
+        Assert.Equal(Message.Url, actions[0].GetProperty("url").GetString());
+        Assert.Contains("Two wait.", request.Body);
         Assert.DoesNotContain("Action.Submit", request.Body);
         Assert.DoesNotContain("Action.Execute", request.Body);
+    }
+
+    [Fact]
+    public void TheEmailIsASmallPageThatEncodesEverythingAndShowsTheAddress()
+    {
+        var hostile = new NotificationMessage(
+            MessageKinds.Digest,
+            "Augur: <script>alert(1)</script> & \"quoted\"",
+            "First <b>paragraph</b>.\n\nSecond paragraph.\n\nOnly points to the console.",
+            "https://console.example.net/?view=approvals");
+
+        string page = MailLayout.Render(hostile);
+
+        Assert.DoesNotContain("<script", page, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("<b>", page);
+        Assert.Contains("&lt;script&gt;", page);
+        Assert.Contains("&lt;b&gt;paragraph&lt;/b&gt;", page);
+        Assert.Contains("Second paragraph.", page);
+        Assert.Contains("Only points to the console.", page);
+        Assert.Equal(2, CountOf(page, "https://console.example.net/?view=approvals"));
+        Assert.Contains("copy this address", page);
+        Assert.DoesNotContain("<img", page, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(" src=", page, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("http://", page);
+        Assert.DoesNotContain("<link", page, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("<style", page, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void AMessageWithoutAClosingNoteStillMakesAValidPage()
+    {
+        var plain = new NotificationMessage(
+            MessageKinds.Test,
+            "Augur: test",
+            "Just one paragraph.",
+            "https://console.example.net/");
+
+        string page = MailLayout.Render(plain);
+
+        Assert.Contains("Just one paragraph.", page);
+        Assert.Equal(plain.Text, plain.Split().Body);
+        Assert.Equal(string.Empty, plain.Split().Footer);
+        Assert.EndsWith("</html>", page);
+    }
+
+    private static int CountOf(string text, string part)
+    {
+        int count = 0;
+        int at = 0;
+        while ((at = text.IndexOf(part, at, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            at += part.Length;
+        }
+
+        return count;
     }
 
     [Theory]

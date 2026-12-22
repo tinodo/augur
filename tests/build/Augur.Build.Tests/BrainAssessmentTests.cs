@@ -954,6 +954,215 @@ public sealed class BrainAssessmentTests
     }
 
     [Fact]
+    public async Task WhatWasLearnedIsPublishedWhenSomethingNewIsLearnedAndNotWhenItIsReused()
+    {
+        var world = new BrainWorld();
+        world.Model.ClassPaths = ["sku.name"];
+        foreach (string name in new[] { "storage-one", "storage-two" })
+        {
+            world.AddResource(name);
+            world.Shapes[name] = Shape(("sku.name", "Standard_LRS"));
+        }
+
+        await world.AssessAsync("storage-one");
+        Assert.Equal(2, world.Publisher.Calls);
+
+        await world.AssessAsync("storage-two");
+        Assert.Equal(2, world.Publisher.Calls);
+    }
+
+    [Fact]
+    public void TheLearningSummaryKeepsTheNewestRecordOfEachClassAndOnlyPlainFields()
+    {
+        KnowledgeSignal Signal(
+            string metric,
+            string rationale,
+            string aggregation = "Average",
+            string form = ThresholdForms.Fixed,
+            string statistic = "none",
+            decimal threshold = 90,
+            decimal factor = 0)
+        {
+            return new KnowledgeSignal(
+                metric,
+                "Microsoft.Web/serverfarms",
+                aggregation,
+                "GreaterThan",
+                threshold,
+                "PT5M",
+                "PT1M",
+                2,
+                rationale,
+                form,
+                statistic,
+                factor);
+        }
+
+        KnowledgeRecord Record(
+            string type,
+            string classKey,
+            string at,
+            ClassFact[]? facts,
+            params KnowledgeSignal[] signals)
+        {
+            return new KnowledgeRecord(
+                KnowledgeSchema.RecordSchema,
+                "knowledge",
+                $"knowledge-{type.Length}-{classKey.Length}-{at.Length}",
+                type,
+                "catalog-hash-value",
+                "3",
+                "model-name-value",
+                at,
+                signals,
+                classKey,
+                facts);
+        }
+
+        ClassProjection Projection(
+            string type,
+            string at,
+            bool refused,
+            params string[] paths)
+        {
+            return new ClassProjection(
+                1,
+                "class_projection",
+                $"projection-{type.Length}-{at.Length}-{refused}",
+                type,
+                "3",
+                "model-name-value",
+                at,
+                paths,
+                refused);
+        }
+
+        var p1v3 = new ClassFact("sku.name", "P1v3");
+        LearningSummary summary = LearningSummaryBuilder.Build(
+            [
+                Record(
+                    "Microsoft.Web/serverFarms",
+                    "sku.name=P1v3",
+                    "2026-12-20T10:00:00Z",
+                    [p1v3],
+                    Signal("CpuPercentage", "Older answer.")),
+                Record(
+                    "Microsoft.Web/serverfarms",
+                    "sku.name=P1v3",
+                    "2026-12-21T10:00:00Z",
+                    [p1v3, new ClassFact("kind", "bad value with spaces and more than forty-eight characters in it")],
+                    Signal(
+                        "Http5xx",
+                        "Errors <b>rise</b>.",
+                        aggregation: "Total",
+                        form: ThresholdForms.Baseline,
+                        statistic: "p95",
+                        threshold: 0,
+                        factor: 2),
+                    Signal("bad metric!", "Not a metric name."),
+                    Signal("CpuPercentage", "Not an aggregation.", aggregation: "Median")),
+                Record(
+                    "Microsoft.Web/serverFarms",
+                    "sku.name=B1",
+                    "2026-12-19T10:00:00Z",
+                    [new ClassFact("sku.name", "B1")],
+                    Signal("MemoryPercentage", "Memory is tight.")),
+                Record(
+                    "not a type",
+                    "unclassified",
+                    "2026-12-21T10:00:00Z",
+                    null,
+                    Signal("CpuPercentage", "Ignored.")),
+                Record(
+                    "Microsoft.Storage/storageAccounts",
+                    "unclassified",
+                    "2026-12-18T10:00:00Z",
+                    null,
+                    Signal("Availability", "Availability matters.")),
+            ],
+            [
+                Projection("Microsoft.Web/serverFarms", "2026-12-20T09:00:00Z", false, "sku.name", "sku.tier"),
+                Projection("Microsoft.Web/serverfarms", "2026-12-21T09:00:00Z", true),
+                Projection("Microsoft.KeyVault/vaults", "2026-12-20T09:00:00Z", true),
+            ],
+            new LearningBudget("2026-12-22", 12, 60),
+            truncated: false,
+            Now);
+
+        Assert.Equal(1, summary.SchemaVersion);
+        Assert.Equal("learning_summary", summary.Kind);
+        Assert.Equal(
+            ["Microsoft.KeyVault/vaults", "Microsoft.Storage/storageAccounts", "Microsoft.Web/serverfarms"],
+            summary.Types.Select(type => type.Type).ToArray());
+        Assert.Equal(12, summary.Budget.Used);
+        Assert.Equal(60, summary.Budget.Limit);
+        Assert.False(summary.Truncated);
+
+        LearningTypeView web = summary.Types[2];
+        Assert.True(web.ProjectionRefused);
+        Assert.Empty(web.ClassProperties);
+        Assert.Equal(2, web.Classes.Count);
+        LearningClassView newest = web.Classes[0];
+        Assert.Equal("2026-12-21T10:00:00Z", newest.LearnedAt);
+        Assert.Equal([p1v3], newest.Facts);
+        LearningSignalView only = Assert.Single(newest.Signals);
+        Assert.Equal("Http5xx", only.Metric);
+        Assert.Equal("p95", only.Statistic);
+        Assert.Equal(2m, only.Factor);
+        Assert.DoesNotContain('<', only.Rationale);
+        Assert.Equal("MemoryPercentage", Assert.Single(web.Classes[1].Signals).Metric);
+
+        string json = JsonSerializer.Serialize(summary, RuntimeJsonOptions.Web);
+        foreach (string secret in new[] { "catalog-hash-value", "model-name-value", "knowledge-", "projection-", "epoch" })
+        {
+            Assert.DoesNotContain(secret, json, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task ThePublishedSummaryCarriesTheCallsUsedAndTheLimitBrainEnforces()
+    {
+        var world = new BrainWorld(callsPerDay: 7);
+        world.Model.ClassPaths = ["sku.name"];
+        world.AddResource("storage-one");
+        world.Shapes["storage-one"] = Shape(("sku.name", "Standard_LRS"));
+        await world.AssessAsync("storage-one");
+        var store = new CapturingSummaryStore();
+
+        await new LearningSummaryPublisher(
+            world.Store,
+            store,
+            TestOptions(7),
+            new FixedTimeProvider(Now),
+            NullLogger<LearningSummaryPublisher>.Instance)
+            .RefreshAsync(CancellationToken.None);
+
+        LearningSummary published = Assert.IsType<LearningSummary>(store.Last);
+        Assert.Equal(2, published.Budget.Used);
+        Assert.Equal(7, published.Budget.Limit);
+        Assert.Equal("2026-12-20", published.Budget.Day);
+        LearningTypeView type = Assert.Single(published.Types);
+        Assert.Equal(StorageType, type.Type);
+        Assert.Equal(["sku.name"], type.ClassProperties);
+        ClassFact fact = Assert.Single(Assert.Single(type.Classes).Facts);
+        Assert.Equal(new ClassFact("sku.name", "Standard_LRS"), fact);
+    }
+
+    [Fact]
+    public async Task AFailureToPublishWhatWasLearnedNeverFailsTheAssessment()
+    {
+        var world = new BrainWorld();
+        var publisher = new LearningSummaryPublisher(
+            world.Store,
+            new CapturingSummaryStore { Fail = true },
+            TestOptions(),
+            new FixedTimeProvider(Now),
+            NullLogger<LearningSummaryPublisher>.Instance);
+
+        await publisher.RefreshAsync(CancellationToken.None);
+    }
+
+    [Fact]
     public async Task ClassPropertiesAreChosenOnceForATypeAndReadForEveryResource()
     {
         var world = new BrainWorld();
@@ -1702,6 +1911,26 @@ public sealed class BrainAssessmentTests
         }
     }
 
+    private sealed class CapturingSummaryStore : ILearningSummaryStore
+    {
+        public LearningSummary? Last { get; private set; }
+
+        public bool Fail { get; init; }
+
+        public Task PutAsync(
+            LearningSummary summary,
+            CancellationToken cancellationToken)
+        {
+            if (Fail)
+            {
+                throw new Azure.RequestFailedException(503, "unavailable");
+            }
+
+            Last = summary;
+            return Task.CompletedTask;
+        }
+    }
+
     private sealed class BrainWorld
     {
         private readonly BrainOptions options;
@@ -1729,6 +1958,8 @@ public sealed class BrainAssessmentTests
         public MemoryKnowledgeStore Store { get; }
 
         public MemoryProposalStore Proposals { get; } = new();
+
+        public CountingPublisher Publisher { get; } = new();
 
         public MemoryRuleLedger Ledger { get; } = new();
 
@@ -1776,14 +2007,16 @@ public sealed class BrainAssessmentTests
                     Store,
                     options,
                     clock,
-                    NullLogger<ClassService>.Instance),
+                    NullLogger<ClassService>.Instance,
+                    Publisher),
                 new KnowledgeService(
                     Model,
                     Store,
                     Store,
                     options,
                     clock,
-                    NullLogger<KnowledgeService>.Instance),
+                    NullLogger<KnowledgeService>.Instance,
+                    Publisher),
                 new Backtester(Arm, clock),
                 new ProposalFactory(options),
                 options,
@@ -1975,8 +2208,19 @@ public sealed class BrainAssessmentTests
             }
         }
 
+        public sealed class CountingPublisher : ILearningSummaryPublisher
+        {
+            public int Calls { get; private set; }
+
+            public Task RefreshAsync(CancellationToken cancellationToken)
+            {
+                Calls++;
+                return Task.CompletedTask;
+            }
+        }
+
         public sealed class MemoryKnowledgeStore(BrainOptions options)
-            : IKnowledgeStore, IClassStore, IModelBudget
+            : IKnowledgeStore, IClassStore, IModelBudget, ILearningSource
         {
             private readonly System.Collections.Concurrent.ConcurrentDictionary<string, KnowledgeRecord> records = [];
             private readonly System.Collections.Concurrent.ConcurrentDictionary<string, ClassProjection> projections = [];
@@ -1986,6 +2230,33 @@ public sealed class BrainAssessmentTests
             public IReadOnlyCollection<KnowledgeRecord> Records => records.Values.ToArray();
 
             public System.Collections.Concurrent.ConcurrentDictionary<string, ClassProjection> Projections => projections;
+
+            public Task<LearningListing<KnowledgeRecord>> ListRecordsAsync(
+                int limit,
+                CancellationToken cancellationToken)
+            {
+                return Task.FromResult(
+                    new LearningListing<KnowledgeRecord>(
+                        records.Values.Take(limit).ToArray(),
+                        records.Count > limit));
+            }
+
+            public Task<LearningListing<ClassProjection>> ListProjectionsAsync(
+                int limit,
+                CancellationToken cancellationToken)
+            {
+                return Task.FromResult(
+                    new LearningListing<ClassProjection>(
+                        projections.Values.Take(limit).ToArray(),
+                        projections.Count > limit));
+            }
+
+            public Task<int> CallsOnAsync(
+                DateTimeOffset day,
+                CancellationToken cancellationToken)
+            {
+                return Task.FromResult(Volatile.Read(ref used));
+            }
 
             public Task<KnowledgeRecord?> GetAsync(
                 string id,

@@ -347,6 +347,13 @@ public static class KnowledgeValidator
 
     private static string Rationale(string value)
     {
+        return CleanRationale(value);
+    }
+
+    // The one sentence the model gave for a signal, reduced to plain text. It
+    // is cleaned when it is kept and again before anything shows it.
+    public static string CleanRationale(string value)
+    {
         string text = Regex.Replace(
                 value,
                 "[^A-Za-z0-9 .,;:()%/'+-]",
@@ -363,7 +370,8 @@ public sealed class KnowledgeService(
     IModelBudget budget,
     BrainOptions options,
     TimeProvider timeProvider,
-    ILogger<KnowledgeService> logger)
+    ILogger<KnowledgeService> logger,
+    ILearningSummaryPublisher? summary = null)
 {
     // A type has at most this many classes. Past it, a resource is treated as
     // the type as a whole, so a property with many values cannot turn into
@@ -509,6 +517,11 @@ public sealed class KnowledgeService(
             "Learned {Count} signals for a {Type} class.",
             signals.Count,
             catalog.ResourceType);
+        if (summary is not null)
+        {
+            await summary.RefreshAsync(cancellationToken);
+        }
+
         return record;
     }
 }
